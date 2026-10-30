@@ -1435,7 +1435,7 @@ pub(crate) mod tests {
         let interp = linux_cpython(&target, 12, "", Some("x86_64-linux-gnu"));
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
 
-        let cases: &[(&str, &[&str])] = &[
+        let cases: &[(&str, &[&str], &str)] = &[
             (
                 "test-crates/pyo3-mixed-include-exclude",
                 &[
@@ -1450,6 +1450,7 @@ pub(crate) mod tests {
                     "pyo3_mixed_include_exclude/python_module/__init__.py",
                     "pyo3_mixed_include_exclude/python_module/double.py",
                 ],
+                "pyo3_mixed_include_exclude/pyo3_mixed_include_exclude.cpython-312-x86_64-linux-gnu.so",
             ),
             (
                 "test-crates/pyo3-mixed-py-subdir",
@@ -1463,15 +1464,29 @@ pub(crate) mod tests {
                     "pyo3_mixed_py_subdir/python_module/__init__.py",
                     "pyo3_mixed_py_subdir/python_module/double.py",
                 ],
+                "pyo3_mixed_py_subdir/_pyo3_mixed.cpython-312-x86_64-linux-gnu.so",
+            ),
+            (
+                "test-crates/pyo3-mixed-top-level",
+                &[
+                    "pyo3_mixed_top_level-2.1.3.dist-info/METADATA",
+                    "pyo3_mixed_top_level-2.1.3.dist-info/RECORD",
+                    "pyo3_mixed_top_level-2.1.3.dist-info/WHEEL",
+                    "pyo3_mixed_top_level/__init__.py",
+                ],
+                "_pyo3_mixed_top_level.cpython-312-x86_64-linux-gnu.so",
             ),
         ];
 
-        for (rel_pkg, expected_non_ext) in cases {
+        for (rel_pkg, expected_non_ext, expected_ext) in cases {
             let pkg_root = repo_root.join(rel_pkg);
-            let cargo_toml_path = pkg_root.join("Cargo.toml");
             let pyproject_path = pkg_root.join("pyproject.toml");
-            let cargo_toml = CargoToml::from_path(&cargo_toml_path).unwrap();
             let pyproject = PyProjectToml::new(&pyproject_path).unwrap();
+            let cargo_toml_path = pyproject
+                .manifest_path()
+                .map(|p| pkg_root.join(p))
+                .unwrap_or_else(|| pkg_root.join("Cargo.toml"));
+            let cargo_toml = CargoToml::from_path(&cargo_toml_path).unwrap();
             let crate_name = cargo_toml.package.name.clone();
             let module_name = pyproject
                 .module_name()
@@ -1556,6 +1571,10 @@ pub(crate) mod tests {
                 "{record_name} contains backslashes:\n{record_contents}"
             );
 
+            assert!(
+                file_names.iter().any(|name| name == expected_ext),
+                "expected extension {expected_ext} in wheel for {rel_pkg}, got: {file_names:?}"
+            );
             let actual: BTreeSet<String> = file_names
                 .into_iter()
                 .filter(|name| !name.ends_with(".so") && !name.ends_with(".pyc"))

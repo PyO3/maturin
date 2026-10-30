@@ -196,7 +196,12 @@ pub fn write_python_part(
 ) -> Result<()> {
     let python_dir = &project_layout.python_dir;
     let mut python_packages = Vec::new();
-    if let Some(python_module) = project_layout.python_module.as_ref() {
+    // A top-level extension module has no directory of its own to walk
+    if let Some(python_module) = project_layout
+        .python_module
+        .as_ref()
+        .filter(|python_module| python_module.exists())
+    {
         python_packages.push(python_module.to_path_buf());
     }
     for package in &project_layout.python_packages {

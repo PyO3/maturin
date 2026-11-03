@@ -1742,6 +1742,7 @@ dependencies = [
  "bytesize",
  "cargo-config2",
  "cargo-cyclonedx",
+ "cargo-lock",
  "cargo-options",
  "cargo-xwin",
  "cargo-zigbuild",

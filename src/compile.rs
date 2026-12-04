@@ -550,6 +550,10 @@ fn configure_platform_linker_args(
                 python_interpreter,
             );
         }
+    } else if target.is_android() {
+        if matches!(bridge_model, BridgeModel::PyO3(_)) {
+            configure_android_pyo3_linker_args(cargo_rustc, bridge_model, python_interpreter);
+        }
     } else if target.is_emscripten() {
         configure_emscripten_args(cargo_rustc, rustflags, target);
     }
@@ -579,6 +583,54 @@ fn configure_platform_linker_args(
             rustflags.push(format!("link-arg={}", def_path.display()));
         }
     }
+}
+
+/// Force Android's unversioned stable-ABI libpython into the dependency list.
+///
+/// `libpython3.so` is a stub which does not export the Python symbols itself;
+/// it only depends on the versioned libpython which does. rustc puts
+/// `--as-needed` before native libraries, so a plain `-lpython3` is discarded
+/// before it can produce a `DT_NEEDED` entry. Repeat that library inside a
+/// linker push/pop state which temporarily disables `--as-needed`.
+///
+/// These are passed as `cargo rustc` arguments rather than rustflags so they
+/// only apply to the extension being built, not to build scripts or other
+/// crates in the dependency graph.
+fn configure_android_pyo3_linker_args(
+    cargo_rustc: &mut cargo_options::Rustc,
+    bridge_model: &BridgeModel,
+    python_interpreter: Option<&PythonInterpreter>,
+) {
+    let Some(interpreter) = python_interpreter else {
+        return;
+    };
+    let Some(stable_abi) = bridge_model.stable_abi_for_interpreter(interpreter) else {
+        return;
+    };
+
+    let pyo3_ver = bridge_model
+        .pyo3()
+        .map(|pyo3| (pyo3.version.major, pyo3.version.minor, pyo3.version.patch))
+        .unwrap_or((0, 0, 0));
+    let use_target_abi = pyo3_ver >= PYO3_TARGET_ABI_PARAMETER_VERSION;
+    let maturin_writes_pyo3_config =
+        env::var_os("PYO3_CONFIG_FILE").is_none() && (use_target_abi || !interpreter.runnable);
+    if !maturin_writes_pyo3_config {
+        return;
+    }
+
+    debug!(
+        "Forcing Android stable ABI libpython link despite --as-needed for {}",
+        stable_abi.kind
+    );
+    cargo_rustc.args.extend([
+        "-C".to_string(),
+        "link-arg=-Wl,--push-state,--no-as-needed".to_string(),
+        "-C".to_string(),
+        "link-arg=-lpython3".to_string(),
+        "-C".to_string(),
+        "link-arg=-Wl,--pop-state".to_string(),
+    ]);
 }
 
 /// Allow unresolved Python symbols in macOS PyO3 extension modules; they are
@@ -1391,6 +1443,33 @@ mod tests {
             args,
             ["-C", "link-args=-Wl,-install_name,@rpath/nh3.abi3.so"]
         );
+    }
+
+    #[test]
+    fn android_pyo3_abi3_forces_stable_libpython_link() {
+        // Android's unversioned libpython3.so is a stable-ABI stub without
+        // symbols of its own. rustc links with --as-needed, so the linker
+        // would otherwise discard it and the extension would have no NEEDED
+        // entry for libpython at all.
+        let mut bridge = pyo3_bridge(Some(StableAbi::from_abi3_version(3, 9)));
+        if let BridgeModel::PyO3(ref mut pyo3) = bridge {
+            pyo3.version = semver::Version::new(0, 29, 2);
+        }
+        let mut interpreter = interpreter(".cpython-313-aarch64-linux-android.so");
+        interpreter.runnable = true;
+        let (args, flags) = linker_args("aarch64-linux-android", &bridge, &interpreter);
+        assert_eq!(
+            args,
+            [
+                "-C",
+                "link-arg=-Wl,--push-state,--no-as-needed",
+                "-C",
+                "link-arg=-lpython3",
+                "-C",
+                "link-arg=-Wl,--pop-state",
+            ]
+        );
+        assert!(flags.is_empty(), "{flags:?}");
     }
 
     #[test]

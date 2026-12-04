@@ -192,12 +192,15 @@ impl PythonInterpreter {
             content.push_str("\nlib_name=");
             content.push_str(lib_name);
         }
-        // pyo3 always links libpython on iOS. When maturin writes a config file
-        // (e.g. for stable ABI builds) pyo3 no longer queries the interpreter,
-        // so pass along the interpreter's LIBDIR (which contains
-        // `libpython3.X.dylib` in an iOS cross-venv) as the search path, unless
-        // the user has supplied one explicitly via `PYO3_CROSS_LIB_DIR`.
-        if target.is_ios()
+        // PyO3 always links libpython for extension modules on these targets.
+        // When maturin writes a config file (e.g. for stable ABI builds) PyO3
+        // no longer queries the interpreter, so preserve the interpreter's
+        // LIBDIR as the library search path unless the user supplied one
+        // explicitly via `PYO3_CROSS_LIB_DIR`. Windows is excluded because
+        // PyO3 uses raw-dylib linking there and does not need a library dir.
+        let needs_libpython_lib_dir =
+            target.is_aix() || target.is_android() || target.is_cygwin() || target.is_ios();
+        if needs_libpython_lib_dir
             && self.interpreter_kind == InterpreterKind::CPython
             && std::env::var_os("PYO3_CROSS_LIB_DIR").is_none()
             && let Some(lib_dir) = self.lib_dir.as_deref()
@@ -706,6 +709,34 @@ mod tests {
         assert!(
             lines.contains(&"lib_dir=/path/to/Python.xcframework/ios-arm64-simulator/lib"),
             "iOS abi3 config did not include the interpreter's LIBDIR:\n{config_file}"
+        );
+    }
+
+    #[test]
+    fn pyo3_config_file_android_abi3_includes_interpreter_lib_dir() {
+        // Native Android Python installations (e.g. Termux) keep libpython in
+        // the interpreter's LIBDIR. PyO3 normally discovers that directory
+        // itself; when maturin writes a config file for an abi3 build it must
+        // preserve it so the link against libpython3 can succeed.
+        let target = Target::from_resolved_target_triple("aarch64-linux-android").unwrap();
+        let mut interpreter = interpreter(InterpreterKind::CPython, 14, "", false);
+        interpreter.runnable = true;
+        interpreter.lib_dir = Some("/data/data/com.termux/files/usr/lib".into());
+
+        let config_file = interpreter.pyo3_config_file_with_platform(
+            &target,
+            Some(StableAbi::from_abi3_version(3, 9)),
+            true,
+        );
+
+        let lines: Vec<&str> = config_file.lines().collect();
+        assert!(
+            lines.contains(&"lib_name=python3"),
+            "Android abi3 config did not link the stable ABI libpython:\n{config_file}"
+        );
+        assert!(
+            lines.contains(&"lib_dir=/data/data/com.termux/files/usr/lib"),
+            "Android abi3 config did not include the interpreter's LIBDIR:\n{config_file}"
         );
     }
 

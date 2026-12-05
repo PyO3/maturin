@@ -519,21 +519,15 @@ mod tests {
         fs::write(&stale_2, b"build-script-noise").unwrap();
         fs::write(&non_profraw, b"keep").unwrap();
 
+        // Run with `dir` as the working directory so relative filenames avoid
+        // shell quoting differences under Windows `cmd /C`.
         pgo_ctx.pgo_command = if cfg!(windows) {
-            format!(
-                "if exist \"{}\" (exit /b 1) else (type nul > \"{}\")",
-                stale_1.display(),
-                training.display()
-            )
+            "if exist default_1_100.profraw (exit /b 1) else (type nul > training_42.profraw)"
+                .to_string()
         } else {
-            format!(
-                "test ! -e '{}' && : > '{}'",
-                stale_1.display(),
-                training.display()
-            )
+            "test ! -e default_1_100.profraw && : > training_42.profraw".to_string()
         };
 
-        let project_dir = TempDir::new().unwrap();
         let venv_dir = TempDir::new().unwrap();
         let host_target = Target::from_target_triple(None).unwrap();
         let venv_bin_dir = host_target.get_venv_bin_dir(venv_dir.path());
@@ -541,7 +535,7 @@ mod tests {
 
         pgo_ctx
             .run_pgo_command(
-                project_dir.path(),
+                &dir,
                 venv_dir.path(),
                 &venv_bin_dir,
                 &venv_python,

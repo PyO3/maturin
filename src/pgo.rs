@@ -271,6 +271,31 @@ impl PgoContext {
             }
         }
 
+        self.run_pgo_command(
+            project_dir,
+            venv_path,
+            &venv_bin_dir,
+            &venv_python,
+            &host_target,
+        )?;
+
+        eprintln!("✅ PGO instrumentation completed successfully");
+        Ok(())
+    }
+
+    /// Execute `self.pgo_command` with `LLVM_PROFILE_FILE` and venv environment variables.
+    fn run_pgo_command(
+        &self,
+        project_dir: &Path,
+        venv_path: &Path,
+        venv_bin_dir: &Path,
+        venv_python: &Path,
+        host_target: &Target,
+    ) -> Result<()> {
+        // Discard any .profraw files produced during the instrumented build
+        // (e.g. by proc macros or build scripts) before running the training command.
+        self.clear_profraw_files()?;
+
         eprintln!("🏃 Running instrumentation command: {}", self.pgo_command);
         let profraw_pattern = self
             .profdata_dir
@@ -299,7 +324,7 @@ impl PgoContext {
             .env("LLVM_PROFILE_FILE", &profraw_pattern)
             .env("PATH", &path_env)
             .env("VIRTUAL_ENV", venv_path)
-            .env("UV_PYTHON", &venv_python);
+            .env("UV_PYTHON", venv_python);
 
         let status = cmd.status().with_context(|| {
             format!(
@@ -315,8 +340,54 @@ impl PgoContext {
             );
         }
 
-        eprintln!("✅ PGO instrumentation completed successfully");
         Ok(())
+    }
+
+    /// Collect all `.profraw` files directly inside the profdata directory.
+    fn collect_profraw_files(&self) -> Result<Vec<PathBuf>> {
+        let mut profraws = Vec::new();
+        for entry in
+            fs::read_dir(self.profdata_dir.path()).context("Failed to read profdata directory")?
+        {
+            let entry = entry.context("Failed to read entry in profdata directory")?;
+            let path = entry.path();
+            if path.extension().is_some_and(|ext| ext == "profraw")
+                && entry
+                    .file_type()
+                    .context("Failed to read file type in profdata directory")?
+                    .is_file()
+            {
+                profraws.push(path);
+            }
+        }
+        Ok(profraws)
+    }
+
+    /// Remove any `.profraw` files already present in the profdata directory.
+    ///
+    /// When Cargo compiles without an explicit `--target`, `-Cprofile-generate`
+    /// in `CARGO_ENCODED_RUSTFLAGS` also applies to host artifacts (proc macros
+    /// and build scripts), which write `.profraw` files into `profdata_dir`
+    /// during the instrumented build. Clearing them before running `pgo_command`
+    /// ensures only profiles from the training workload are merged.
+    pub(crate) fn clear_profraw_files(&self) -> Result<usize> {
+        let profraws = self.collect_profraw_files()?;
+        for path in &profraws {
+            fs::remove_file(path).with_context(|| {
+                format!(
+                    "Failed to remove build-time .profraw file {}",
+                    path.display()
+                )
+            })?;
+        }
+        if !profraws.is_empty() {
+            debug!(
+                "Removed {} build-time .profraw file(s) from {} before instrumentation",
+                profraws.len(),
+                self.profdata_dir.path().display()
+            );
+        }
+        Ok(profraws.len())
     }
 
     /// Run `pip install` or `uv pip install` depending on what's available.
@@ -354,14 +425,7 @@ impl PgoContext {
         let llvm_profdata = Self::find_llvm_profdata()?;
 
         // Collect .profraw files, propagating any IO errors
-        let profraws: Vec<PathBuf> = fs::read_dir(self.profdata_dir.path())
-            .context("Failed to read profdata directory")?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .context("Failed to read entry in profdata directory")?
-            .into_iter()
-            .map(|e| e.path())
-            .filter(|path| path.extension().is_some_and(|ext| ext == "profraw"))
-            .collect();
+        let profraws = self.collect_profraw_files()?;
 
         if profraws.is_empty() {
             bail!(
@@ -399,5 +463,95 @@ impl PgoContext {
         );
         eprintln!("✅ Merged PGO profiles successfully");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_clear_profraw_files_empty_dir() {
+        let pgo_ctx = PgoContext::new("true".to_string()).unwrap();
+        assert_eq!(pgo_ctx.clear_profraw_files().unwrap(), 0);
+        assert!(pgo_ctx.collect_profraw_files().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_clear_profraw_files_removes_only_top_level_profraw_files() {
+        let pgo_ctx = PgoContext::new("true".to_string()).unwrap();
+        let dir = pgo_ctx.profdata_dir_path();
+
+        let build_1 = dir.join("default_1_100.profraw");
+        let build_2 = dir.join("default_2_101.profraw");
+        let non_profraw = dir.join("keep.txt");
+        let merged = pgo_ctx.merged_profdata_path().to_path_buf();
+        let nested_dir = dir.join("nested.profraw");
+        let nested_file = nested_dir.join("inside.profraw");
+
+        fs::write(&build_1, b"build1").unwrap();
+        fs::write(&build_2, b"build2").unwrap();
+        fs::write(&non_profraw, b"keep").unwrap();
+        fs::write(&merged, b"merged").unwrap();
+        fs::create_dir(&nested_dir).unwrap();
+        fs::write(&nested_file, b"nested").unwrap();
+
+        assert_eq!(pgo_ctx.clear_profraw_files().unwrap(), 2);
+        assert!(!build_1.exists());
+        assert!(!build_2.exists());
+        assert!(non_profraw.exists());
+        assert!(merged.exists());
+        assert!(nested_file.exists());
+        assert!(pgo_ctx.collect_profraw_files().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_run_pgo_command_clears_build_time_profraws_before_training() {
+        let mut pgo_ctx = PgoContext::new(String::new()).unwrap();
+        let dir = pgo_ctx.profdata_dir_path().to_path_buf();
+
+        let stale_1 = dir.join("default_1_100.profraw");
+        let stale_2 = dir.join("default_2_101.profraw");
+        let non_profraw = dir.join("keep.txt");
+        let training = dir.join("training_42.profraw");
+
+        fs::write(&stale_1, b"proc-macro-noise").unwrap();
+        fs::write(&stale_2, b"build-script-noise").unwrap();
+        fs::write(&non_profraw, b"keep").unwrap();
+
+        pgo_ctx.pgo_command = if cfg!(windows) {
+            format!(
+                "if exist \"{}\" (exit /b 1) else (type nul > \"{}\")",
+                stale_1.display(),
+                training.display()
+            )
+        } else {
+            format!(
+                "test ! -e '{}' && : > '{}'",
+                stale_1.display(),
+                training.display()
+            )
+        };
+
+        let project_dir = TempDir::new().unwrap();
+        let venv_dir = TempDir::new().unwrap();
+        let host_target = Target::from_target_triple(None).unwrap();
+        let venv_bin_dir = host_target.get_venv_bin_dir(venv_dir.path());
+        let venv_python = host_target.get_venv_python(venv_dir.path());
+
+        pgo_ctx
+            .run_pgo_command(
+                project_dir.path(),
+                venv_dir.path(),
+                &venv_bin_dir,
+                &venv_python,
+                &host_target,
+            )
+            .unwrap();
+
+        assert!(!stale_1.exists());
+        assert!(!stale_2.exists());
+        assert!(non_profraw.exists());
+        assert_eq!(pgo_ctx.collect_profraw_files().unwrap(), vec![training]);
     }
 }

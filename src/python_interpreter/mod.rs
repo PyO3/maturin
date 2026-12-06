@@ -192,12 +192,22 @@ impl PythonInterpreter {
             content.push_str("\nlib_name=");
             content.push_str(lib_name);
         }
-        // pyo3 always links libpython on iOS. When maturin writes a config file
-        // (e.g. for stable ABI builds) pyo3 no longer queries the interpreter,
-        // so pass along the interpreter's LIBDIR (which contains
-        // `libpython3.X.dylib` in an iOS cross-venv) as the search path, unless
-        // the user has supplied one explicitly via `PYO3_CROSS_LIB_DIR`.
-        if target.is_ios()
+        // pyo3 always links libpython on iOS, Android, AIX, and Cygwin. When
+        // maturin writes a config file (e.g. for stable ABI builds) pyo3 no
+        // longer queries the interpreter, so pass along the interpreter's
+        // LIBDIR as the search path, unless the user has supplied one
+        // explicitly via `PYO3_CROSS_LIB_DIR`.
+        //
+        // On iOS, cibuildwheel uses a runnable cross-venv whose LIBDIR points
+        // at the target `Python.xcframework` even when cross-compiling. On
+        // Android, AIX, and Cygwin, an abi3 cross-compile without
+        // `PYO3_CROSS_LIB_DIR` may fall back to a runnable host interpreter
+        // whose LIBDIR belongs to the host OS, so only forward `self.lib_dir`
+        // for native builds on those targets.
+        let use_interpreter_lib_dir = target.is_ios()
+            || (!target.cross_compiling()
+                && (target.is_android() || target.is_aix() || target.is_cygwin()));
+        if use_interpreter_lib_dir
             && self.interpreter_kind == InterpreterKind::CPython
             && std::env::var_os("PYO3_CROSS_LIB_DIR").is_none()
             && let Some(lib_dir) = self.lib_dir.as_deref()
@@ -707,6 +717,63 @@ mod tests {
             lines.contains(&"lib_dir=/path/to/Python.xcframework/ios-arm64-simulator/lib"),
             "iOS abi3 config did not include the interpreter's LIBDIR:\n{config_file}"
         );
+    }
+
+    #[test]
+    fn pyo3_config_file_native_android_aix_cygwin_include_lib_dir() {
+        for (triple, lib_dir) in [
+            (
+                "aarch64-linux-android",
+                "/data/data/com.termux/files/usr/lib",
+            ),
+            ("powerpc64-ibm-aix", "/opt/freeware/lib64"),
+            ("x86_64-pc-cygwin", "/usr/lib"),
+        ] {
+            let mut target = Target::from_resolved_target_triple(triple).unwrap();
+            target.set_cross_compiling(false);
+            let mut interpreter = interpreter(InterpreterKind::CPython, 14, "", false);
+            interpreter.runnable = true;
+            interpreter.lib_dir = Some(lib_dir.into());
+
+            let config_file = interpreter.pyo3_config_file_with_platform(
+                &target,
+                Some(StableAbi::from_abi3_version(3, 9)),
+                true,
+            );
+
+            assert!(
+                config_file
+                    .lines()
+                    .any(|line| line == format!("lib_dir={lib_dir}")),
+                "native {triple} abi3 config did not include LIBDIR:\n{config_file}"
+            );
+        }
+    }
+
+    #[test]
+    fn pyo3_config_file_cross_android_aix_cygwin_omit_host_lib_dir() {
+        for triple in [
+            "aarch64-linux-android",
+            "powerpc64-ibm-aix",
+            "x86_64-pc-cygwin",
+        ] {
+            let mut target = Target::from_resolved_target_triple(triple).unwrap();
+            target.set_cross_compiling(true);
+            let mut interpreter = interpreter(InterpreterKind::CPython, 14, "", false);
+            interpreter.runnable = true;
+            interpreter.lib_dir = Some("/usr/lib".into());
+
+            let config_file = interpreter.pyo3_config_file_with_platform(
+                &target,
+                Some(StableAbi::from_abi3_version(3, 9)),
+                true,
+            );
+
+            assert!(
+                !config_file.lines().any(|line| line.starts_with("lib_dir=")),
+                "cross {triple} config unexpectedly leaked host LIBDIR:\n{config_file}"
+            );
+        }
     }
 
     #[test]

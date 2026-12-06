@@ -550,6 +550,10 @@ fn configure_platform_linker_args(
                 python_interpreter,
             );
         }
+    } else if target.is_android() {
+        if let BridgeModel::PyO3 { .. } = bridge_model {
+            configure_android_pyo3_linker_args(cargo_rustc, bridge_model, python_interpreter);
+        }
     } else if target.is_emscripten() {
         configure_emscripten_args(cargo_rustc, rustflags, target);
     }
@@ -651,6 +655,77 @@ fn configure_apple_pyo3_linker_args(
         install_name_args
     );
     cargo_rustc.args.extend(install_name_args);
+}
+
+/// Force `DT_NEEDED` for `libpython3.so` on Android stable-ABI PyO3 builds.
+///
+/// CPython's `libpython3.so` on Android is an empty ELF stub that exports no
+/// symbols of its own and only carries a `DT_NEEDED` entry for
+/// `libpython3.X.so`. Because `rustc` passes `--as-needed` before native
+/// libraries on GNU-like ELF targets, the linker silently drops `libpython3.so`
+/// from `DT_NEEDED` when it is only passed via `cargo:rustc-link-lib=python3`,
+/// causing `dlopen` to fail at runtime with unresolved `Py*` symbols.
+///
+/// Repeating `-lpython3` inside `--push-state,--no-as-needed` / `--pop-state`
+/// in `cargo rustc` arguments ensures the top-level `cdylib` retains
+/// `DT_NEEDED: libpython3.so` and restores the linker's previous `--as-needed`
+/// state afterwards (passing `--no-as-needed` alone would not work because
+/// `rustc` appends user `-C link-arg` flags after upstream
+/// `cargo:rustc-link-lib` flags, and
+/// `cargo:rustc-link-lib=dylib:-as-needed=...` is still unstable). These are
+/// `cargo rustc` arguments rather than rustflags so they only apply to the
+/// extension module, not to build scripts or dependencies.
+/// See https://github.com/PyO3/maturin/issues/3376
+fn configure_android_pyo3_linker_args(
+    cargo_rustc: &mut cargo_options::Rustc,
+    bridge_model: &BridgeModel,
+    python_interpreter: Option<&PythonInterpreter>,
+) {
+    let Some(interpreter) = python_interpreter else {
+        return;
+    };
+    if interpreter.interpreter_kind != crate::python_interpreter::InterpreterKind::CPython {
+        return;
+    }
+    if bridge_model
+        .stable_abi_for_interpreter(interpreter)
+        .is_none()
+    {
+        return;
+    }
+    if !should_generate_pyo3_config(bridge_model, interpreter) {
+        return;
+    }
+    let lib_arg = format!("link-arg=-lpython{}", interpreter.major);
+    let android_args = [
+        "-C".to_string(),
+        "link-arg=-Wl,--push-state,--no-as-needed".to_string(),
+        "-C".to_string(),
+        lib_arg,
+        "-C".to_string(),
+        "link-arg=-Wl,--pop-state".to_string(),
+    ];
+    debug!(
+        "Setting Android stable-ABI libpython linker args: {:?}",
+        android_args
+    );
+    cargo_rustc.args.extend(android_args);
+}
+
+/// Returns whether maturin will generate a `PYO3_CONFIG_FILE` for this build.
+fn should_generate_pyo3_config(
+    bridge_model: &BridgeModel,
+    interpreter: &PythonInterpreter,
+) -> bool {
+    let pyo3_ver = bridge_model
+        .pyo3()
+        .map(|pyo3| (pyo3.version.major, pyo3.version.minor, pyo3.version.patch))
+        .unwrap_or((0, 0, 0));
+    let stable_abi = bridge_model.stable_abi_for_interpreter(interpreter);
+    let force_target_abi = stable_abi.is_some() && pyo3_ver >= PYO3_TARGET_ABI_PARAMETER_VERSION;
+    bridge_model.is_pyo3()
+        && (force_target_abi || !interpreter.runnable)
+        && env::var_os("PYO3_CONFIG_FILE").is_none()
 }
 
 /// Configure Emscripten-specific linker arguments and rustflags.
@@ -879,7 +954,6 @@ fn configure_pyo3_env(
         .unwrap_or((0, 0, 0));
     let stable_abi = python_interpreter.and_then(|i| bridge_model.stable_abi_for_interpreter(i));
     let use_target_abi = pyo3_ver >= PYO3_TARGET_ABI_PARAMETER_VERSION;
-    let force_target_abi = stable_abi.is_some() && use_target_abi;
 
     // Only set PYO3_NO_PYTHON for stable ABI builds where the interpreter meets
     // the minimum version supported for stable ABI builds.  Version-specific
@@ -931,10 +1005,7 @@ fn configure_pyo3_env(
             build_command.env("PYTHON_SYS_EXECUTABLE", host_python);
         }
 
-        if bridge_model.is_pyo3()
-            && (force_target_abi || !interpreter.runnable)
-            && env::var_os("PYO3_CONFIG_FILE").is_none()
-        {
+        if should_generate_pyo3_config(bridge_model, interpreter) {
             let pyo3_config =
                 interpreter.pyo3_config_file_with_platform(target, stable_abi, use_target_abi);
             let maturin_target_dir = ensure_target_maturin_dir(&context.project.target_dir);
@@ -1283,13 +1354,20 @@ mod tests {
     use crate::{BridgeModel, PythonInterpreter, Target};
     use std::path::PathBuf;
 
-    fn pyo3_bridge(stable_abi: Option<StableAbi>) -> BridgeModel {
+    fn pyo3_bridge_with_version(
+        version: semver::Version,
+        stable_abi: Option<StableAbi>,
+    ) -> BridgeModel {
         BridgeModel::PyO3(PyO3 {
             crate_name: PyO3Crate::PyO3,
-            version: semver::Version::new(0, 28, 0),
+            version,
             stable_abi,
             metadata: None,
         })
+    }
+
+    fn pyo3_bridge(stable_abi: Option<StableAbi>) -> BridgeModel {
+        pyo3_bridge_with_version(semver::Version::new(0, 28, 0), stable_abi)
     }
 
     fn interpreter(ext_suffix: &str) -> PythonInterpreter {
@@ -1391,6 +1469,83 @@ mod tests {
             args,
             ["-C", "link-args=-Wl,-install_name,@rpath/nh3.abi3.so"]
         );
+    }
+
+    #[test]
+    fn android_pyo3_abi3_cross_sets_no_as_needed_libpython() {
+        // Cross-compilation (runnable = false) generates PYO3_CONFIG_FILE with
+        // `lib_name=python3` even on PyO3 < 0.29.
+        let (args, flags) = linker_args(
+            "aarch64-linux-android",
+            &pyo3_bridge(Some(StableAbi::from_abi3_version(3, 9))),
+            &interpreter(".cpython-314-aarch64-linux-android.so"),
+        );
+        assert_eq!(
+            args,
+            [
+                "-C",
+                "link-arg=-Wl,--push-state,--no-as-needed",
+                "-C",
+                "link-arg=-lpython3",
+                "-C",
+                "link-arg=-Wl,--pop-state",
+            ]
+        );
+        assert!(flags.is_empty());
+    }
+
+    #[test]
+    fn android_pyo3_abi3_native_pyo3_029_sets_no_as_needed_libpython() {
+        // Mirrors native Termux builds on Android with PyO3 >= 0.29 (#3376):
+        // the interpreter is runnable, and `force_target_abi` writes
+        // `PYO3_CONFIG_FILE` with `lib_name=python3`.
+        let mut interp = interpreter(".cpython-314-aarch64-linux-android.so");
+        interp.runnable = true;
+        let (args, flags) = linker_args(
+            "aarch64-linux-android",
+            &pyo3_bridge_with_version(
+                semver::Version::new(0, 29, 2),
+                Some(StableAbi::from_abi3_version(3, 9)),
+            ),
+            &interp,
+        );
+        assert_eq!(
+            args,
+            [
+                "-C",
+                "link-arg=-Wl,--push-state,--no-as-needed",
+                "-C",
+                "link-arg=-lpython3",
+                "-C",
+                "link-arg=-Wl,--pop-state",
+            ]
+        );
+        assert!(flags.is_empty());
+    }
+
+    #[test]
+    fn android_pyo3_non_abi3_and_native_old_pyo3_omit_no_as_needed() {
+        // Non-abi3 links version-specific `libpython3.X.so`, which exports
+        // symbols directly and is kept under `--as-needed`.
+        let (args, flags) = linker_args(
+            "aarch64-linux-android",
+            &pyo3_bridge_with_version(semver::Version::new(0, 29, 2), None),
+            &interpreter(".cpython-314-aarch64-linux-android.so"),
+        );
+        assert!(args.is_empty());
+        assert!(flags.is_empty());
+
+        // Native build with PyO3 < 0.29 does not generate `PYO3_CONFIG_FILE`,
+        // so PyO3 probes the live interpreter and links `libpython3.X.so`.
+        let mut interp = interpreter(".cpython-314-aarch64-linux-android.so");
+        interp.runnable = true;
+        let (args, flags) = linker_args(
+            "aarch64-linux-android",
+            &pyo3_bridge(Some(StableAbi::from_abi3_version(3, 9))),
+            &interp,
+        );
+        assert!(args.is_empty());
+        assert!(flags.is_empty());
     }
 
     #[test]

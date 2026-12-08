@@ -177,6 +177,20 @@ fn integration_wasm_hello_world() {
 }
 
 #[test]
+// Same platforms as `integration_wasm_hello_world`: elsewhere (e.g. Alpine's
+// system cargo without rustup) the `wasm32-wasip1` target isn't installed.
+#[cfg(any(
+    all(target_os = "windows", target_arch = "x86_64"),
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        target_env = "gnu",
+    ),
+    all(
+        target_os = "macos",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+))]
 fn integration_wasm_host_only_dependency() {
     let temp_dir = tempfile::tempdir().unwrap();
     let project_dir = temp_dir.path().join("hello-world");

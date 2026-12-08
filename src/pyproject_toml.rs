@@ -757,6 +757,19 @@ impl PyProjectToml {
         false
     }
 
+    /// Returns true if version information is specified correctly or no project table is present.
+    pub fn has_valid_version_info(&self) -> bool {
+        let Some(project) = &self.project else {
+            return true;
+        };
+        let has_static_version = project.version.is_some();
+        let has_dynamic_version = project
+            .dynamic
+            .as_ref()
+            .is_some_and(|d| d.iter().any(|s| s == "version"));
+        has_static_version != has_dynamic_version
+    }
+
     /// Having a pyproject.toml project table with neither `version` nor `dynamic = ['version']`
     /// violates https://packaging.python.org/en/latest/specifications/pyproject-toml/#dynamic.
     ///

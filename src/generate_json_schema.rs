@@ -32,7 +32,7 @@ pub struct GenerateJsonSchemaOptions {
 /// Generate the JSON schema for the `pyproject.toml` file.
 pub fn generate_json_schema(args: GenerateJsonSchemaOptions) -> Result<()> {
     let schema = schema_for!(ToolMaturin);
-    let mut schema_string = serde_json::to_string_pretty(&schema).unwrap();
+    let mut schema_string = serde_json::to_string_pretty(&schema)?;
     // `serde_json::to_string_pretty` doesn't emit a trailing newline, but the
     // checked-in schema file always has one (added by the pre-commit
     // end-of-file-fixer hook). Normalize here so all three modes agree on
@@ -57,8 +57,12 @@ pub fn generate_json_schema(args: GenerateJsonSchemaOptions) -> Result<()> {
             }
         }
         Mode::Write => {
-            let current = fs::read_to_string(&schema_path)?;
-            if current == schema_string {
+            let current = match fs::read_to_string(&schema_path) {
+                Ok(content) => Some(content),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(err) => return Err(err.into()),
+            };
+            if current.as_deref() == Some(schema_string.as_str()) {
                 println!("Up-to-date: {filename}");
             } else {
                 println!("Updating: {filename}");

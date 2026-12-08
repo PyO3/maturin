@@ -87,10 +87,8 @@ jobs:
     needs: [linux, macos, sdist]
     environment: release
     permissions:
-      # Use to sign the release artifacts
+      # Used to sign the release artifacts and/or publish via OIDC
       id-token: write
-      # Used to upload release artifacts
-      contents: write
       # Used to generate artifact attestation
       attestations: write
     steps:

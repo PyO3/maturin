@@ -232,8 +232,11 @@ fn min_python3_minor(requires_python: &VersionSpecifiers) -> Option<u8> {
         .filter(|spec| spec.version().release().first() == Some(&3))
         .filter_map(|spec| {
             let minor = *spec.version().release().get(1)?;
-            let minor = if matches!(spec.operator(), Operator::GreaterThan) {
-                // >3.12 means minimum is 3.13
+            let minor = if matches!(spec.operator(), Operator::GreaterThan)
+                && spec.version().release().len() <= 2
+            {
+                // `>3.12` means minimum minor is 3.13, whereas `>3.12.1` is still
+                // satisfied by 3.12.2 (minor 12).
                 minor + 1
             } else {
                 minor
@@ -343,6 +346,7 @@ mod tests {
         assert_eq!(min_python3_minor(&parse(">=3.13")), Some(13));
         assert_eq!(min_python3_minor(&parse(">=3.12,<4")), Some(12));
         assert_eq!(min_python3_minor(&parse(">3.12")), Some(13));
+        assert_eq!(min_python3_minor(&parse(">3.12.1")), Some(12));
         assert_eq!(min_python3_minor(&parse(">=3.8")), Some(8));
         assert_eq!(min_python3_minor(&parse("~=3.13")), Some(13));
         assert_eq!(min_python3_minor(&parse("~=3.12.2")), Some(12));

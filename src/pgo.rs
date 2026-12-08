@@ -60,24 +60,32 @@ impl PgoContext {
     /// 1. Look in the rustup toolchain sysroot
     /// 2. Fall back to PATH
     pub(crate) fn find_llvm_profdata() -> Result<PathBuf> {
+        static CACHED: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+        if let Some(cached) = CACHED.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            return Ok(cached);
+        }
+
         // Try rustup toolchain first
-        if let Ok(path) = Self::find_llvm_profdata_from_rustup() {
-            return Ok(path);
-        }
+        let found = if let Ok(path) = Self::find_llvm_profdata_from_rustup() {
+            path
+        } else {
+            // Fall back to PATH
+            let profdata_name = format!("llvm-profdata{}", std::env::consts::EXE_SUFFIX);
+            if let Ok(output) = Command::new(&profdata_name).arg("--version").output()
+                && output.status.success()
+            {
+                debug!("Found llvm-profdata in PATH");
+                PathBuf::from(profdata_name)
+            } else {
+                bail!(
+                    "Could not find `llvm-profdata`. Install it with:\n\
+                     \n  rustup component add llvm-tools\n"
+                )
+            }
+        };
 
-        // Fall back to PATH
-        let profdata_name = format!("llvm-profdata{}", std::env::consts::EXE_SUFFIX);
-        if let Ok(output) = Command::new(&profdata_name).arg("--version").output()
-            && output.status.success()
-        {
-            debug!("Found llvm-profdata in PATH");
-            return Ok(PathBuf::from(profdata_name));
-        }
-
-        bail!(
-            "Could not find `llvm-profdata`. Install it with:\n\
-             \n  rustup component add llvm-tools\n"
-        )
+        *CACHED.lock().unwrap_or_else(|e| e.into_inner()) = Some(found.clone());
+        Ok(found)
     }
 
     fn find_llvm_profdata_from_rustup() -> Result<PathBuf> {
@@ -271,13 +279,7 @@ impl PgoContext {
             }
         }
 
-        self.run_pgo_command(
-            project_dir,
-            venv_path,
-            &venv_bin_dir,
-            &venv_python,
-            &host_target,
-        )?;
+        self.run_pgo_command(project_dir, venv_path, &venv_bin_dir, &venv_python)?;
 
         eprintln!("✅ PGO instrumentation completed successfully");
         Ok(())
@@ -290,7 +292,6 @@ impl PgoContext {
         venv_path: &Path,
         venv_bin_dir: &Path,
         venv_python: &Path,
-        host_target: &Target,
     ) -> Result<()> {
         // Discard any .profraw files produced during the instrumented build
         // (e.g. by proc macros or build scripts) before running the training command.
@@ -304,9 +305,12 @@ impl PgoContext {
             .to_string_lossy()
             .to_string();
 
-        let current_path = std::env::var("PATH").unwrap_or_default();
-        let sep = if host_target.is_windows() { ";" } else { ":" };
-        let path_env = format!("{}{sep}{current_path}", venv_bin_dir.display());
+        let existing_paths: Vec<PathBuf> = std::env::var_os("PATH")
+            .map(|p| std::env::split_paths(&p).collect())
+            .unwrap_or_default();
+        let path_env =
+            std::env::join_paths(std::iter::once(venv_bin_dir.to_path_buf()).chain(existing_paths))
+                .context("Failed to construct PATH for PGO instrumentation command")?;
 
         // Run through the system shell with the venv's bin dir prepended to PATH,
         // so that `python`, `pytest`, etc. resolve to the venv's copies.
@@ -534,13 +538,7 @@ mod tests {
         let venv_python = host_target.get_venv_python(venv_dir.path());
 
         pgo_ctx
-            .run_pgo_command(
-                &dir,
-                venv_dir.path(),
-                &venv_bin_dir,
-                &venv_python,
-                &host_target,
-            )
+            .run_pgo_command(&dir, venv_dir.path(), &venv_bin_dir, &venv_python)
             .unwrap();
 
         assert!(!stale_1.exists());

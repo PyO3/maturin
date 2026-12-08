@@ -406,6 +406,7 @@
               ]
             }
           },
+          "additionalProperties": false,
           "required": [
             "feature"
           ]

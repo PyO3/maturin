@@ -25,6 +25,9 @@ def get_requires_for_build_wheel(config_settings: dict[str, Any] | None = None) 
     return []
 
 
+get_requires_for_build_editable = get_requires_for_build_wheel
+
+
 def get_requires_for_build_sdist(config_settings: dict[str, Any] | None = None) -> list[str]:
     if not os.environ.get("MATURIN_NO_INSTALL_RUST") and not shutil.which("cargo"):
         return ["puccinialin>=0.1,<0.2"]

@@ -57,16 +57,40 @@ pub(crate) fn hash_file(path: impl AsRef<Path>) -> Result<String, io::Error> {
     Ok(sha256_hex(w.0.finalize().as_slice()))
 }
 
-/// Returns a DateTime representing the value SOURCE_DATE_EPOCH environment variable
-/// Note that the earliest timestamp a zip file can represent is 1980-01-01
+/// Returns a DateTime representing the value of the `SOURCE_DATE_EPOCH` environment variable.
+/// Note that the earliest timestamp a zip file can represent is 1980-01-01.
 pub(crate) fn zip_mtime() -> DateTime {
-    let res: anyhow::Result<DateTime> = (|| {
-        let epoch: i64 = std::env::var("SOURCE_DATE_EPOCH")?.parse()?;
-        let dt = time::OffsetDateTime::from_unix_timestamp(epoch)?;
-        let dt = time::PrimitiveDateTime::new(dt.date(), dt.time());
-        let dt = DateTime::try_from(dt)?;
-        Ok(dt)
-    })();
-
-    res.unwrap_or_default()
+    let raw = match std::env::var("SOURCE_DATE_EPOCH") {
+        Ok(val) => val,
+        Err(std::env::VarError::NotPresent) => return DateTime::default(),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            eprintln!("⚠️  Warning: ignoring non-UTF-8 SOURCE_DATE_EPOCH");
+            return DateTime::default();
+        }
+    };
+    let epoch: i64 = match raw.trim().parse() {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("⚠️  Warning: ignoring invalid SOURCE_DATE_EPOCH={raw:?}: {err}");
+            return DateTime::default();
+        }
+    };
+    let dt = match time::OffsetDateTime::from_unix_timestamp(epoch) {
+        Ok(dt) => dt,
+        Err(err) => {
+            eprintln!("⚠️  Warning: ignoring out-of-range SOURCE_DATE_EPOCH={epoch}: {err}");
+            return DateTime::default();
+        }
+    };
+    let dt = time::PrimitiveDateTime::new(dt.date(), dt.time());
+    match DateTime::try_from(dt) {
+        Ok(zip_dt) => zip_dt,
+        Err(_) => {
+            // Zip format timestamps start at 1980-01-01 00:00:00 (DateTime::default()).
+            tracing::debug!(
+                "SOURCE_DATE_EPOCH={epoch} is outside ZIP timestamp range; clamping to default"
+            );
+            DateTime::default()
+        }
+    }
 }

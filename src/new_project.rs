@@ -55,7 +55,7 @@ impl ProjectGenerator<'_> {
             "uniffi" => BridgeModel::UniFfi,
             _ => BridgeModel::PyO3(PyO3 {
                 crate_name: bindings.parse()?,
-                version: Version::new(0, 23, 1),
+                version: Version::new(0, 29, 0),
                 stable_abi: None,
                 metadata: None,
             }),
@@ -204,10 +204,14 @@ pub fn new_project(path: String, options: GenerateProjectOptions) -> Result<()> 
 
 /// Generate a new cargo project in an existing directory
 pub fn init_project(path: Option<String>, options: GenerateProjectOptions) -> Result<()> {
-    let project_path = path
+    let raw_path: std::path::PathBuf = path
         .map(Into::into)
         .map_or_else(std::env::current_dir, Ok)?;
-    if project_path.join("pyproject.toml").exists() || project_path.join("Cargo.toml").exists() {
+    let project_path = fs::canonicalize(&raw_path).unwrap_or(raw_path);
+    if project_path.join("pyproject.toml").exists()
+        || project_path.join("Cargo.toml").exists()
+        || project_path.join("rust").join("Cargo.toml").exists()
+    {
         bail!("`maturin init` cannot be run on existing projects");
     }
     generate_project(&project_path, options, false)?;
@@ -238,12 +242,16 @@ fn generate_project(
 
         validate_name(temp.as_str()).map_err(|e| anyhow::anyhow!(e))?
     };
-    let bindings_items = if options.mixed {
+    let mixed = options.mixed || options.src;
+    let bindings_items = if mixed {
         vec!["pyo3", "cffi", "uniffi"]
     } else {
         vec!["pyo3", "cffi", "uniffi", "bin"]
     };
     let bindings = if let Some(bindings) = options.bindings {
+        if mixed && bindings == "bin" {
+            bail!("`--mixed` / `--src` layout is not supported with `bin` bindings");
+        }
         bindings
     } else {
         let selection = Select::with_theme(&ColorfulTheme::default())
@@ -258,7 +266,7 @@ fn generate_project(
         bindings_items[selection].to_string()
     };
 
-    let layout = if options.mixed {
+    let layout = if mixed {
         ProjectLayout::Mixed { src: options.src }
     } else {
         ProjectLayout::PureRust

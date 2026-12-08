@@ -72,7 +72,7 @@ impl ProjectResolver {
             // crate is excluded from the workspace and the pyproject.toml
             // lives outside the cargo workspace boundary.
             let cargo_toml = cargo_manifest_path
-                .expect("manifest_path must be set when pyproject_toml_path is provided");
+                .context("manifest_path must be set when pyproject_toml_path is provided")?;
             let cargo_toml = cargo_toml
                 .normalize()
                 .with_context(|| {

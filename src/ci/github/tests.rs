@@ -450,6 +450,77 @@ fn test_generate_github_min_python_minor() {
         generate_github(&cli, &resolved, PROJECT_NAME, &abi3_bridge, false, Some(15)).unwrap();
     assert!(conf_abi3.contains("python-version: \"3.15\""));
     assert!(conf_abi3.contains("python-version: \"3.15t\""));
+    assert!(conf_abi3.contains("-i python3.15t"));
+}
+
+#[test]
+fn test_generate_github_duplicate_arch_preserves_distinct_overrides() {
+    let mut first = target("x86_64");
+    first.overrides.manylinux = Some("2_17".to_string());
+    let mut second = target("x86_64");
+    second.overrides.manylinux = Some("2_28".to_string());
+
+    let github_config = GitHubCIConfig {
+        linux: Some(PlatformCIConfig {
+            target: Some(vec![first, second]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let resolved = resolve_config(
+        &GenerateCI::default(),
+        Some(&github_config),
+        &pyo3_bridge(None),
+    )
+    .unwrap();
+    let targets = &resolved.platform_targets[&Platform::ManyLinux];
+    assert_eq!(targets.len(), 2);
+    assert_eq!(targets[0].manylinux.as_deref(), Some("2_17"));
+    assert_eq!(targets[1].manylinux.as_deref(), Some("2_28"));
+}
+
+#[test]
+fn test_generate_github_multiline_before_script_and_yaml_quoting() {
+    let github_config = GitHubCIConfig {
+        linux: Some(PlatformCIConfig {
+            overrides: CIConfigOverrides {
+                before_script_linux: Some("apt-get update\napt-get install -y foo".to_string()),
+                args: Some("--config key: value".to_string()),
+                ..Default::default()
+            },
+            targets: Some(vec!["x86_64".to_string()]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let conf = render_with_config(
+        &GenerateCI::default(),
+        Some(&github_config),
+        &pyo3_bridge(None),
+        false,
+    );
+    assert!(conf.contains(
+        "before-script-linux: |-\n            apt-get update\n            apt-get install -y foo\n"
+    ));
+}
+
+#[test]
+fn test_generate_github_abi3_skips_free_threaded_on_emscripten_and_android() {
+    let github_config = GitHubCIConfig {
+        emscripten: Some(PlatformCIConfig::default()),
+        android: Some(PlatformCIConfig::default()),
+        ..Default::default()
+    };
+    let abi3_bridge = pyo3_bridge(Some(StableAbi::from_abi3_version(3, 9)));
+    let conf = render_with_config(
+        &GenerateCI::default(),
+        Some(&github_config),
+        &abi3_bridge,
+        false,
+    );
+    assert!(!conf.contains("Build free-threaded wheels"));
 }
 
 #[test]

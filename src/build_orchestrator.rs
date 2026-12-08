@@ -3,7 +3,7 @@ use crate::binding_generator::{
     BinBindingGenerator, BindingGenerator, CffiBindingGenerator, Pyo3BindingGenerator,
     UniFfiBindingGenerator, generate_binding,
 };
-use crate::build_context::finalize_staged_artifacts;
+use crate::build_context::{finalize_staged_artifact, finalize_staged_artifacts};
 use crate::compile::{missing_cdylib_error, missing_cdylib_message, warn_missing_py_init};
 use crate::module_writer::{WheelWriter, add_data, write_pth};
 use crate::pgo::{PgoContext, PgoPhase};
@@ -81,20 +81,16 @@ impl<'a> BuildOrchestrator<'a> {
         self.run_pgo_cycle(
             pgo_command,
             instrumentation_python,
-            "",
             |instrumented| Ok(build(instrumented)?.path),
             |optimized| build(optimized),
         )
     }
 
     /// Runs the shared PGO cycle: instrumented build, instrumentation, then optimized build.
-    ///
-    /// `message_prefix` preserves user-visible indentation for per-interpreter PGO output.
     fn run_pgo_cycle<T, BuildInstrumented, BuildOptimized>(
         &self,
         pgo_command: String,
         instrumentation_python: &PythonInterpreter,
-        message_prefix: &str,
         build_instrumented_wheel: BuildInstrumented,
         build_optimized_wheels: BuildOptimized,
     ) -> Result<T>
@@ -104,7 +100,7 @@ impl<'a> BuildOrchestrator<'a> {
     {
         let pgo_ctx = PgoContext::new(pgo_command)?;
 
-        ui::status!("{message_prefix}📊 Phase 1/3: Building instrumented wheel...");
+        ui::status!("📊 Phase 1/3: Building instrumented wheel...");
         let mut instrumented_ctx = self.clone_context_for_pgo(PgoPhase::Generate(
             pgo_ctx.profdata_dir_path().to_path_buf(),
         ));
@@ -115,7 +111,7 @@ impl<'a> BuildOrchestrator<'a> {
         let instrumented_orchestrator = BuildOrchestrator::new(&instrumented_ctx);
         let instrumented_wheel_path = build_instrumented_wheel(&instrumented_orchestrator)?;
 
-        ui::status!("{message_prefix}🔬 Phase 2/3: Running PGO instrumentation...");
+        ui::status!("🔬 Phase 2/3: Running PGO instrumentation...");
         pgo_ctx.run_instrumentation(
             instrumentation_python,
             &instrumented_wheel_path,
@@ -123,7 +119,7 @@ impl<'a> BuildOrchestrator<'a> {
         )?;
         pgo_ctx.merge_profiles()?;
 
-        ui::status!("{message_prefix}⚡ Phase 3/3: Building PGO-optimized wheel...");
+        ui::status!("⚡ Phase 3/3: Building PGO-optimized wheel...");
         let optimized_ctx =
             self.clone_context_for_pgo(PgoPhase::Use(pgo_ctx.merged_profdata_path().to_path_buf()));
         let optimized_orchestrator = BuildOrchestrator::new(&optimized_ctx);
@@ -221,12 +217,14 @@ impl<'a> BuildOrchestrator<'a> {
     /// Return the tags of the wheel that this build context builds.
     pub fn tags_from_bridge(&self) -> Result<Vec<WheelTag>> {
         let bridge = self.context.project.bridge();
+        let platform_tags: &[PlatformTag] = if self.context.python.platform_tag.is_empty() {
+            &[PlatformTag::Linux]
+        } else {
+            &self.context.python.platform_tag
+        };
         let tags = match bridge {
             BridgeModel::PyO3(bindings) | BridgeModel::Bin(Some(bindings)) => {
-                let platform = self
-                    .context
-                    .project
-                    .get_platform_tag(&[PlatformTag::Linux])?;
+                let platform = self.context.project.get_platform_tag(platform_tags)?;
                 let interp = self
                     .context
                     .python
@@ -253,8 +251,7 @@ impl<'a> BuildOrchestrator<'a> {
                         let version_specific_tags = version_specific_interps
                             .iter()
                             .map(|interpreter| {
-                                interpreter
-                                    .get_wheel_tag(&self.context.project, &[PlatformTag::Linux])
+                                interpreter.get_wheel_tag(&self.context.project, platform_tags)
                             })
                             .collect::<Result<Vec<_>>>()?;
                         let tags = stable_abi_tag
@@ -267,12 +264,12 @@ impl<'a> BuildOrchestrator<'a> {
                         tags
                     }
                     None => {
-                        vec![interp.get_wheel_tag(&self.context.project, &[PlatformTag::Linux])?]
+                        vec![interp.get_wheel_tag(&self.context.project, platform_tags)?]
                     }
                 }
             }
             BridgeModel::Bin(None) | BridgeModel::Cffi | BridgeModel::UniFfi => {
-                vec![self.get_universal_tag(&[PlatformTag::Linux])?]
+                vec![self.get_universal_tag(platform_tags)?]
             }
         };
         Ok(tags)
@@ -299,7 +296,10 @@ impl<'a> BuildOrchestrator<'a> {
                 .normalize()?
                 .into_path_buf(),
         };
-        let mut excludes = OverrideBuilder::new(project_dir.parent().unwrap());
+        let project_root = project_dir
+            .parent()
+            .context("Project manifest path has no parent directory")?;
+        let mut excludes = OverrideBuilder::new(project_root);
         if let Some(pyproject) = self.context.project.pyproject_toml.as_ref()
             && let Some(glob_patterns) = &pyproject.exclude()
         {
@@ -363,33 +363,19 @@ impl<'a> BuildOrchestrator<'a> {
             .partition(|interp| bridge.is_stable_abi_for_interpreter(interp));
 
         if stable_abi_interps.is_empty() && version_specific_abi_interps.is_empty() {
-            let interp_names: Vec<_> = self
-                .context
-                .python
-                .interpreter
-                .iter()
-                .map(|interp| {
-                    format!(
-                        "{} {}.{}",
-                        interp.interpreter_kind, interp.major, interp.minor
-                    )
-                })
-                .collect();
             if let Some((major, minor)) = stable_abi.version.min_version() {
                 bail!(
-                    "None of the found Python interpreters ({}) are compatible with the {} \
-                     minimum version (>= {}.{}). Please install a compatible Python interpreter.",
-                    interp_names.join(", "),
+                    "No Python interpreters found for {} build (minimum version >= {}.{}). \
+                     Please install a compatible Python interpreter or specify one with `--interpreter`.",
                     stable_abi.kind,
                     major,
                     minor,
                 );
             } else {
                 bail!(
-                    "No compatible Python interpreters found for {} build. \
-                     Found: {}",
+                    "No Python interpreters found for {} build. \
+                     Please install a compatible Python interpreter or specify one with `--interpreter`.",
                     stable_abi.kind,
-                    interp_names.join(", "),
                 );
             }
         }
@@ -432,6 +418,7 @@ impl<'a> BuildOrchestrator<'a> {
         metadata24: &Metadata24,
         audited: &mut [AuditedArtifact],
         use_external_lib_shim: bool,
+        python_interpreter: Option<&PythonInterpreter>,
         make_generator: F,
         sbom_data: &Option<SbomData>,
         out_dirs: &HashMap<String, PathBuf>,
@@ -456,8 +443,12 @@ impl<'a> BuildOrchestrator<'a> {
             file_options,
         )?;
         let mut writer = VirtualWriter::new(writer, self.excludes(Format::Wheel)?);
-        self.context
-            .add_external_libs(&mut writer, audited, use_external_lib_shim)?;
+        self.context.add_external_libs(
+            &mut writer,
+            audited,
+            use_external_lib_shim,
+            python_interpreter,
+        )?;
 
         let temp_dir = writer.temp_dir()?;
         let mut generator = make_generator(temp_dir)?;
@@ -493,6 +484,7 @@ impl<'a> BuildOrchestrator<'a> {
         &self,
         tag: &WheelTag,
         audited: &mut [AuditedArtifact],
+        python_interpreter: Option<&PythonInterpreter>,
         make_generator: F,
         sbom_data: &Option<SbomData>,
         out_dirs: &HashMap<String, PathBuf>,
@@ -506,6 +498,7 @@ impl<'a> BuildOrchestrator<'a> {
             &self.context.project.metadata24,
             audited,
             false,
+            python_interpreter,
             make_generator,
             sbom_data,
             out_dirs,
@@ -538,6 +531,7 @@ impl<'a> BuildOrchestrator<'a> {
         let wheel_path = self.write_wheel(
             &tag,
             &mut audited,
+            python_interpreter,
             |temp_dir| {
                 Ok(Pyo3BindingGenerator::new_stable_abi(
                     stable_abi.kind,
@@ -577,6 +571,7 @@ impl<'a> BuildOrchestrator<'a> {
         let path = self.write_wheel(
             &tag,
             audited,
+            Some(python_interpreter),
             |temp_dir| {
                 Ok(Pyo3BindingGenerator::new_version_specific(
                     python_interpreter,
@@ -710,8 +705,14 @@ impl<'a> BuildOrchestrator<'a> {
         let platform_tags = self.resolve_platform_tags(&policy);
         let tag = self.get_universal_tag(&platform_tags)?;
         let mut audited = [audited_artifact];
-        let wheel_path =
-            self.write_wheel(&tag, &mut audited, make_generator, sbom_data, &out_dirs)?;
+        let wheel_path = self.write_wheel(
+            &tag,
+            &mut audited,
+            None,
+            make_generator,
+            sbom_data,
+            &out_dirs,
+        )?;
         Ok((wheel_path, out_dirs))
     }
 
@@ -816,6 +817,7 @@ impl<'a> BuildOrchestrator<'a> {
             &metadata24,
             audited,
             use_shim,
+            python_interpreter,
             |_temp_dir| Ok(BinBindingGenerator::new(&metadata24, use_shim)),
             sbom_data,
             out_dirs,
@@ -835,7 +837,7 @@ impl<'a> BuildOrchestrator<'a> {
             python_interpreter,
             &self.context.project.compile_targets,
         )
-        .context("Failed to build a native library through cargo")?;
+        .context("Failed to build a binary through cargo")?;
         if result.artifacts.is_empty() {
             bail!("Cargo didn't build a binary")
         }
@@ -848,12 +850,13 @@ impl<'a> BuildOrchestrator<'a> {
                 .cloned()
                 .ok_or_else(|| anyhow!("Cargo didn't build a binary"))?;
 
-            let audit_result =
-                self.context
-                    .auditwheel(&artifact, &self.context.python.platform_tag, None)?;
-            policies.push(audit_result.policy);
-
             self.context.stage_artifact(&mut artifact)?;
+            let audit_result = self.context.auditwheel(
+                &artifact,
+                &self.context.python.platform_tag,
+                python_interpreter,
+            )?;
+            policies.push(audit_result.policy);
             audited_artifacts.push(AuditedArtifact {
                 artifact,
                 external_libs: audit_result.external_libs,
@@ -911,8 +914,13 @@ impl<'a> BuildOrchestrator<'a> {
                 let extension_name = &self.context.project.project_layout.extension_name;
                 let (artifact, _) =
                     self.compile_cdylib(python_interpreter, Some(extension_name))?;
-                let module_introspection = introspect_cdylib(&artifact.path, extension_name).context("Failed to introspect the built libraries to generate type stubs, have you enabled the \"experimental-inspect\" PyO3 Cargo feature?")?;
-                Ok(module_stub_files(&module_introspection))
+                let module_introspection = introspect_cdylib(&artifact.path, extension_name)
+                    .context(
+                        "Failed to introspect the built libraries to generate type stubs, \
+                         have you enabled the \"experimental-inspect\" PyO3 Cargo feature?",
+                    );
+                finalize_staged_artifact(&artifact);
+                Ok(module_stub_files(&module_introspection?))
             }
             _ => bail!("Stub generation is only possible in PyO3 projects"),
         }

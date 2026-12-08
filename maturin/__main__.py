@@ -7,29 +7,25 @@ from pathlib import Path
 
 
 def get_maturin_path() -> Path | None:
-    SCRIPT_NAME = "maturin"
+    exe_name = "maturin.exe" if sys.platform == "win32" else "maturin"
+    seen: set[str] = set()
+    candidate_dirs: list[str] = []
 
-    def script_dir(scheme: str) -> str:
-        return sysconfig.get_path("scripts", scheme)
+    # Check the active scheme's scripts directory first, then fall back to all schemes.
+    active_scripts = sysconfig.get_path("scripts")
+    if active_scripts:
+        candidate_dirs.append(active_scripts)
+        seen.add(active_scripts)
+    for scheme in sysconfig.get_scheme_names():
+        scripts_dir = sysconfig.get_path("scripts", scheme)
+        if scripts_dir and scripts_dir not in seen:
+            candidate_dirs.append(scripts_dir)
+            seen.add(scripts_dir)
 
-    def script_exists(dir: str) -> bool:
-        for _, _, files in os.walk(dir):
-            for f in files:
-                name, *_ = os.path.splitext(f)
-                if name == SCRIPT_NAME:
-                    return True
-
-        return False
-
-    paths = list(
-        filter(
-            script_exists,
-            filter(os.path.exists, map(script_dir, sysconfig.get_scheme_names())),
-        )
-    )
-
-    if paths:
-        return Path(paths[0]) / SCRIPT_NAME
+    for scripts_dir in candidate_dirs:
+        candidate = Path(scripts_dir) / exe_name
+        if candidate.is_file():
+            return candidate
 
     return None
 
@@ -37,7 +33,7 @@ def get_maturin_path() -> Path | None:
 if __name__ == "__main__":
     maturin = get_maturin_path()
     if maturin is None:
-        print("Unable to find `maturin` script")
+        print("Unable to find `maturin` script", file=sys.stderr)
         sys.exit(1)
 
     if sys.platform == "win32":

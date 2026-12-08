@@ -139,9 +139,15 @@ impl BuildContextBuilder {
             build_options.python.interpreter.first(),
         )?;
 
+        let target_dir = build_options
+            .cargo
+            .target_dir
+            .clone()
+            .unwrap_or_else(|| cargo_metadata.target_directory.clone().into_std_path_buf());
+
         let wheel_dir = match build_options.output.out {
             Some(ref dir) => dir.clone(),
-            None => PathBuf::from(&cargo_metadata.target_directory).join("wheels"),
+            None => target_dir.join("wheels"),
         };
 
         let (interpreter, host_python) = Self::resolve_interpreters(
@@ -220,12 +226,6 @@ impl BuildContextBuilder {
             );
         }
 
-        let target_dir = build_options
-            .cargo
-            .target_dir
-            .clone()
-            .unwrap_or_else(|| cargo_metadata.target_directory.clone().into_std_path_buf());
-
         let config_targets = pyproject.and_then(|x| x.targets());
         let compile_targets = filter_cargo_targets(&cargo_metadata, &bridge, config_targets)?;
         if compile_targets.is_empty() {
@@ -248,6 +248,13 @@ impl BuildContextBuilder {
         } else {
             Vec::new()
         };
+
+        if pgo && cargo_options.profile.is_none() {
+            // PGO-optimizing a debug build makes no sense, so `--pgo` defaults
+            // to the release profile unless another profile was requested via
+            // CLI (`--profile`/`--release`) or `[tool.maturin] profile`.
+            cargo_options.profile = Some("release".to_string());
+        }
 
         let pgo_command = if pgo {
             let cmd = pyproject
@@ -317,7 +324,11 @@ impl BuildContextBuilder {
         crate_deps: &CrateDependencies,
     ) -> Result<(Vec<PythonInterpreter>, Option<PathBuf>)> {
         let has_import_lib_support = has_windows_import_lib_support(cargo_metadata, crate_deps)?;
-        if sdist_only && env::var_os("MATURIN_TEST_PYTHON").is_none() {
+        #[cfg(test)]
+        let skip_for_sdist_only = sdist_only && env::var_os("MATURIN_TEST_PYTHON").is_none();
+        #[cfg(not(test))]
+        let skip_for_sdist_only = sdist_only;
+        if skip_for_sdist_only {
             return Ok((Vec::new(), None));
         }
 
@@ -375,7 +386,13 @@ impl BuildContextBuilder {
         let auditwheel = build_options
             .platform
             .auditwheel
-            .or_else(|| pyproject.and_then(|x| x.auditwheel()))
+            .or_else(|| {
+                if build_options.platform.skip_auditwheel {
+                    Some(AuditWheelMode::Skip)
+                } else {
+                    pyproject.and_then(|x| x.auditwheel())
+                }
+            })
             .unwrap_or(default_mode);
         (strip, include_debuginfo, auditwheel)
     }
@@ -431,8 +448,9 @@ fn resolve_target(
     let mut target_triple = target_triple;
     let mut universal2 = target_triple == Some(TargetTriple::Universal2);
 
-    // Also try to determine universal2 from ARCHFLAGS environment variable
-    if target_triple.is_none()
+    // Also try to determine universal2 from ARCHFLAGS environment variable on macOS hosts
+    if cfg!(target_os = "macos")
+        && target_triple.is_none()
         && let Ok(arch_flags) = env::var("ARCHFLAGS")
     {
         let arches: HashSet<&str> = arch_flags

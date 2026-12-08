@@ -17,11 +17,80 @@ import shutil
 import struct
 import subprocess
 import sys
+import sysconfig
 from subprocess import SubprocessError
 from typing import Any, Mapping
 
+_RUST_EXTRA_ENV: dict[str, str] | None = None
 
-def get_config() -> dict[str, str]:
+
+def _is_truthy_env(name: str) -> bool:
+    value = os.getenv(name, "").strip().lower()
+    return value not in {"", "0", "false", "no", "off"}
+
+
+def _split_args(value: str) -> list[str]:
+    if not value:
+        return []
+    posix = os.name != "nt"
+    parts = shlex.split(value, posix=posix)
+    if not posix:
+        unquoted: list[str] = []
+        for part in parts:
+            if len(part) >= 2 and part[0] == part[-1] and part[0] in ('"', "'"):
+                unquoted.append(part[1:-1])
+            else:
+                unquoted.append(part)
+        return unquoted
+    return parts
+
+
+def _find_maturin_script_in_distribution(exe_name: str) -> str | None:
+    """Return the `maturin` script installed by the distribution this module was imported from."""
+    try:
+        from importlib import metadata
+    except ImportError:  # Python 3.7
+        return None
+    try:
+        dist = metadata.distribution("maturin")
+    except metadata.PackageNotFoundError:
+        return None
+    # Only trust the distribution that actually provides this module.
+    if os.path.realpath(str(dist.locate_file("maturin/__init__.py"))) != os.path.realpath(__file__):
+        return None
+    for file in dist.files or []:
+        if file.name == exe_name and file.parent.name in ("bin", "Scripts"):
+            candidate = os.path.realpath(str(dist.locate_file(file)))
+            if os.path.isfile(candidate):
+                return candidate
+    return None
+
+
+def _find_maturin_executable() -> str:
+    """Locate the `maturin` binary matching this Python package.
+
+    pip's isolated build environment installs build requirements under a temporary
+    prefix and only exposes their scripts through `PATH`; `sysconfig.get_path("scripts")`
+    still points at the outer environment, which may hold a different maturin version.
+    So prefer the script recorded by this package's own distribution, then `PATH`, and
+    only then the active scheme's scripts directory (e.g. a non-activated virtualenv).
+    """
+    exe_name = "maturin.exe" if sys.platform == "win32" else "maturin"
+    candidate = _find_maturin_script_in_distribution(exe_name)
+    if candidate:
+        return candidate
+    on_path = shutil.which("maturin")
+    if on_path:
+        return on_path
+    scripts_dir = sysconfig.get_path("scripts")
+    if scripts_dir:
+        candidate = os.path.join(scripts_dir, exe_name)
+        if os.path.isfile(candidate):
+            return candidate
+    return "maturin"
+
+
+def get_config() -> dict[str, Any]:
     try:
         import tomllib
     except ModuleNotFoundError:
@@ -36,20 +105,20 @@ def get_maturin_pep517_args(config_settings: Mapping[str, Any] | None = None) ->
     build_args = None
     if config_settings:
         # TODO: Deprecate and remove build-args in favor of maturin.build-args in maturin 2.0
-        build_args = config_settings.get("maturin.build-args", config_settings.get("build-args"))
+        build_args = config_settings.get("maturin.build-args")
+        if build_args is None:
+            build_args = config_settings.get("build-args")
     if build_args is None:
         env_args = os.getenv("MATURIN_PEP517_ARGS", "")
-        args = shlex.split(env_args)
-    elif isinstance(build_args, str):
-        args = shlex.split(build_args)
-    else:
-        args = build_args
-    return args
+        return _split_args(env_args)
+    if isinstance(build_args, str):
+        return _split_args(build_args)
+    return list(build_args)
 
 
 def _get_sys_executable() -> str:
     executable = sys.executable
-    if os.getenv("MATURIN_PEP517_USE_BASE_PYTHON") in {"1", "true"} or get_config().get("use-base-python"):
+    if _is_truthy_env("MATURIN_PEP517_USE_BASE_PYTHON") or get_config().get("use-base-python"):
         # Use the base interpreter path when running inside a venv to avoid recompilation
         # when switching between venvs
         base_executable = sys._base_executable  # type: ignore[attr-defined]
@@ -68,22 +137,80 @@ def _additional_pep517_args() -> list[str]:
 
 
 def _has_interpreter_arg(args: list[str]) -> bool:
-    """Return True if `args` already contains a `--interpreter`/`-i` flag."""
+    """Return True if `args` already contains an interpreter selection flag."""
     for arg in args:
-        if arg in ("--interpreter", "-i") or arg.startswith("--interpreter="):
+        if (
+            arg in ("--interpreter", "-i", "--find-interpreter")
+            or arg.startswith("--interpreter=")
+            or (arg.startswith("-i") and len(arg) > 2)
+        ):
             return True
     return False
 
 
+def _has_compatibility_arg(args: list[str]) -> bool:
+    """Return True if `args` already contains a `--compatibility` / `--manylinux` flag."""
+    for arg in args:
+        if arg in ("--compatibility", "--manylinux") or arg.startswith(("--compatibility=", "--manylinux=")):
+            return True
+    return False
+
+
+def _has_out_arg(args: list[str]) -> bool:
+    """Return True if `args` already contains an `--out` / `-o` flag."""
+    for arg in args:
+        if arg in ("--out", "-o") or arg.startswith("--out=") or (arg.startswith("-o") and len(arg) > 2):
+            return True
+    return False
+
+
+def _extract_manifest_path_args(args: list[str]) -> list[str]:
+    """Extract `-m`/`--manifest-path` arguments from build args for `write-sdist`."""
+    extracted: list[str] = []
+    idx = 0
+    while idx < len(args):
+        arg = args[idx]
+        if arg in ("--manifest-path", "-m"):
+            if idx + 1 < len(args):
+                extracted.extend(["--manifest-path", args[idx + 1]])
+                idx += 2
+                continue
+        elif arg.startswith("--manifest-path="):
+            extracted.append(arg)
+        elif arg.startswith("-m") and len(arg) > 2:
+            extracted.extend(["--manifest-path", arg[2:]])
+        idx += 1
+    return extracted
+
+
 def _get_env() -> dict[str, str] | None:
-    if not os.environ.get("MATURIN_NO_INSTALL_RUST") and not shutil.which("cargo"):
+    global _RUST_EXTRA_ENV
+    if _RUST_EXTRA_ENV is not None:
+        return {**os.environ, **_RUST_EXTRA_ENV}
+    if not _is_truthy_env("MATURIN_NO_INSTALL_RUST") and not shutil.which("cargo"):
         from puccinialin import setup_rust
 
         print("Rust not found, installing into a temporary directory")
-        extra_env = setup_rust()
-        return {**os.environ, **extra_env}
-    else:
-        return None
+        _RUST_EXTRA_ENV = setup_rust()
+        return {**os.environ, **_RUST_EXTRA_ENV}
+    return None
+
+
+def _run_maturin(command: list[str], env: dict[str, str] | None) -> str:
+    print("Running `{}`".format(" ".join(command)))
+    sys.stdout.flush()
+    result = subprocess.run(command, stdout=subprocess.PIPE, env=env, check=False)
+    sys.stdout.buffer.write(result.stdout)
+    sys.stdout.flush()
+    if result.returncode != 0:
+        sys.stderr.write(f"Error: command {command} returned non-zero exit status {result.returncode}\n")
+        sys.exit(result.returncode)
+    output = result.stdout.decode(errors="replace").strip()
+    lines = output.splitlines()
+    if not lines:
+        sys.stderr.write(f"Error: command {command} produced no output\n")
+        sys.exit(1)
+    return lines[-1]
 
 
 # noinspection PyUnusedLocal
@@ -95,7 +222,7 @@ def _build_wheel(
 ) -> str:
     # PEP 517 specifies that only `sys.executable` points to the correct
     # python interpreter
-    base_command = ["maturin", "pep517", "build-wheel"]
+    base_command = [_find_maturin_executable(), "pep517", "build-wheel"]
     options = _additional_pep517_args()
     if editable:
         options.append("--editable")
@@ -109,9 +236,12 @@ def _build_wheel(
     if not _has_interpreter_arg(options):
         base_command.extend(["-i", _get_sys_executable()])
 
-    if "--compatibility" not in options and "--manylinux" not in options:
+    if not _has_compatibility_arg(options):
         # default to off if not otherwise specified
         options = ["--compatibility", "off", *options]
+
+    if not _has_out_arg(options):
+        options = ["--out", wheel_directory, *options]
 
     command = [*base_command, *options]
 
@@ -121,18 +251,11 @@ def _build_wheel(
             env = os.environ.copy()
         env["MATURIN_PEP517_METADATA_DIR"] = metadata_directory
 
-    print("Running `{}`".format(" ".join(command)))
-    sys.stdout.flush()
-    result = subprocess.run(command, stdout=subprocess.PIPE, env=env, check=False)
-    sys.stdout.buffer.write(result.stdout)
-    sys.stdout.flush()
-    if result.returncode != 0:
-        sys.stderr.write(f"Error: command {command} returned non-zero exit status {result.returncode}\n")
-        sys.exit(1)
-    output = result.stdout.decode(errors="replace")
-    wheel_path = output.strip().splitlines()[-1]
+    wheel_path = _run_maturin(command, env)
     filename = os.path.basename(wheel_path)
-    shutil.copy2(wheel_path, os.path.join(wheel_directory, filename))
+    dest_path = os.path.join(wheel_directory, filename)
+    if os.path.abspath(wheel_path) != os.path.abspath(dest_path):
+        shutil.copy2(wheel_path, dest_path)
     return filename
 
 
@@ -147,18 +270,11 @@ def build_wheel(
 
 # noinspection PyUnusedLocal
 def build_sdist(sdist_directory: str, config_settings: Mapping[str, Any] | None = None) -> str:
-    command = ["maturin", "pep517", "write-sdist", "--sdist-directory", sdist_directory]
-
-    print("Running `{}`".format(" ".join(command)))
-    sys.stdout.flush()
-    result = subprocess.run(command, stdout=subprocess.PIPE, env=_get_env(), check=False)
-    sys.stdout.buffer.write(result.stdout)
-    sys.stdout.flush()
-    if result.returncode != 0:
-        sys.stderr.write(f"Error: command {command} returned non-zero exit status {result.returncode}\n")
-        sys.exit(1)
-    output = result.stdout.decode(errors="replace")
-    return output.strip().splitlines()[-1]
+    command = [_find_maturin_executable(), "pep517", "write-sdist", "--sdist-directory", sdist_directory]
+    manifest_args = _extract_manifest_path_args(get_maturin_pep517_args(config_settings))
+    if manifest_args:
+        command.extend(manifest_args)
+    return _run_maturin(command, _get_env())
 
 
 # noinspection PyUnusedLocal
@@ -167,7 +283,7 @@ def get_requires_for_build_wheel(config_settings: Mapping[str, Any] | None = Non
         requirements = ["cffi"]
     else:
         requirements = []
-    if not os.environ.get("MATURIN_NO_INSTALL_RUST") and not shutil.which("cargo"):
+    if not _is_truthy_env("MATURIN_NO_INSTALL_RUST") and not shutil.which("cargo"):
         requirements += ["puccinialin"]
     return requirements
 
@@ -188,7 +304,7 @@ get_requires_for_build_editable = get_requires_for_build_wheel
 # noinspection PyUnusedLocal
 def get_requires_for_build_sdist(config_settings: Mapping[str, Any] | None = None) -> list[str]:
     requirements = []
-    if not os.environ.get("MATURIN_NO_INSTALL_RUST") and not shutil.which("cargo"):
+    if not _is_truthy_env("MATURIN_NO_INSTALL_RUST") and not shutil.which("cargo"):
         requirements += ["puccinialin"]
     return requirements
 
@@ -218,34 +334,28 @@ def prepare_metadata_for_build_wheel(metadata_directory: str, config_settings: M
         sys.exit(1)
 
     command = [
-        "maturin",
+        _find_maturin_executable(),
         "pep517",
         "write-dist-info",
         "--metadata-directory",
         metadata_directory,
     ]
-    command.extend(_additional_pep517_args())
+    options = _additional_pep517_args()
     pep517_args = get_maturin_pep517_args(config_settings)
     if pep517_args:
-        command.extend(pep517_args)
+        options.extend(pep517_args)
 
     # PEP 517 specifies that only `sys.executable` points to the correct python
     # interpreter. Only auto-inject it if the user has not already supplied one
     # via MATURIN_PEP517_ARGS / config_settings, otherwise we'd pass
     # `--interpreter` twice and trip the strict arity check in maturin.
-    if not _has_interpreter_arg(command):
+    # Insert it before the user args: they may end with `-- <rustc args>`, and
+    # anything appended after that would be forwarded to rustc.
+    if not _has_interpreter_arg(options):
         command.extend(["--interpreter", _get_sys_executable()])
+    command.extend(options)
 
-    print("Running `{}`".format(" ".join(command)))
-    try:
-        _output = subprocess.check_output(command, env=env)
-    except subprocess.CalledProcessError as e:
-        sys.stderr.write(f"Error running maturin: {e}\n")
-        sys.exit(1)
-    sys.stdout.buffer.write(_output)
-    sys.stdout.flush()
-    output = _output.decode(errors="replace")
-    return output.strip().splitlines()[-1]
+    return _run_maturin(command, env)
 
 
 # Metadata for editable are the same as for a wheel

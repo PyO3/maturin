@@ -81,36 +81,6 @@ fn platform_config_for(
     })
 }
 
-fn arch_list(platform: Platform, platform_config: Option<&PlatformCIConfig>) -> Vec<String> {
-    match platform_config {
-        Some(config) if config.target.is_some() => config
-            .target
-            .as_ref()
-            .unwrap()
-            .iter()
-            .map(|t| t.arch.clone())
-            .collect(),
-        Some(config) if config.targets.is_some() => config.targets.clone().unwrap(),
-        _ => platform
-            .default_targets()
-            .iter()
-            .map(|target| (*target).to_string())
-            .collect(),
-    }
-}
-
-fn find_target_config<'a>(
-    platform_config: Option<&'a PlatformCIConfig>,
-    arch: &str,
-) -> Option<&'a TargetCIConfig> {
-    platform_config.and_then(|config| {
-        config
-            .target
-            .as_ref()
-            .and_then(|targets| targets.iter().find(|target| target.arch == arch))
-    })
-}
-
 /// Resolve targets for a given platform from pyproject config + hardcoded defaults.
 pub(crate) fn resolve_platform_targets(
     platform: Platform,
@@ -122,9 +92,30 @@ pub(crate) fn resolve_platform_targets(
         validate_platform_config(&platform_name, config)?;
     }
 
-    let mut resolved = Vec::new();
-    for arch in arch_list(platform, platform_config) {
-        let per_target = find_target_config(platform_config, &arch);
+    let target_entries: Vec<(String, Option<&TargetCIConfig>)> = match platform_config {
+        Some(config) if config.target.is_some() => config
+            .target
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|t| (t.arch.clone(), Some(t)))
+            .collect(),
+        Some(config) if config.targets.is_some() => config
+            .targets
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|a| (a.clone(), None))
+            .collect(),
+        _ => platform
+            .default_targets()
+            .iter()
+            .map(|target| ((*target).to_string(), None))
+            .collect(),
+    };
+
+    let mut resolved = Vec::with_capacity(target_entries.len());
+    for (arch, per_target) in target_entries {
         let python_arch = platform.default_python_arch(&arch);
 
         let pt = |field: fn(&CIConfigOverrides) -> &Option<String>| {

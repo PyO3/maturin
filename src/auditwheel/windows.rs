@@ -50,15 +50,22 @@ impl WheelRepairer for WindowsRepairer {
             // default `patch_required` returning all-false for Editable.
             PatchKind::Editable => return Ok(()),
         };
-        // Build a lookup from original name → new name.
+        // Build a case-insensitive lookup from lowercase original name → (original_name, new_name).
         // Include aliases so all names pointing to the same file are rewritten.
-        let mut replacements: Vec<(&str, &str)> = Vec::new();
+        let mut replacements_map: std::collections::HashMap<String, (&str, &str)> =
+            std::collections::HashMap::new();
         for l in grafted {
-            if l.original_name != l.new_name {
-                replacements.push((l.original_name.as_str(), l.new_name.as_str()));
+            if !l.original_name.eq_ignore_ascii_case(&l.new_name) {
+                replacements_map
+                    .entry(l.original_name.to_ascii_lowercase())
+                    .or_insert((l.original_name.as_str(), l.new_name.as_str()));
             }
             for alias in &l.aliases {
-                replacements.push((alias.as_str(), l.new_name.as_str()));
+                if !alias.eq_ignore_ascii_case(&l.new_name) {
+                    replacements_map
+                        .entry(alias.to_ascii_lowercase())
+                        .or_insert((alias.as_str(), l.new_name.as_str()));
+                }
             }
         }
 
@@ -74,10 +81,9 @@ impl WheelRepairer for WindowsRepairer {
                 .iter()
                 .map(|lib| lib.name.to_ascii_lowercase())
                 .collect();
-            let artifact_replacements: Vec<(&str, &str)> = replacements
+            let artifact_replacements: Vec<(&str, &str)> = artifact_deps
                 .iter()
-                .filter(|(old, _)| artifact_deps.contains(&old.to_ascii_lowercase()))
-                .copied()
+                .filter_map(|dep| replacements_map.get(dep).copied())
                 .collect();
             if !artifact_replacements.is_empty() {
                 super::pe_patch::replace_needed(&aa.artifact.path, &artifact_replacements)
@@ -95,12 +101,7 @@ impl WheelRepairer for WindowsRepairer {
             let lib_replacements: Vec<(&str, &str)> = lib
                 .needed
                 .iter()
-                .filter_map(|n| {
-                    replacements
-                        .iter()
-                        .find(|(old, _)| old.eq_ignore_ascii_case(n))
-                        .map(|(old, new)| (*old, *new))
-                })
+                .filter_map(|n| replacements_map.get(&n.to_ascii_lowercase()).copied())
                 .collect();
             if !lib_replacements.is_empty() {
                 super::pe_patch::replace_needed(&lib.dest_path, &lib_replacements).with_context(
@@ -116,6 +117,8 @@ impl WheelRepairer for WindowsRepairer {
 
     fn init_py_patch(&self, libs_dir_name: &str, depth: usize) -> Option<String> {
         let pardir_chain = "os.pardir, ".repeat(depth);
+        let escaped_libs_dir =
+            serde_json::to_string(libs_dir_name).unwrap_or_else(|_| format!("\"{libs_dir_name}\""));
         // Note: Conda CPython 3.8-3.9 has a bug where os.add_dll_directory() doesn't
         // work correctly. Delvewheel detects Conda via `Anaconda_GetVersion` or
         // "packaged by conda-forge" in sys.version and falls back to LoadLibraryExW.
@@ -128,7 +131,7 @@ impl WheelRepairer for WindowsRepairer {
              def _maturin_dll_patch():\n\
              \x20   import os\n\
              \x20   import sys\n\
-             \x20   libs_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), {pardir_chain}\"{libs_dir_name}\"))\n\
+             \x20   libs_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), {pardir_chain}{escaped_libs_dir}))\n\
              \x20   if os.path.isdir(libs_dir):\n\
              \x20       if sys.version_info >= (3, 8) and hasattr(os, 'add_dll_directory'):\n\
              \x20           os.add_dll_directory(libs_dir)\n\

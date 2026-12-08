@@ -6,7 +6,6 @@ mod macos;
 mod macos_sign;
 mod musllinux;
 pub mod patchelf;
-#[cfg(feature = "auditwheel")]
 pub(crate) mod pe_patch;
 mod platform_tag;
 mod policy;
@@ -15,7 +14,6 @@ mod repair;
 pub mod sbom;
 #[cfg(feature = "sbom")]
 mod whichprovides;
-#[cfg(feature = "auditwheel")]
 mod windows;
 
 pub use audit::*;
@@ -27,5 +25,4 @@ pub use policy::Policy;
 pub use repair::{
     AuditResult, AuditedArtifact, PatchKind, WheelRepairer, log_grafted_libs, prepare_grafted_libs,
 };
-#[cfg(feature = "auditwheel")]
 pub use windows::WindowsRepairer;

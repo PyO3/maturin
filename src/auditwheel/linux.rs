@@ -8,7 +8,7 @@
 //! checking, and binary patching via `patchelf` (SONAME, DT_NEEDED, RPATH).
 
 use super::audit::{get_sysroot_path, relpath};
-use super::musllinux::{find_musl_libc, get_musl_version};
+use super::musllinux::host_musl_version;
 use super::policy::{MANYLINUX_POLICIES, MUSLLINUX_POLICIES, Policy};
 use super::repair::{AuditResult, AuditedArtifact, GraftedLib, PatchKind, WheelRepairer};
 use super::{PlatformTag, patchelf};
@@ -19,6 +19,7 @@ use fs_err::File;
 use goblin::elf::{Elf, sym::STB_WEAK, sym::STT_FUNC};
 use lddtree::Library;
 use once_cell::sync::Lazy;
+use path_slash::PathExt as _;
 use regex::Regex;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
@@ -60,20 +61,20 @@ pub enum AuditWheelError {
     #[error(
         "Your library is not {0} compliant because it links the following forbidden libraries: {1:?}"
     )]
-    LinksForbiddenLibrariesError(Policy, Vec<String>),
+    LinksForbiddenLibrariesError(Box<Policy>, Vec<String>),
     /// The elf file isn't manylinux/musllinux compatible. Contains the list of offending
     /// libraries.
     #[error(
         "Your library is not {0} compliant because of the presence of too-recent versioned symbols: {1:?}. Consider building in a manylinux docker container"
     )]
-    VersionedSymbolTooNewError(Policy, Vec<String>),
+    VersionedSymbolTooNewError(Box<Policy>, Vec<String>),
     /// The elf file isn't manylinux/musllinux compatible. Contains the list of offending
     /// libraries with blacked-list symbols.
     #[error("Your library is not {0} compliant because it depends on black-listed symbols: {1:?}")]
-    BlackListedSymbolsError(Policy, Vec<String>),
+    BlackListedSymbolsError(Box<Policy>, Vec<String>),
     /// The elf file isn't manylinux/musllinux compatible. Contains unsupported architecture
     #[error("Your library is not {0} compliant because it has unsupported architecture: {1}")]
-    UnsupportedArchitecture(Policy, String),
+    UnsupportedArchitecture(Box<Policy>, String),
     /// This platform tag isn't defined by auditwheel yet
     #[error(
         "{0} compatibility policy is not defined by auditwheel yet, pass `--auditwheel=skip` to proceed anyway"
@@ -137,11 +138,7 @@ fn find_versioned_libraries(elf: &Elf) -> Vec<VersionedLibrary> {
 }
 
 /// Find incompliant symbols from symbol versions
-#[allow(clippy::result_large_err)]
-fn find_incompliant_symbols(
-    elf: &Elf,
-    symbol_versions: &[String],
-) -> Result<Vec<String>, AuditWheelError> {
+fn find_incompliant_symbols(elf: &Elf, symbol_versions: &[String]) -> Vec<String> {
     let mut symbols = Vec::new();
     let strtab = &elf.strtab;
     for sym in &elf.syms {
@@ -154,10 +151,33 @@ fn find_incompliant_symbols(
             }
         }
     }
-    Ok(symbols)
+    // Stripped binaries lack `.symtab`; fall back to `.dynsym` + `.gnu.version` when available.
+    if symbols.is_empty()
+        && let (Some(versym), Some(verneed)) = (&elf.versym, &elf.verneed)
+    {
+        let mut ver_index_to_name: HashMap<u16, String> = HashMap::new();
+        for need_file in verneed.iter() {
+            for need_ver in need_file.iter() {
+                if let Some(aux_name) = elf.dynstrtab.get_at(need_ver.vna_name) {
+                    ver_index_to_name.insert(need_ver.vna_other, aux_name.to_string());
+                }
+            }
+        }
+        for (sym, vs) in elf.dynsyms.iter().zip(versym.iter()) {
+            if sym.st_type() == STT_FUNC {
+                let ver_idx = vs.version();
+                if let Some(ver_name) = ver_index_to_name.get(&ver_idx)
+                    && symbol_versions.contains(ver_name)
+                    && let Some(name) = elf.dynstrtab.get_at(sym.st_name)
+                {
+                    symbols.push(format!("{name}@{ver_name}"));
+                }
+            }
+        }
+    }
+    symbols
 }
 
-#[allow(clippy::result_large_err)]
 fn policy_is_satisfied(
     policy: &Policy,
     elf: &Elf,
@@ -167,7 +187,7 @@ fn policy_is_satisfied(
     allow_linking_libpython: bool,
 ) -> Result<(), AuditWheelError> {
     let arch_versions = &policy.symbol_versions.get(arch).ok_or_else(|| {
-        AuditWheelError::UnsupportedArchitecture(policy.clone(), arch.to_string())
+        AuditWheelError::UnsupportedArchitecture(Box::new(policy.clone()), arch.to_string())
     })?;
     let mut offending_libs = HashSet::new();
     let mut offending_versioned_syms = HashSet::new();
@@ -207,6 +227,9 @@ fn policy_is_satisfied(
     }
     for library in versioned_libraries {
         if !policy.lib_whitelist.contains(&library.name) {
+            if allow_linking_libpython && IS_LIBPYTHON.is_match(&library.name) {
+                continue;
+            }
             offending_libs.insert(library.name.clone());
             continue;
         }
@@ -227,7 +250,7 @@ fn policy_is_satisfied(
                     .iter()
                     .map(|v| format!("{name}_{v}"))
                     .collect();
-                let offending_symbols = find_incompliant_symbols(elf, &offending_symbol_versions)?;
+                let offending_symbols = find_incompliant_symbols(elf, &offending_symbol_versions);
                 let offender = if offending_symbols.is_empty() {
                     format!(
                         "{} offending versions: {}",
@@ -252,42 +275,46 @@ fn policy_is_satisfied(
             .map(|(lib, syms)| format!("{}: {}", lib, syms.join(", ")))
             .collect();
         return Err(AuditWheelError::BlackListedSymbolsError(
-            policy.clone(),
+            Box::new(policy.clone()),
             offenders,
         ));
     }
     // Check for too-recent versioned symbols
     if !offending_versioned_syms.is_empty() {
         return Err(AuditWheelError::VersionedSymbolTooNewError(
-            policy.clone(),
+            Box::new(policy.clone()),
             offending_versioned_syms.into_iter().collect(),
         ));
     }
-    // Check for libpython and forbidden libraries
+    // Check for libpython and forbidden libraries.
+    // Always reject libpython when not allowed, even if other external libraries are also linked.
     let offenders: Vec<String> = offending_libs.into_iter().collect();
+    if !allow_linking_libpython
+        && let Some(lib) = offenders.iter().find(|lib| IS_LIBPYTHON.is_match(lib))
+    {
+        return Err(AuditWheelError::LinksLibPythonError(lib.clone()));
+    }
     match offenders.as_slice() {
         [] => Ok(()),
-        [lib] if IS_LIBPYTHON.is_match(lib) => {
-            Err(AuditWheelError::LinksLibPythonError(lib.clone()))
-        }
         offenders => Err(AuditWheelError::LinksForbiddenLibrariesError(
-            policy.clone(),
+            Box::new(policy.clone()),
             offenders.to_vec(),
         )),
     }
 }
 
-fn get_default_platform_policies() -> Vec<Policy> {
-    if let Ok(Some(musl_libc)) = find_musl_libc()
-        && let Ok(Some((major, minor))) = get_musl_version(musl_libc)
-    {
-        return MUSLLINUX_POLICIES
-            .iter()
-            .filter(|policy| {
-                policy.name == "linux" || policy.name == format!("musllinux_{major}_{minor}")
-            })
-            .cloned()
-            .collect();
+fn get_default_platform_policies(target: &Target) -> Vec<Policy> {
+    if target.is_musl_libc() {
+        if let Some((major, minor)) = host_musl_version() {
+            return MUSLLINUX_POLICIES
+                .iter()
+                .filter(|policy| {
+                    policy.name == "linux" || policy.name == format!("musllinux_{major}_{minor}")
+                })
+                .cloned()
+                .collect();
+        }
+        return MUSLLINUX_POLICIES.clone();
     }
     MANYLINUX_POLICIES.clone()
 }
@@ -303,7 +330,6 @@ fn get_default_platform_policies() -> Vec<Policy> {
 /// a higher version would be possible.
 ///
 /// Does nothing for `platform_tag` set to `Off`/`Linux` or non-linux platforms.
-#[allow(clippy::result_large_err)]
 fn auditwheel_rs(
     artifact: &BuildArtifact,
     target: &Target,
@@ -339,7 +365,7 @@ fn auditwheel_rs(
             })
             .collect(),
         None => {
-            let mut policies = get_default_platform_policies();
+            let mut policies = get_default_platform_policies(target);
             for policy in &mut policies {
                 policy.fixup_musl_libc_so_name(target.target_arch());
             }
@@ -520,9 +546,11 @@ impl ElfRepairer {
         }
 
         // Set soname and rpath on each grafted library.
+        // Always set `$ORIGIN` if the library had an RPATH or depends on another grafted library.
         for lib in grafted {
             patchelf::set_soname(&lib.dest_path, &lib.new_name)?;
-            if !lib.rpath.is_empty() {
+            let has_grafted_deps = lib.needed.iter().any(|n| name_map.contains_key(n.as_str()));
+            if !lib.rpath.is_empty() || has_grafted_deps {
                 patchelf::set_rpath(&lib.dest_path, &"$ORIGIN".to_string())?;
             }
         }
@@ -575,12 +603,24 @@ impl ElfRepairer {
             if aa.external_libs.is_empty() {
                 continue;
             }
-            let mut new_rpaths = patchelf::get_rpath(&aa.artifact.path)?;
-            let new_rpath = Path::new("$ORIGIN").join(relpath(libs_dir, artifact_dir)?);
-            let new_rpath = new_rpath.to_str().with_context(|| {
-                format!("computed rpath is not valid UTF-8: {}", new_rpath.display())
-            })?;
-            new_rpaths.push(new_rpath.to_string());
+            let old_rpaths = patchelf::get_rpath(&aa.artifact.path)?;
+            let rel = relpath(libs_dir, artifact_dir)?;
+            let rel_slash = rel
+                .to_slash()
+                .with_context(|| format!("computed rpath is not valid UTF-8: {}", rel.display()))?;
+            let origin_rpath = if rel_slash.is_empty() {
+                "$ORIGIN".to_string()
+            } else {
+                format!("$ORIGIN/{rel_slash}")
+            };
+            // Prepend `$ORIGIN/...` ahead of any existing relative RPATHs and drop
+            // build-host absolute paths so bundled `.libs/` takes precedence.
+            let mut new_rpaths = vec![origin_rpath.clone()];
+            for r in old_rpaths {
+                if !r.starts_with('/') && r != origin_rpath && !new_rpaths.contains(&r) {
+                    new_rpaths.push(r);
+                }
+            }
             let new_rpath = new_rpaths.join(":");
             patchelf::set_rpath(&aa.artifact.path, &new_rpath)?;
         }
@@ -589,6 +629,7 @@ impl ElfRepairer {
     }
 
     fn patch_editable(&self, audited: &[AuditedArtifact]) -> Result<()> {
+        let mut patchelf_verified = false;
         for aa in audited {
             if aa.artifact.linked_paths.is_empty() {
                 continue;
@@ -596,9 +637,16 @@ impl ElfRepairer {
             let old_rpaths = patchelf::get_rpath(&aa.artifact.path)?;
             let mut new_rpaths = old_rpaths.clone();
             for path in &aa.artifact.linked_paths {
-                if !old_rpaths.contains(path) {
+                if !new_rpaths.contains(path) {
                     new_rpaths.push(path.to_string());
                 }
+            }
+            if new_rpaths == old_rpaths {
+                continue;
+            }
+            if !patchelf_verified {
+                patchelf::verify_patchelf()?;
+                patchelf_verified = true;
             }
             let new_rpath = new_rpaths.join(":");
             if let Err(err) = patchelf::set_rpath(&aa.artifact.path, &new_rpath) {
@@ -617,7 +665,6 @@ impl ElfRepairer {
 ///
 /// Uses lddtree to resolve dependencies, then filters out the dynamic linker,
 /// musl libc, and libraries on the policy whitelist.
-#[allow(clippy::result_large_err)]
 fn find_external_libs(
     artifact: impl AsRef<Path>,
     policy: &Policy,
@@ -716,6 +763,10 @@ fn unsatisfied_symbol_versions(
     arch: &str,
     versioned_libraries: &[VersionedLibrary],
 ) -> Vec<String> {
+    // The unconstrained `linux` fallback imposes no symbol-version restrictions.
+    if policy.name == "linux" {
+        return Vec::new();
+    }
     let arch_versions = match policy.symbol_versions.get(arch) {
         Some(v) => v,
         None => return vec!["(unsupported arch)".to_string()],
@@ -758,7 +809,7 @@ fn check_external_libs_policy(
     } else if policy.name.starts_with("manylinux") {
         MANYLINUX_POLICIES.clone()
     } else {
-        get_default_platform_policies()
+        get_default_platform_policies(target)
     };
     for p in &mut platform_policies {
         p.fixup_musl_libc_so_name(target.target_arch());
@@ -794,6 +845,7 @@ fn check_external_libs_policy(
         if unsatisfied.is_empty() {
             continue;
         }
+        let mut matched = false;
         for candidate in platform_policies.iter() {
             if candidate.priority > result.priority {
                 continue;
@@ -808,15 +860,24 @@ fn check_external_libs_policy(
                     offenders.push(format!("{} ({})", lib.name, unsatisfied.join(", ")));
                     result = candidate.clone();
                 }
+                matched = true;
                 break;
             }
+        }
+        if !matched && result.name != "linux" {
+            debug!(
+                "Downgrading tag to linux because external library {} requires {}",
+                lib.name,
+                unsatisfied.join(", "),
+            );
+            offenders.push(format!("{} ({})", lib.name, unsatisfied.join(", ")));
+            result = Policy::default();
         }
     }
     Ok((result, offenders))
 }
 
 /// Extract library search paths from RUSTFLAGS configuration.
-#[cfg_attr(test, allow(dead_code))]
 fn extract_rustflags_library_paths(manifest_path: &Path, target: &Target) -> Option<Vec<PathBuf>> {
     let manifest_dir = manifest_path.parent()?;
     let config = cargo_config2::Config::load_with_cwd(manifest_dir).ok()?;

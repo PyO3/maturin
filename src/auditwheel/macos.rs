@@ -16,6 +16,7 @@ use anyhow::{Context, Result, bail};
 use arwen::macho::MachoContainer;
 use fat_macho::{Error as FatMachoError, FatReader};
 use lddtree::Library;
+use path_slash::PathExt as _;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
@@ -39,7 +40,7 @@ impl WheelRepairer for MacOSRepairer {
         // lddtree can only analyze one arch at a time from a fat binary.
         if !artifact.thin_artifacts.is_empty() {
             let mut all_libs: Vec<Library> = Vec::new();
-            let mut seen_realpaths: HashMap<PathBuf, usize> = HashMap::new();
+            let mut seen_lib_keys: HashSet<(PathBuf, String)> = HashSet::new();
             let mut arch_requirements: HashMap<PathBuf, HashSet<String>> = HashMap::new();
 
             for thin in &artifact.thin_artifacts {
@@ -53,10 +54,10 @@ impl WheelRepairer for MacOSRepairer {
                             .or_default()
                             .insert(thin.arch.clone());
 
-                        // Deduplicate by realpath — the same dylib may be needed
-                        // by both arches but should only be bundled once.
-                        if !seen_realpaths.contains_key(realpath) {
-                            seen_realpaths.insert(realpath.clone(), all_libs.len());
+                        // Deduplicate by (realpath, install_name) so alternate install names
+                        // referenced by another slice are preserved as aliases in
+                        // `prepare_grafted_libs`.
+                        if seen_lib_keys.insert((realpath.clone(), lib.name.clone())) {
                             all_libs.push(lib);
                         }
                     } else {
@@ -120,7 +121,7 @@ impl WheelRepairer for MacOSRepairer {
             // silently loading a different version of the library from the
             // system. All actual consumers are rewritten to use
             // `@loader_path`-relative references.
-            let new_install_id = format!("/DLC/{}/{}", libs_dir.display(), lib.new_name);
+            let new_install_id = format!("/DLC/{}/{}", libs_dir.to_slash_lossy(), lib.new_name);
 
             // Collect rpaths to remove (absolute rpaths only).
             let rpaths_to_remove: Vec<&str> = lib
@@ -186,8 +187,13 @@ impl WheelRepairer for MacOSRepairer {
                 .iter()
                 .filter(|(old, _)| artifact_deps.contains(**old))
                 .map(|(old, new)| {
-                    let relative = Path::new("@loader_path").join(&rel).join(new);
-                    (*old, relative.to_string_lossy().into_owned())
+                    let rel_slash = rel.to_slash_lossy();
+                    let relative = if rel_slash.is_empty() {
+                        format!("@loader_path/{new}")
+                    } else {
+                        format!("@loader_path/{rel_slash}/{new}")
+                    };
+                    (*old, relative)
                 })
                 .collect();
 
@@ -310,9 +316,13 @@ fn is_libpython(name: &str) -> bool {
     }) {
         return true;
     }
-    // Check for traditional libpython dylib
+    // Check for traditional libpython dylib (e.g. libpython3.12.dylib, libpython3.13t.dylib, libpython3.dylib)
     let leaf = leaf_filename(name);
-    leaf.starts_with("libpython3")
+    if let Some(rest) = leaf.strip_prefix("libpython3") {
+        rest.starts_with('.') || rest.starts_with("t.") || rest.starts_with("d.")
+    } else {
+        false
+    }
 }
 
 /// Decide whether a dependency should be bundled or ignored.
@@ -346,10 +356,11 @@ fn find_external_libs(
     ld_paths: Vec<PathBuf>,
     sysroot: &Path,
 ) -> Result<Vec<Library>> {
+    let analyzer = lddtree::DependencyAnalyzer::new(sysroot.to_path_buf());
     let analyzer = if ld_paths.is_empty() {
-        lddtree::DependencyAnalyzer::default()
+        analyzer
     } else {
-        lddtree::DependencyAnalyzer::default().library_paths(ld_paths)
+        analyzer.library_paths(ld_paths)
     };
     let deps = analyzer
         .analyze(artifact.as_ref())

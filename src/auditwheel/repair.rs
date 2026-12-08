@@ -261,6 +261,7 @@ pub fn prepare_grafted_libs(
     let mut grafted = Vec::new();
     let mut libs_copied = HashSet::new();
     let mut realpath_to_idx: HashMap<PathBuf, usize> = HashMap::new();
+    let mut new_name_to_idx: HashMap<String, usize> = HashMap::new();
 
     for lib in audited.iter().flat_map(|a| &a.external_libs) {
         let source_path = lib.realpath.clone().with_context(|| {
@@ -276,10 +277,36 @@ pub fn prepare_grafted_libs(
             if lib.name != existing.original_name && !existing.aliases.contains(&lib.name) {
                 existing.aliases.push(lib.name.clone());
             }
+            for needed in &lib.needed {
+                if !existing.needed.contains(needed) {
+                    existing.needed.push(needed.clone());
+                }
+            }
             continue;
         }
 
         let new_name = hashed_lib_name(&lib.name, &source_path)?;
+
+        // Identical-content libraries at different paths share the same hashed `new_name`.
+        // Merge into the existing GraftedLib rather than overwriting `dest_path` and
+        // emitting duplicate entries into the wheel.
+        if let Some(&idx) = new_name_to_idx.get(&new_name) {
+            let existing: &mut GraftedLib = &mut grafted[idx];
+            if lib.name != existing.original_name && !existing.aliases.contains(&lib.name) {
+                existing.aliases.push(lib.name.clone());
+            }
+            for needed in &lib.needed {
+                if !existing.needed.contains(needed) {
+                    existing.needed.push(needed.clone());
+                }
+            }
+            if let Some(reqs) = arch_requirements.and_then(|reqs| reqs.get(&source_path)) {
+                existing.required_archs.extend(reqs.iter().cloned());
+            }
+            realpath_to_idx.insert(source_path, idx);
+            continue;
+        }
+
         let dest_path = temp_dir.join(&new_name);
 
         fs::copy(&source_path, &dest_path)?;
@@ -291,6 +318,7 @@ pub fn prepare_grafted_libs(
 
         let idx = grafted.len();
         realpath_to_idx.insert(source_path.clone(), idx);
+        new_name_to_idx.insert(new_name.clone(), idx);
         libs_copied.insert(source_path.clone());
 
         // Get required architectures for this library (universal2 only).

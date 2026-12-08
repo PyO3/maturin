@@ -1,12 +1,10 @@
 #[cfg(feature = "auditwheel")]
 use crate::auditwheel::MacOSRepairer;
-#[cfg(feature = "auditwheel")]
-use crate::auditwheel::WindowsRepairer;
 #[cfg(feature = "sbom")]
 use crate::auditwheel::get_sysroot_path;
 use crate::auditwheel::{
     AuditResult, AuditWheelMode, AuditedArtifact, ElfRepairer, PatchKind, PlatformTag, Policy,
-    WheelRepairer, log_grafted_libs, prepare_grafted_libs,
+    WheelRepairer, WindowsRepairer, log_grafted_libs, prepare_grafted_libs,
 };
 use crate::compile::CargoOutputState;
 #[cfg(feature = "sbom")]
@@ -69,17 +67,10 @@ impl BuildContext {
                 None
             }
         } else if self.project.target.is_windows() {
-            #[cfg(feature = "auditwheel")]
-            {
-                let is_pypy = python_interpreter
-                    .map(|p| p.interpreter_kind.is_pypy())
-                    .unwrap_or(false);
-                Some(Box::new(WindowsRepairer { is_pypy }))
-            }
-            #[cfg(not(feature = "auditwheel"))]
-            {
-                None
-            }
+            let is_pypy = python_interpreter
+                .map(|p| p.interpreter_kind.is_pypy())
+                .unwrap_or(false);
+            Some(Box::new(WindowsRepairer { is_pypy }))
         } else {
             None
         }

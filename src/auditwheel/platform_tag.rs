@@ -49,8 +49,8 @@ impl PlatformTag {
 
     /// manylinux aliases, namely `manylinux1`, `manylinux2010` and `manylinux2014`.
     pub fn aliases(&self) -> Vec<String> {
-        Policy::from_tag(self)
-            .map(|policy| policy.aliases)
+        Policy::find_by_tag(self)
+            .map(|policy| policy.aliases.clone())
             .unwrap_or_default()
     }
 
@@ -112,6 +112,9 @@ impl FromStr for PlatformTag {
                         .next()
                         .and_then(|minor| minor.parse::<u16>().ok())
                         .ok_or("invalid musllinux option")?;
+                    if parts.next().is_some() {
+                        return Err("invalid musllinux option");
+                    }
                     Ok(PlatformTag::Musllinux { major, minor })
                 } else {
                     let value = value.strip_prefix("manylinux_").unwrap_or(&value);
@@ -124,6 +127,9 @@ impl FromStr for PlatformTag {
                         .next()
                         .and_then(|minor| minor.parse::<u16>().ok())
                         .ok_or("invalid manylinux option")?;
+                    if parts.next().is_some() {
+                        return Err("invalid manylinux option");
+                    }
                     Ok(PlatformTag::Manylinux { major, minor })
                 }
             }

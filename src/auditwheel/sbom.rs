@@ -19,14 +19,11 @@
 //!   [`whichprovides`](super::whichprovides) so it can strip sysroot prefixes
 //!   and read the target's `/etc/os-release` when available.
 
-use once_cell::sync::Lazy;
-use regex::Regex;
+use crate::util::normalize_pep503_name;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 use super::whichprovides::{self, purl_encode};
-
-static NAME_NORMALIZE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[-_.]+").unwrap());
 
 /// Create a CycloneDX SBOM for shared libraries grafted during auditwheel repair.
 ///
@@ -47,10 +44,7 @@ pub fn create_auditwheel_sbom(
         return None;
     }
 
-    // PEP 503 name normalisation: lowercase, collapse [-_.]+  to `-`.
-    let name = NAME_NORMALIZE_RE
-        .replace_all(wheel_name, "-")
-        .to_lowercase();
+    let name = normalize_pep503_name(wheel_name);
     let wheel_purl = format!(
         "pkg:pypi/{}@{}",
         purl_encode(&name),
@@ -120,7 +114,7 @@ mod tests {
 
     #[test]
     fn test_name_normalisation() {
-        let norm = |s| NAME_NORMALIZE_RE.replace_all(s, "-").to_lowercase();
+        let norm = normalize_pep503_name;
         assert_eq!(norm("My_Package"), "my-package");
         assert_eq!(norm("foo.bar__baz"), "foo-bar-baz");
         assert_eq!(norm("simple"), "simple");

@@ -68,6 +68,7 @@ KEYS = [
     "ABIFLAGS",
     "EXT_SUFFIX",
     "SOABI",
+    "SOABI_PLATFORM",
     "Py_GIL_DISABLED",
     "Py_DEBUG",
 ]
@@ -130,7 +131,24 @@ fn ends_with(entry: &DirEntry, pat: &str) -> bool {
 ///
 /// [1]: https://github.com/python/cpython/blob/3.5/Lib/sysconfig.py#L389
 pub fn find_sysconfigdata(lib_dir: &Path, target: &Target) -> Result<PathBuf> {
-    let sysconfig_paths = search_lib_dir(lib_dir, target)?;
+    let (cpython_version_pat, pypy_version_pat) = if let Some(v) =
+        env::var_os("PYO3_CROSS_PYTHON_VERSION")
+            .map(|s| s.into_string())
+            .transpose()
+            .map_err(|_| anyhow::anyhow!("PYO3_CROSS_PYTHON_VERSION is not valid UTF-8"))?
+    {
+        (format!("python{v}"), format!("pypy{v}"))
+    } else {
+        ("python3.".into(), "pypy3.".into())
+    };
+    let mut visited = std::collections::HashSet::new();
+    let sysconfig_paths = search_lib_dir(
+        lib_dir,
+        target,
+        &cpython_version_pat,
+        &pypy_version_pat,
+        &mut visited,
+    )?;
     let sysconfig_name = env::var_os("_PYTHON_SYSCONFIGDATA_NAME");
     let mut sysconfig_paths = sysconfig_paths
         .iter()
@@ -142,6 +160,7 @@ pub fn find_sysconfigdata(lib_dir: &Path, target: &Target) -> Result<PathBuf> {
             }
         })
         .collect::<Vec<PathBuf>>();
+    sysconfig_paths.sort();
     sysconfig_paths.dedup();
     if sysconfig_paths.is_empty() {
         bail!("Could not find _sysconfigdata*.py in {}", lib_dir.display());
@@ -158,24 +177,32 @@ pub fn find_sysconfigdata(lib_dir: &Path, target: &Target) -> Result<PathBuf> {
 }
 
 /// recursive search for _sysconfigdata, returns all possibilities of sysconfigdata paths
-fn search_lib_dir(path: impl AsRef<Path>, target: &Target) -> Result<Vec<PathBuf>> {
+fn search_lib_dir(
+    path: impl AsRef<Path>,
+    target: &Target,
+    cpython_version_pat: &str,
+    pypy_version_pat: &str,
+    visited: &mut std::collections::HashSet<PathBuf>,
+) -> Result<Vec<PathBuf>> {
+    let canonical = path
+        .as_ref()
+        .normalize()
+        .map(|p| p.into_path_buf())
+        .unwrap_or_else(|_| path.as_ref().to_path_buf());
+    if !visited.insert(canonical) {
+        return Ok(Vec::new());
+    }
     let mut sysconfig_paths = vec![];
-    let (cpython_version_pat, pypy_version_pat) = if let Some(v) =
-        env::var_os("PYO3_CROSS_PYTHON_VERSION")
-            .map(|s| s.into_string())
-            .transpose()
-            .map_err(|_| anyhow::anyhow!("PYO3_CROSS_PYTHON_VERSION is not valid UTF-8"))?
-    {
-        (format!("python{v}"), format!("pypy{v}"))
-    } else {
-        ("python3.".into(), "pypy3.".into())
-    };
     for f in fs::read_dir(path.as_ref())? {
         let sysc = match &f {
             Ok(f) if starts_with(f, "_sysconfigdata") && ends_with(f, "py") => vec![f.path()],
-            Ok(f) if starts_with(f, "build") && f.path().is_dir() => {
-                search_lib_dir(f.path(), target)?
-            }
+            Ok(f) if starts_with(f, "build") && f.path().is_dir() => search_lib_dir(
+                f.path(),
+                target,
+                cpython_version_pat,
+                pypy_version_pat,
+                visited,
+            )?,
             Ok(f) if starts_with(f, "lib.") => {
                 let name = f.file_name();
                 // check if right target os
@@ -189,16 +216,44 @@ fn search_lib_dir(path: impl AsRef<Path>, target: &Target) -> Result<Vec<PathBuf
                 {
                     continue;
                 }
-                search_lib_dir(f.path(), target)?
+                search_lib_dir(
+                    f.path(),
+                    target,
+                    cpython_version_pat,
+                    pypy_version_pat,
+                    visited,
+                )?
             }
-            Ok(f) if starts_with(f, &cpython_version_pat) => search_lib_dir(f.path(), target)?,
+            Ok(f) if starts_with(f, cpython_version_pat) => search_lib_dir(
+                f.path(),
+                target,
+                cpython_version_pat,
+                pypy_version_pat,
+                visited,
+            )?,
             // PyPy 3.7: /opt/python/pp37-pypy37_pp73/lib_pypy/_sysconfigdata__linux_x86_64-linux-gnu.py
-            Ok(f) if starts_with(f, "lib_pypy") => search_lib_dir(f.path(), target)?,
+            Ok(f) if starts_with(f, "lib_pypy") => search_lib_dir(
+                f.path(),
+                target,
+                cpython_version_pat,
+                pypy_version_pat,
+                visited,
+            )?,
             // PyPy 3.8: /opt/python/pp38-pypy38_pp73/lib/pypy3.8/_sysconfigdata__linux_x86_64-linux-gnu.py
-            Ok(f) if starts_with(f, &pypy_version_pat) => search_lib_dir(f.path(), target)?,
-            Ok(f) if starts_with(f, "lib") && f.path().is_dir() => {
-                search_lib_dir(f.path(), target)?
-            }
+            Ok(f) if starts_with(f, pypy_version_pat) => search_lib_dir(
+                f.path(),
+                target,
+                cpython_version_pat,
+                pypy_version_pat,
+                visited,
+            )?,
+            Ok(f) if starts_with(f, "lib") && f.path().is_dir() => search_lib_dir(
+                f.path(),
+                target,
+                cpython_version_pat,
+                pypy_version_pat,
+                visited,
+            )?,
             _ => continue,
         };
         sysconfig_paths.extend(sysc);
@@ -255,10 +310,6 @@ struct BuildDetailsAbi {
 /// Starting from Python 3.14, the file is installed in the platform-independent
 /// standard library directory, e.g. `<prefix>/lib/python3.14/build-details.json`.
 pub fn find_build_details(path: &Path) -> Result<Option<PathBuf>> {
-    let candidate = path.join("build-details.json");
-    if candidate.is_file() {
-        return Ok(Some(candidate));
-    }
     let cross_python_version = env::var_os("PYO3_CROSS_PYTHON_VERSION")
         .map(|s| s.into_string())
         .transpose()
@@ -267,12 +318,32 @@ pub fn find_build_details(path: &Path) -> Result<Option<PathBuf>> {
         .as_deref()
         .map(|v| format!("python{v}"))
         .unwrap_or_else(|| "python3.".into());
+    let mut visited = std::collections::HashSet::new();
+    find_build_details_inner(path, &version_pat, &mut visited)
+}
+
+fn find_build_details_inner(
+    path: &Path,
+    version_pat: &str,
+    visited: &mut std::collections::HashSet<PathBuf>,
+) -> Result<Option<PathBuf>> {
+    let canonical = path
+        .normalize()
+        .map(|p| p.into_path_buf())
+        .unwrap_or_else(|_| path.to_path_buf());
+    if !visited.insert(canonical) {
+        return Ok(None);
+    }
+    let candidate = path.join("build-details.json");
+    if candidate.is_file() {
+        return Ok(Some(candidate));
+    }
     let entries = fs::read_dir(path)
         .with_context(|| format!("Failed to read directory {}", path.display()))?;
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        let dominated = name_str.starts_with(&version_pat)
+        let dominated = name_str.starts_with(version_pat)
             || name_str.starts_with("lib")
             || name_str.ends_with(".framework")
             || name_str == "Frameworks"
@@ -280,7 +351,7 @@ pub fn find_build_details(path: &Path) -> Result<Option<PathBuf>> {
             || name_str.starts_with("3.");
         if dominated
             && entry.path().is_dir()
-            && let Some(found) = find_build_details(&entry.path())?
+            && let Some(found) = find_build_details_inner(&entry.path(), version_pat, visited)?
         {
             return Ok(Some(found));
         }

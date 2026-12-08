@@ -351,6 +351,10 @@ impl InterpreterConfig {
 
         for (i, line) in lines.enumerate() {
             let line = line.context("failed to read line from config")?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
             let (key, value) = line
                 .split_once('=')
                 .with_context(|| format!("expected key=value pair on line {}", i + 1))?;
@@ -422,59 +426,72 @@ impl InterpreterConfig {
             }),
         };
         let file_ext = if target.is_windows() { "pyd" } else { "so" };
-        let ext_suffix =
-            if target.is_linux() || target.is_android() || target.is_macos() || target.is_hurd() {
-                let target_env = target.get_python_target_env(interpreter_kind, (major, minor));
-                match interpreter_kind {
-                    InterpreterKind::CPython => ext_suffix.unwrap_or_else(|| {
-                        // Eg: .cpython-38-x86_64-linux-gnu.so
-                        format!(
-                            ".cpython-{}-{}-{}-{}.{}",
-                            abi_tag,
-                            target.get_python_ext_arch(interpreter_kind),
-                            target.get_python_os(),
-                            target_env,
-                            file_ext,
-                        )
-                    }),
-                    InterpreterKind::PyPy => ext_suffix.unwrap_or_else(|| {
-                        // Eg: .pypy38-pp73-x86_64-linux-gnu.so
-                        format!(
-                            ".pypy{}{}-{}-{}-{}-{}.{}",
-                            major,
-                            minor,
-                            abi_tag,
-                            target.get_python_ext_arch(interpreter_kind),
-                            target.get_python_os(),
-                            target_env,
-                            file_ext,
-                        )
-                    }),
-                    InterpreterKind::GraalPy => ext_suffix.unwrap_or_else(|| {
-                        // e.g. .graalpy230-310-native-x86_64-linux.so
-                        format!(
-                            ".{}-{}-{}.{}",
-                            abi_tag.replace('_', "-"),
-                            target.get_python_ext_arch(interpreter_kind),
-                            target.get_python_os(),
-                            file_ext,
-                        )
-                    }),
+        let ext_suffix = if target.is_macos() {
+            match interpreter_kind {
+                InterpreterKind::CPython => {
+                    ext_suffix.unwrap_or_else(|| format!(".cpython-{abi_tag}-darwin.{file_ext}"))
                 }
-            } else if target.is_emscripten() && matches!(interpreter_kind, InterpreterKind::CPython)
-            {
-                ext_suffix.unwrap_or_else(|| {
+                InterpreterKind::PyPy => ext_suffix
+                    .unwrap_or_else(|| format!(".pypy{major}{minor}-{abi_tag}-darwin.{file_ext}")),
+                InterpreterKind::GraalPy => ext_suffix.unwrap_or_else(|| {
                     format!(
-                        ".cpython-{}-{}-{}.{}",
+                        ".{}-{}-darwin.{file_ext}",
+                        abi_tag.replace('_', "-"),
+                        target.get_python_ext_arch(interpreter_kind),
+                    )
+                }),
+            }
+        } else if target.is_linux() || target.is_android() || target.is_hurd() {
+            let target_env = target.get_python_target_env(interpreter_kind, (major, minor));
+            match interpreter_kind {
+                InterpreterKind::CPython => ext_suffix.unwrap_or_else(|| {
+                    // Eg: .cpython-38-x86_64-linux-gnu.so
+                    format!(
+                        ".cpython-{}-{}-{}-{}.{}",
                         abi_tag,
                         target.get_python_ext_arch(interpreter_kind),
                         target.get_python_os(),
-                        file_ext
+                        target_env,
+                        file_ext,
                     )
-                })
-            } else {
-                ext_suffix.context("missing value for ext_suffix")?
-            };
+                }),
+                InterpreterKind::PyPy => ext_suffix.unwrap_or_else(|| {
+                    // Eg: .pypy38-pp73-x86_64-linux-gnu.so
+                    format!(
+                        ".pypy{}{}-{}-{}-{}-{}.{}",
+                        major,
+                        minor,
+                        abi_tag,
+                        target.get_python_ext_arch(interpreter_kind),
+                        target.get_python_os(),
+                        target_env,
+                        file_ext,
+                    )
+                }),
+                InterpreterKind::GraalPy => ext_suffix.unwrap_or_else(|| {
+                    // e.g. .graalpy230-310-native-x86_64-linux.so
+                    format!(
+                        ".{}-{}-{}.{}",
+                        abi_tag.replace('_', "-"),
+                        target.get_python_ext_arch(interpreter_kind),
+                        target.get_python_os(),
+                        file_ext,
+                    )
+                }),
+            }
+        } else if target.is_emscripten() && matches!(interpreter_kind, InterpreterKind::CPython) {
+            ext_suffix.unwrap_or_else(|| {
+                format!(
+                    ".cpython-{}-{}-{}.{}",
+                    abi_tag,
+                    target.get_python_ext_arch(interpreter_kind),
+                    target.get_python_os(),
+                    file_ext
+                )
+            })
+        } else {
+            ext_suffix.context("missing value for ext_suffix")?
+        };
         Ok(Self {
             major,
             minor,

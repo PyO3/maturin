@@ -109,6 +109,12 @@ impl InterpreterSpec {
     /// Returns `None` for version-less names like `"pypy"` or `"python"`.
     /// Returns `Ok(None)` for file paths or unrecognized formats.
     fn parse(s: &str) -> Result<Option<Self>> {
+        // Strip `.exe` suffix case-insensitively (e.g. `python3.14t.exe`, `pypy3.11.exe`)
+        let s = if s.len() >= 4 && s[s.len() - 4..].eq_ignore_ascii_case(".exe") {
+            &s[..s.len() - 4]
+        } else {
+            s
+        };
         let (kind, ver_str) = if let Some(ver) = s.strip_prefix("pypy") {
             (InterpreterKind::PyPy, ver.strip_prefix('-').unwrap_or(ver))
         } else if let Some(ver) = s.strip_prefix("graalpy") {
@@ -155,8 +161,11 @@ impl InterpreterSpec {
             format!("Invalid python interpreter minor version '{minor_str}', expect a digit")
         })?;
 
-        if (major, minor) < (3, 14) && abiflags == "t" {
-            bail!("Free-threaded Python interpreter is only supported on 3.14 and later.");
+        if (major, minor) < (3, super::FREE_THREADED_MINIMUM_PYTHON_MINOR) && abiflags == "t" {
+            bail!(
+                "Free-threaded Python interpreter is only supported on 3.{} and later.",
+                super::FREE_THREADED_MINIMUM_PYTHON_MINOR
+            );
         }
 
         Ok(Some(InterpreterSpec {
@@ -576,6 +585,7 @@ impl<'a> InterpreterResolver<'a> {
         }
 
         let user_requested_pypy = self.user_requested_pypy();
+        let user_requested_graalpy = self.user_requested_graalpy();
         let user_requested_free_threaded = self.user_requested_free_threaded();
 
         let (abi3_capable, non_abi3): (Vec<_>, Vec<_>) = candidates
@@ -588,6 +598,7 @@ impl<'a> InterpreterResolver<'a> {
         for candidate in non_abi3 {
             let excluded = match candidate.interpreter.interpreter_kind {
                 InterpreterKind::PyPy => !user_requested_pypy,
+                InterpreterKind::GraalPy => !user_requested_graalpy,
                 InterpreterKind::CPython if candidate.interpreter.gil_disabled => {
                     !user_requested_free_threaded
                 }
@@ -599,6 +610,19 @@ impl<'a> InterpreterResolver<'a> {
         }
 
         result
+    }
+
+    /// Check if any user-specified interpreter looks like GraalPy.
+    fn user_requested_graalpy(&self) -> bool {
+        self.user_interpreters.iter().any(|p| {
+            let name = p
+                .file_name()
+                .map(|f| f.to_string_lossy())
+                .unwrap_or_default();
+            InterpreterSpec::try_parse_filename(&name)
+                .is_some_and(|s| s.kind == InterpreterKind::GraalPy)
+                || name.starts_with("graalpy")
+        })
     }
 
     /// Check if any user-specified interpreter looks like PyPy.

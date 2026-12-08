@@ -368,7 +368,7 @@ impl Target {
 
     /// Returns the platform architecture
     pub fn get_platform_arch(&self) -> Result<String> {
-        if self.cross_compiling {
+        if self.cross_compiling || self.target_triple() != self.host_triple() {
             return Ok(self.arch.to_string());
         }
         let machine = PlatformInfo::new().map(|info| info.machine().to_string_lossy().into_owned());
@@ -840,22 +840,27 @@ fn venv_bin_dir(venv: &Path, windows: bool) -> PathBuf {
 }
 
 fn rustc_version_meta() -> Result<VersionMeta> {
-    let meta = rustc_version::version_meta().map_err(|err| match err {
-        rustc_version::Error::CouldNotExecuteCommand(e)
-            if e.kind() == std::io::ErrorKind::NotFound =>
-        {
-            anyhow!(
+    use std::sync::OnceLock;
+    static META: OnceLock<Result<VersionMeta, String>> = OnceLock::new();
+    match META.get_or_init(|| {
+        rustc_version::version_meta().map_err(|err| match err {
+            rustc_version::Error::CouldNotExecuteCommand(e)
+                if e.kind() == std::io::ErrorKind::NotFound =>
+            {
                 "rustc, the rust compiler, is not installed or not in PATH. \
-                     This package requires Rust and Cargo to compile extensions. \
-                     Install it through the system's package manager or via https://rustup.rs/.",
-            )
-        }
-        err => anyhow!(err).context("Failed to run rustc to get the host target"),
-    })?;
-    Ok(meta)
+                 This package requires Rust and Cargo to compile extensions. \
+                 Install it through the system's package manager or via https://rustup.rs/."
+                    .to_string()
+            }
+            err => format!("Failed to run rustc to get the host target: {err}"),
+        })
+    }) {
+        Ok(meta) => Ok(meta.clone()),
+        Err(msg) => bail!("{msg}"),
+    }
 }
 
-pub(crate) fn detect_arch_from_python(python: &PathBuf, target: &Target) -> Option<TargetTriple> {
+pub(crate) fn detect_arch_from_python(python: &Path, target: &Target) -> Option<TargetTriple> {
     match python_command(python)
         .arg("-c")
         .arg("import sysconfig; print(sysconfig.get_platform(), end='')")
@@ -870,8 +875,10 @@ pub(crate) fn detect_arch_from_python(python: &PathBuf, target: &Target) -> Opti
                     return Some(TargetTriple::Regular("aarch64-apple-darwin".to_string()));
                 }
             } else if platform.contains("win") {
-                // On Windows ARM with x86_64 Python (win-amd64), detect the arch mismatch
-                if platform.contains("amd64") && target.target_arch() != Arch::X86_64 {
+                // Detect Windows arch mismatches (32-bit win32, x86_64 win-amd64, ARM64 win-arm64)
+                if platform.trim() == "win32" && target.target_arch() != Arch::X86 {
+                    return Some(TargetTriple::Regular("i686-pc-windows-msvc".to_string()));
+                } else if platform.contains("amd64") && target.target_arch() != Arch::X86_64 {
                     return Some(TargetTriple::Regular("x86_64-pc-windows-msvc".to_string()));
                 } else if platform.contains("arm64") && target.target_arch() != Arch::Aarch64 {
                     return Some(TargetTriple::Regular("aarch64-pc-windows-msvc".to_string()));
@@ -883,7 +890,7 @@ pub(crate) fn detect_arch_from_python(python: &PathBuf, target: &Target) -> Opti
     None
 }
 
-pub(crate) fn detect_target_from_cross_python(python: &PathBuf) -> Option<TargetTriple> {
+pub(crate) fn detect_target_from_cross_python(python: &Path) -> Option<TargetTriple> {
     match python_command(python)
         .arg("-c")
         .arg("import sys, sysconfig; print(sysconfig.get_platform(), end='') if getattr(sys, 'cross_compiling', False) else ''")

@@ -209,29 +209,31 @@ fn run() -> Result<()> {
         // Allow symlink `maturin` to various tool names to invoke zig wrappers
         // See https://github.com/messense/cargo-zigbuild/issues/52
         let mut args = env::args();
-        let program_path = PathBuf::from(args.next().expect("no program path"));
-        let program_name = program_path.file_stem().expect("no program name");
-        if program_name.eq_ignore_ascii_case("ar") {
-            let zig = Zig::Ar {
-                args: args.collect(),
-            };
-            zig.execute()?;
-            return Ok(());
-        } else if program_name.eq_ignore_ascii_case("lib") {
-            let zig = Zig::Lib {
-                args: args.collect(),
-            };
-            zig.execute()?;
-            return Ok(());
-        } else if program_name.to_string_lossy().ends_with("dlltool") {
-            let zig = Zig::Dlltool {
-                args: args.collect(),
-            };
-            zig.execute()?;
-            return Ok(());
-        } else if program_name.eq_ignore_ascii_case("install_name_tool") {
-            cargo_zigbuild::macos::install_name_tool::execute(args)?;
-            return Ok(());
+        if let Some(program_path) = args.next().map(PathBuf::from)
+            && let Some(program_name) = program_path.file_stem()
+        {
+            if program_name.eq_ignore_ascii_case("ar") {
+                let zig = Zig::Ar {
+                    args: args.collect(),
+                };
+                zig.execute()?;
+                return Ok(());
+            } else if program_name.eq_ignore_ascii_case("lib") {
+                let zig = Zig::Lib {
+                    args: args.collect(),
+                };
+                zig.execute()?;
+                return Ok(());
+            } else if program_name.to_string_lossy().ends_with("dlltool") {
+                let zig = Zig::Dlltool {
+                    args: args.collect(),
+                };
+                zig.execute()?;
+                return Ok(());
+            } else if program_name.eq_ignore_ascii_case("install_name_tool") {
+                cargo_zigbuild::macos::install_name_tool::execute(args)?;
+                return Ok(());
+            }
         }
     }
 
@@ -287,6 +289,30 @@ fn run() -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(not(debug_assertions), test))]
+fn redact_sensitive_args(args: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut redacted = Vec::new();
+    let mut redact_next = false;
+    for arg in args {
+        if redact_next {
+            redacted.push("[REDACTED]".to_string());
+            redact_next = false;
+            continue;
+        }
+        if arg == "--password" || arg == "-p" {
+            redacted.push(arg);
+            redact_next = true;
+        } else if arg.starts_with("--password=") {
+            redacted.push("--password=[REDACTED]".to_string());
+        } else if arg.starts_with("-p") && arg.len() > 2 {
+            redacted.push("-p[REDACTED]".to_string());
+        } else {
+            redacted.push(arg);
+        }
+    }
+    redacted
+}
+
 #[cfg(not(debug_assertions))]
 fn setup_panic_hook() {
     let default_hook = std::panic::take_hook();
@@ -300,7 +326,7 @@ fn setup_panic_hook() {
         eprintln!();
         eprintln!("Platform: {} {}", env::consts::OS, env::consts::ARCH);
         eprintln!("Version: {}", env!("CARGO_PKG_VERSION"));
-        eprintln!("Args: {}", env::args().collect::<Vec<_>>().join(" "));
+        eprintln!("Args: {}", redact_sensitive_args(env::args()).join(" "));
         eprintln!();
         default_hook(panic_info);
         // Rust set exit code to 101 when the process panicked,
@@ -350,5 +376,42 @@ fn main() {
             eprintln!("  Caused by: {cause}");
         }
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redact_sensitive_args;
+
+    #[test]
+    fn redacts_password_flags_in_panic_args() {
+        let args = vec![
+            "maturin".into(),
+            "publish".into(),
+            "-u".into(),
+            "__token__".into(),
+            "--password".into(),
+            "secret1".into(),
+            "-p".into(),
+            "secret2".into(),
+            "--password=secret3".into(),
+            "-psecret4".into(),
+        ];
+        let redacted = redact_sensitive_args(args);
+        assert_eq!(
+            redacted,
+            vec![
+                "maturin",
+                "publish",
+                "-u",
+                "__token__",
+                "--password",
+                "[REDACTED]",
+                "-p",
+                "[REDACTED]",
+                "--password=[REDACTED]",
+                "-p[REDACTED]",
+            ]
+        );
     }
 }

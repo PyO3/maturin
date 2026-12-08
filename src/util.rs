@@ -29,6 +29,26 @@ impl<D: Digest> io::Write for DigestWriter<D> {
     }
 }
 
+/// Normalize a Python distribution name per PEP 503 (`re.sub(r"[-_.]+", "-", name).lower()`).
+pub(crate) fn normalize_pep503_name(name: &str) -> String {
+    let mut normalized = String::with_capacity(name.len());
+    let mut prev_sep = false;
+    for ch in name.chars() {
+        if matches!(ch, '-' | '_' | '.') {
+            if !prev_sep {
+                normalized.push('-');
+                prev_sep = true;
+            }
+        } else {
+            for lc in ch.to_lowercase() {
+                normalized.push(lc);
+            }
+            prev_sep = false;
+        }
+    }
+    normalized
+}
+
 /// Calculate the sha256 of a file
 pub(crate) fn hash_file(path: impl AsRef<Path>) -> Result<String, io::Error> {
     let mut file = fs::File::open(path.as_ref())?;

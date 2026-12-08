@@ -3,7 +3,14 @@ use std::path::{Component, Path, PathBuf};
 /// Returns `true` if the file extension indicates a compiled artifact
 /// that should be excluded from the source distribution.
 pub(super) fn is_compiled_artifact(path: &Path) -> bool {
-    matches!(path.extension(), Some(ext) if ext == "pyc" || ext == "pyd" || ext == "so")
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "pyc" | "pyo" | "pyd" | "so" | "dylib" | "dll"
+            )
+        })
 }
 
 /// Normalize a path by resolving `.` and `..` components without filesystem access.
@@ -14,11 +21,13 @@ pub(super) fn normalize_path(path: &Path) -> PathBuf {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
-                // Only pop if there's a normal component to cancel out
+                // Only pop if there's a normal component to cancel out;
+                // clamp `..` at filesystem root (`/` or Windows prefix).
                 match components.last() {
                     Some(Component::Normal(_)) => {
                         components.pop();
                     }
+                    Some(Component::RootDir | Component::Prefix(_)) => {}
                     _ => {
                         // Keep the ParentDir if path is empty or last is also ParentDir
                         components.push(component);
@@ -67,9 +76,11 @@ where
 /// top-level components), the original `to` path is returned unchanged since
 /// no relative traversal is possible.
 pub(super) fn relative_path(from: &Path, to: &Path) -> PathBuf {
-    let Some(common) = common_path_prefix(from, to) else {
+    let from = normalize_path(from);
+    let to = normalize_path(to);
+    let Some(common) = common_path_prefix(&from, &to) else {
         // No common prefix — fall back to the target path as-is.
-        return to.to_path_buf();
+        return to;
     };
     let from_rest = from.strip_prefix(&common).unwrap_or(Path::new(""));
     let to_rest = to.strip_prefix(&common).unwrap_or(Path::new(""));

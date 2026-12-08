@@ -248,7 +248,7 @@ pub struct SbomConfig {
 /// ]
 /// ```
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub enum FeatureSpec {
     /// A plain feature name, always enabled

@@ -8,7 +8,6 @@ use std::path::Path;
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) struct CargoTomlLib {
-    pub(crate) crate_type: Option<Vec<String>>,
     pub(crate) name: Option<String>,
 }
 
@@ -32,25 +31,19 @@ pub struct CargoToml {
 impl CargoToml {
     /// Reads and parses the Cargo.toml at the given location
     pub fn from_path(manifest_file: impl AsRef<Path>) -> Result<Self> {
-        let contents = fs::read_to_string(&manifest_file).context(format!(
-            "Can't read Cargo.toml at {}",
-            manifest_file.as_ref().display(),
-        ))?;
-        let cargo_toml = toml::from_str(&contents).context(format!(
-            "Failed to parse Cargo.toml at {}",
-            manifest_file.as_ref().display()
-        ))?;
+        let contents = fs::read_to_string(&manifest_file).with_context(|| {
+            format!(
+                "Can't read Cargo.toml at {}",
+                manifest_file.as_ref().display(),
+            )
+        })?;
+        let cargo_toml = toml::from_str(&contents).with_context(|| {
+            format!(
+                "Failed to parse Cargo.toml at {}",
+                manifest_file.as_ref().display()
+            )
+        })?;
         Ok(cargo_toml)
-    }
-
-    /// Returns the value of `[project.metadata.maturin]` or an empty stub
-    pub fn remaining_core_metadata(&self) -> RemainingCoreMetadata {
-        match &self.package.metadata {
-            Some(CargoTomlMetadata {
-                maturin: Some(extra_metadata),
-            }) => extra_metadata.clone(),
-            _ => Default::default(),
-        }
     }
 
     /// Check removed python metadata support in `Cargo.toml`
@@ -98,7 +91,7 @@ struct CargoTomlMetadata {
     maturin: Option<RemainingCoreMetadata>,
 }
 
-/// The `[project.metadata.maturin]` with the maturin specific metadata
+/// The `[package.metadata.maturin]` section with maturin-specific metadata
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 #[serde(rename_all = "kebab-case")]
 pub struct RemainingCoreMetadata {

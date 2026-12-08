@@ -3,13 +3,11 @@ use anyhow::{Context, Result, bail, format_err};
 use fs_err as fs;
 use indexmap::IndexMap;
 use normpath::PathExt;
-use once_cell::sync::Lazy;
 use pep440_rs::{Version, VersionSpecifiers};
 use pep508_rs::{
     ExtraName, ExtraOperator, MarkerExpression, MarkerTree, MarkerValueExtra, Requirement,
 };
 use pyproject_toml::{Contact, License, check_pep639_glob};
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -169,17 +167,19 @@ fn resolve_pyproject_metadata_file(
         );
     }
     let source = pyproject_dir.join(path);
+    // Always normalize and check containment (even when `path` has no literal `..`)
+    // so an in-tree symlink cannot escape `allowed_metadata_root`.
+    let normalized_source = source.normalize()?.into_path_buf();
+    let allowed_metadata_root = allowed_metadata_root.normalize()?.into_path_buf();
+    if !normalized_source.starts_with(&allowed_metadata_root) {
+        bail!(
+            "`{field}` path `{}` resolves outside allowed metadata root `{}`",
+            path.display(),
+            allowed_metadata_root.display()
+        );
+    }
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
-        let source = source.normalize()?.into_path_buf();
-        let allowed_metadata_root = allowed_metadata_root.normalize()?.into_path_buf();
-        if !source.starts_with(&allowed_metadata_root) {
-            bail!(
-                "`{field}` path `{}` resolves outside allowed metadata root `{}`",
-                path.display(),
-                allowed_metadata_root.display()
-            );
-        }
-        Ok(source)
+        Ok(normalized_source)
     } else {
         Ok(source)
     }
@@ -272,6 +272,7 @@ impl Metadata24 {
         }
         if !dynamic.contains("urls") {
             self.project_url.clear();
+            self.home_page = None;
         }
         if !dynamic.contains("license") {
             self.license = None;
@@ -417,6 +418,26 @@ impl Metadata24 {
             )
         })?;
 
+        let norm_pyproject_dir = pyproject_dir
+            .normalize()
+            .map(|p| p.into_path_buf())
+            .unwrap_or_else(|_| pyproject_dir.to_path_buf());
+        let strip_pyproject_prefix = |license_path: &Path| -> Result<PathBuf> {
+            if let Ok(rel) = license_path.strip_prefix(pyproject_dir) {
+                return Ok(rel.to_path_buf());
+            }
+            if let Ok(norm) = license_path.normalize()
+                && let Ok(rel) = norm.as_path().strip_prefix(&norm_pyproject_dir)
+            {
+                return Ok(rel.to_path_buf());
+            }
+            bail!(
+                "Matched license file `{}` is not under `{}`",
+                license_path.display(),
+                pyproject_dir.display()
+            );
+        };
+
         if let Some(license_files) = &project.license_files {
             let escaped_pyproject_dir = PathBuf::from(glob::Pattern::escape(pyproject_dir_str));
             for license_glob in license_files {
@@ -428,10 +449,7 @@ impl Metadata24 {
                     if !license_path.is_file() {
                         continue;
                     }
-                    let license_path = license_path
-                        .strip_prefix(pyproject_dir)
-                        .expect("matched path starts with glob root")
-                        .to_path_buf();
+                    let license_path = strip_pyproject_prefix(&license_path)?;
                     self.license_file_sources.remove(&license_path);
                     if !self.license_files.contains(&license_path) {
                         debug!("Including license file `{}`", license_path.display());
@@ -452,10 +470,7 @@ impl Metadata24 {
                     if !license_path.is_file() {
                         continue;
                     }
-                    let license_path = license_path
-                        .strip_prefix(pyproject_dir)
-                        .expect("matched path starts with glob root")
-                        .to_path_buf();
+                    let license_path = strip_pyproject_prefix(&license_path)?;
                     if !self.license_files.contains(&license_path) {
                         eprintln!("📦 Including license file `{}`", license_path.display());
                         self.license_files.push(license_path);
@@ -793,7 +808,16 @@ impl Metadata24 {
         };
 
         for (key, value) in fields {
-            writeln!(out, "{key}: {value}")?;
+            // Guard against RFC 822 header injection: only `License` is legitimately
+            // folded across lines (using `\n\t` continuation indentation). Every other
+            // header must remain single-line so raw `\r`/`\n` cannot forge headers or
+            // truncate the header block into the Description body.
+            if key == "License" {
+                writeln!(out, "{key}: {value}")?;
+            } else {
+                let sanitized = single_line_summary(&value);
+                writeln!(out, "{key}: {sanitized}")?;
+            }
         }
 
         if let Some(body) = body {
@@ -812,8 +836,7 @@ impl Metadata24 {
     ///
     /// See https://packaging.python.org/en/latest/specifications/binary-distribution-format/#escaping-and-unicode
     pub fn get_distribution_escaped(&self) -> String {
-        static RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[-_.]+").unwrap());
-        RE.replace_all(&self.name, "_").to_lowercase()
+        crate::util::normalize_pep503_name(&self.name).replace('-', "_")
     }
 
     /// Returns the version encoded according to PEP 427, Section "Escaping
@@ -889,6 +912,8 @@ fn split_contacts(contacts: &[Contact]) -> (Option<String>, Option<String>) {
 /// Escape email addresses with display name if necessary
 /// according to RFC 822 Section 3.3. "specials".
 fn escape_email_with_display_name(display_name: &str, email: &str) -> String {
+    let display_name = single_line_summary(display_name);
+    let email = single_line_summary(email);
     if display_name.chars().any(|c| {
         matches!(
             c,
@@ -925,7 +950,7 @@ fn fold_header(text: &str) -> String {
         .subsequent_indent("\t");
     for (i, line) in textwrap::wrap(text, options).iter().enumerate() {
         if i > 0 {
-            result.push_str("\r\n");
+            result.push('\n');
         }
         let line = line.trim_end();
         if line.is_empty() {

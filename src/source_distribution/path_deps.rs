@@ -56,13 +56,14 @@ fn find_declared_path_dependency<'a>(
         return None;
     }
 
-    // Prefer exact key/rename match (`node_dep.name` is the dependency key
-    // used in the resolve graph), but fall back to the first kind-matching
-    // candidate for older metadata edge cases.
+    // Prefer exact key/rename match (`node_dep.name` is the Rust extern crate identifier
+    // with underscores, while Cargo manifest keys may contain hyphens), falling back to
+    // the first kind-matching candidate for older metadata edge cases.
     candidates
         .iter()
         .find(|dependency| {
-            dependency.rename.as_deref().unwrap_or(&dependency.name) == node_dep.name.as_str()
+            let key = dependency.rename.as_deref().unwrap_or(&dependency.name);
+            key == node_dep.name.as_str() || key.replace('-', "_") == node_dep.name.as_str()
         })
         .copied()
         .or_else(|| candidates.pop())
@@ -82,6 +83,7 @@ pub fn find_path_deps(cargo_metadata: &Metadata) -> Result<HashMap<String, PathD
         .context("Expected the dependency graph to have a root package")?;
 
     let workspace_root = &cargo_metadata.workspace_root;
+    let workspace_members: HashSet<&PackageId> = cargo_metadata.workspace_members.iter().collect();
 
     // Pre-build lookup indices to avoid repeated linear scans
     let packages_by_id: HashMap<&PackageId, &cargo_metadata::Package> =
@@ -127,12 +129,10 @@ pub fn find_path_deps(cargo_metadata: &Metadata) -> Result<HashMap<String, PathD
                 .expect("find_declared_path_dependency only returns path deps")
                 .join("Cargo.toml");
 
-            // For same-workspace path deps, the root cargo metadata already
-            // contains everything we need: workspace root, resolved package
-            // fields (including workspace-inherited ones), readme, and
-            // license-file.  Only cross-workspace deps require a separate
-            // `cargo metadata` invocation to discover their workspace root.
-            let is_same_workspace = dep_manifest_path.starts_with(workspace_root);
+            // Use `cargo_metadata.workspace_members` rather than directory prefix
+            // matching so excluded subdirectories and out-of-tree workspace members
+            // are classified accurately.
+            let is_same_workspace = workspace_members.contains(&node_dep.pkg);
             let dep_workspace_root = if is_same_workspace {
                 workspace_root.clone().into_std_path_buf()
             } else {
@@ -185,9 +185,7 @@ pub fn find_path_deps(cargo_metadata: &Metadata) -> Result<HashMap<String, PathD
                 },
             );
             // Continue scanning the path dependency's own dependencies.
-            if let Some(&dep_package) = packages_by_id.get(&node_dep.pkg) {
-                stack.push(dep_package)
-            }
+            stack.push(dep_pkg);
         }
     }
     Ok(path_deps)

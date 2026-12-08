@@ -22,7 +22,7 @@ fn parent_relative_metadata_path(field: &str, path: &Path) -> Result<bool> {
         .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
     {
         bail!(
-            "`project.{field}.file` path `{}` must be relative to pyproject.toml",
+            "`{field}` path `{}` must be relative to pyproject.toml",
             path.display()
         );
     }
@@ -156,7 +156,13 @@ pub(super) fn add_pyproject_toml(
                 .strip_prefix(&ctx.pyproject_dir)
                 .or_else(|_| python_dir.strip_prefix(&ctx.project_root))
                 .ok()
-                .map(|p| p.to_path_buf())
+                .map(|p| {
+                    if p.as_os_str().is_empty() {
+                        PathBuf::from(".")
+                    } else {
+                        p.to_path_buf()
+                    }
+                })
         } else {
             None
         };

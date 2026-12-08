@@ -319,7 +319,7 @@ jobs:
         run: |
           set -ex
           apk add cargo python3-dev libffi-dev py3-pip curl \
-            bash tar zstd git patchelf py3-virtualenv
+            bash tar zstd git patchelf py3-virtualenv py3-packaging
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
       - name: Fix git permissions
         run: git config --global --add safe.directory $GITHUB_WORKSPACE

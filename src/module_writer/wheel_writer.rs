@@ -23,7 +23,7 @@ use super::util::StreamSha256;
 /// A glorified zip builder, mostly useful for writing the record file of a wheel
 pub struct WheelWriter {
     zip: ZipWriter<File>,
-    record: BTreeMap<PathBuf, (String, usize)>,
+    record: BTreeMap<PathBuf, (String, u64)>,
     file_options: SimpleFileOptions,
 }
 
@@ -111,14 +111,28 @@ impl WheelWriter {
         self.zip.start_file_from_path(&record_filename, options)?;
 
         for (filename, (hash, len)) in self.record {
-            let filename = filename.to_slash_lossy();
+            let filename_slash = filename.to_slash_lossy();
+            let filename = csv_quote_record_path(&filename_slash);
             writeln!(self.zip, "{filename},sha256={hash},{len}")?;
         }
         // Write the record for the RECORD file itself
-        writeln!(self.zip, "{},,", record_filename.to_slash_lossy())?;
+        writeln!(
+            self.zip,
+            "{},,",
+            csv_quote_record_path(&record_filename.to_slash_lossy())
+        )?;
 
         let file = self.zip.finish()?;
         Ok(file.into_path())
+    }
+}
+
+/// Quote a RECORD filename per RFC 4180 / PEP 427 when it contains CSV special chars.
+fn csv_quote_record_path(path: &str) -> std::borrow::Cow<'_, str> {
+    if path.contains([',', '"', '\r', '\n']) {
+        std::borrow::Cow::Owned(format!("\"{}\"", path.replace('"', "\"\"")))
+    } else {
+        std::borrow::Cow::Borrowed(path)
     }
 }
 

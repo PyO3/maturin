@@ -10,7 +10,7 @@ use fs_err as fs;
 use ignore::WalkBuilder;
 use indexmap::IndexMap;
 use normpath::PathExt as _;
-use tracing::{debug, trace};
+use tracing::debug;
 
 use crate::Metadata24;
 use crate::PyProjectToml;
@@ -173,41 +173,33 @@ pub fn write_python_part(
         python_packages.push(package_path);
     }
 
-    for absolute in WalkBuilder::new(&project_layout.project_root)
-        .hidden(false)
-        .parents(false)
-        .git_global(false)
-        .git_exclude(false)
-        .filter_entry(skip_build_dirs(target_dir, &python_packages))
-        .build()
-    {
-        let absolute = match absolute {
-            Ok(entry) => entry.into_path(),
-            Err(err) => {
-                // Skip errors for paths that don't need to be included, e.g. for directories
-                // that we don't have permissions for.
-                if let ignore::Error::WithPath { path, .. } = &err
-                    && !python_packages.iter().any(|pkg| path.starts_with(pkg))
-                {
-                    // Log priority logging, we're only looking at the directory at all due to
-                    // a particularity in how we're doing path traversal.
-                    trace!(
-                        "Skipping inaccessible path {} due to read error: {err}",
-                        path.display()
-                    );
-                    continue;
-                }
-                return Err(err.into());
-            }
-        };
-        if !python_packages
-            .iter()
-            .any(|path| absolute.starts_with(path))
-        {
-            continue;
+    // Walk each Python package directory directly rather than walking all of `project_root`.
+    // This supports `python-source` directories located outside `project_root` (e.g. `../python`)
+    // and avoids scanning unrelated project trees (such as `node_modules` or sibling crates).
+    let root_gitignore = project_layout.project_root.join(".gitignore");
+    for package_root in &python_packages {
+        let mut builder = WalkBuilder::new(package_root);
+        builder
+            .hidden(false)
+            .parents(true)
+            .git_global(false)
+            .git_exclude(false)
+            .filter_entry(skip_build_dirs(target_dir, &python_packages));
+        if root_gitignore.is_file() && !package_root.starts_with(&project_layout.project_root) {
+            builder.add_ignore(&root_gitignore);
         }
-        let relative = absolute.strip_prefix(python_dir).unwrap();
-        if !absolute.is_dir() {
+        for entry in builder.build() {
+            let absolute = entry?.into_path();
+            if absolute.is_dir() {
+                continue;
+            }
+            let relative = absolute.strip_prefix(python_dir).with_context(|| {
+                format!(
+                    "Python source file {} is not under python dir {}",
+                    absolute.display(),
+                    python_dir.display()
+                )
+            })?;
             if is_develop_build_artifact(relative, &project_layout.extension_name) {
                 debug!("Ignoring develop build artifact {}", relative.display());
                 continue;
@@ -215,7 +207,7 @@ pub fn write_python_part(
             let mode = file_permission_mode(&absolute)?;
             writer
                 .add_file(relative, &absolute, permission_is_executable(mode))
-                .context(format!("Failed to add file from {}", absolute.display()))?;
+                .with_context(|| format!("Failed to add file from {}", absolute.display()))?;
         }
     }
 
@@ -317,8 +309,23 @@ fn add_data_subdir(
                     })?
                     .join(link_target)
             };
-            let mode = file_permission_mode(&source)?;
-            writer.add_file(relative, source, permission_is_executable(mode))?;
+            if source.is_dir() {
+                for sub in WalkBuilder::new(&source).standard_filters(false).build() {
+                    let sub = sub?;
+                    if sub.path().is_file() {
+                        let sub_rel = sub.path().strip_prefix(&source)?;
+                        let mode = file_permission_mode(sub.path())?;
+                        writer.add_file(
+                            relative.join(sub_rel),
+                            sub.path(),
+                            permission_is_executable(mode),
+                        )?;
+                    }
+                }
+            } else {
+                let mode = file_permission_mode(&source)?;
+                writer.add_file(relative, source, permission_is_executable(mode))?;
+            }
         } else if file.path().is_file() {
             let mode = file_permission_mode(file.path())?;
             writer.add_file(relative, file.path(), permission_is_executable(mode))?;
@@ -377,32 +384,51 @@ pub fn write_dist_info(
         return write_dist_info_from_dir(writer, &dist_info_dir, &pre_existing, tags);
     }
 
-    writer.add_bytes(
+    // Structural wheel metadata files must never be dropped by user `exclude` globs.
+    writer.add_bytes_force(
         dist_info_dir.join("METADATA"),
         None,
         metadata24.to_file_contents()?.as_bytes(),
         false,
     )?;
 
-    writer.add_bytes(
+    writer.add_bytes_force(
         dist_info_dir.join("WHEEL"),
         None,
         wheel_file(tags)?.as_bytes(),
         false,
     )?;
 
-    let mut entry_points = String::new();
+    let mut merged_entry_points: IndexMap<&str, IndexMap<&str, &str>> = IndexMap::new();
     if !metadata24.scripts.is_empty() {
-        entry_points.push_str(&entry_points_txt("console_scripts", &metadata24.scripts));
+        let group = merged_entry_points.entry("console_scripts").or_default();
+        for (k, v) in &metadata24.scripts {
+            group.insert(k.as_str(), v.as_str());
+        }
     }
     if !metadata24.gui_scripts.is_empty() {
-        entry_points.push_str(&entry_points_txt("gui_scripts", &metadata24.gui_scripts));
+        let group = merged_entry_points.entry("gui_scripts").or_default();
+        for (k, v) in &metadata24.gui_scripts {
+            group.insert(k.as_str(), v.as_str());
+        }
     }
     for (entry_type, scripts) in &metadata24.entry_points {
-        entry_points.push_str(&entry_points_txt(entry_type, scripts));
+        if scripts.is_empty() {
+            continue;
+        }
+        let group = merged_entry_points.entry(entry_type.as_str()).or_default();
+        for (k, v) in scripts {
+            group.insert(k.as_str(), v.as_str());
+        }
+    }
+    let mut entry_points = String::new();
+    for (entry_type, scripts) in &merged_entry_points {
+        if !scripts.is_empty() {
+            entry_points.push_str(&entry_points_txt(entry_type, scripts));
+        }
     }
     if !entry_points.is_empty() {
-        writer.add_bytes(
+        writer.add_bytes_force(
             dist_info_dir.join("entry_points.txt"),
             None,
             entry_points.as_bytes(),
@@ -434,7 +460,7 @@ pub fn write_dist_info(
                 .get(path)
                 .cloned()
                 .unwrap_or_else(|| pyproject_dir.join(path));
-            writer.add_file(license_files_dir.join(path), source, false)?;
+            writer.add_file_force(license_files_dir.join(path), source, false)?;
         }
     }
 
@@ -450,7 +476,7 @@ fn write_dist_info_from_dir(
     tags: &[WheelTag],
 ) -> Result<PathBuf> {
     // Always regenerate WHEEL to ensure correct tags for the built wheel
-    writer.add_bytes(
+    writer.add_bytes_force(
         dist_info_dir.join("WHEEL"),
         None,
         wheel_file(tags)?.as_bytes(),
@@ -481,11 +507,11 @@ fn write_dist_info_from_dir(
                             source_dir.display()
                         )
                     })?;
-                    writer.add_file(dist_info_dir.join(rel), sub_entry.path(), false)?;
+                    writer.add_file_force(dist_info_dir.join(rel), sub_entry.path(), false)?;
                 }
             }
         } else {
-            writer.add_file(dist_info_dir.join(&file_name), &entry_path, false)?;
+            writer.add_file_force(dist_info_dir.join(&file_name), &entry_path, false)?;
         }
     }
 
@@ -513,7 +539,7 @@ pub fn write_pth(
             let name = metadata24.get_distribution_escaped();
             let target = format!("{name}.pth");
             debug!("Adding {} from {}", target, python_path);
-            writer.add_bytes(target, None, python_path, false)?;
+            writer.add_bytes_force(target, None, python_path, false)?;
         } else {
             eprintln!(
                 "⚠️ source code path contains non-Unicode sequences, editable installs may not work."
@@ -541,6 +567,16 @@ pub fn write_pth(
 /// Debug info files (`.pdb`, `.dwp`, or files inside `.dSYM` bundles) are also excluded
 /// when their name matches the extension name, since they are re-added from the fresh
 /// build output when appropriate.
+fn matches_extension_stem(name: &str, extension_name: &str) -> bool {
+    let check = |stem: &str| {
+        stem == extension_name
+            || stem
+                .strip_prefix(extension_name)
+                .is_some_and(|rest| rest.starts_with('.') || rest.starts_with("_d."))
+    };
+    check(name) || name.strip_prefix("lib").is_some_and(check)
+}
+
 fn is_develop_build_artifact(relative_path: &Path, extension_name: &str) -> bool {
     let Some(file_name) = relative_path.file_name() else {
         return false;
@@ -556,8 +592,7 @@ fn is_develop_build_artifact(relative_path: &Path, extension_name: &str) -> bool
         .find(|c| c.ends_with(".dSYM"));
     if let Some(bundle) = dsym_bundle {
         let bundle = bundle.trim_end_matches(".dSYM");
-        return bundle.starts_with(extension_name)
-            || bundle.starts_with(&format!("lib{extension_name}"));
+        return matches_extension_stem(bundle, extension_name);
     }
 
     let is_native_ext = file_name.ends_with(".so")
@@ -565,9 +600,7 @@ fn is_develop_build_artifact(relative_path: &Path, extension_name: &str) -> bool
         || file_name.ends_with(".dll")
         || file_name.ends_with(".dylib");
     let is_debuginfo = file_name.ends_with(".pdb") || file_name.ends_with(".dwp");
-    let name_matches = file_name.starts_with(extension_name)
-        || file_name.starts_with(&format!("lib{extension_name}"));
-    (is_native_ext || is_debuginfo) && name_matches
+    (is_native_ext || is_debuginfo) && matches_extension_stem(&file_name, extension_name)
 }
 
 fn wheel_file(tags: &[WheelTag]) -> Result<String> {
@@ -590,14 +623,14 @@ Root-Is-Purelib: false
 }
 
 /// https://packaging.python.org/specifications/entry-points/
-fn entry_points_txt(
+fn entry_points_txt<K: AsRef<str>, V: AsRef<str>>(
     entry_type: &str,
-    entrypoints: &IndexMap<String, String, impl std::hash::BuildHasher>,
+    entrypoints: &IndexMap<K, V, impl std::hash::BuildHasher>,
 ) -> String {
     entrypoints
         .iter()
         .fold(format!("[{entry_type}]\n"), |text, (k, v)| {
-            text + k + "=" + v + "\n"
+            text + k.as_ref() + "=" + v.as_ref() + "\n"
         })
 }
 

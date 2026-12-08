@@ -7,8 +7,6 @@ use crate::auditwheel::{
     WheelRepairer, WindowsRepairer, log_grafted_libs, prepare_grafted_libs,
 };
 use crate::compile::CargoOutputState;
-#[cfg(feature = "sbom")]
-use crate::module_writer::ModuleWriter;
 use crate::module_writer::WheelWriter;
 use crate::{BridgeModel, BuildArtifact, PythonInterpreter, VirtualWriter};
 use anyhow::{Context, Result, bail};
@@ -294,7 +292,7 @@ impl BuildContext {
                         .metadata24
                         .get_dist_info_dir()
                         .join("sboms/auditwheel.cdx.json");
-                    writer.add_bytes(&sbom_path, None, sbom_json, false)?;
+                    writer.add_bytes_force(&sbom_path, None, sbom_json, false)?;
                 }
             }
         }

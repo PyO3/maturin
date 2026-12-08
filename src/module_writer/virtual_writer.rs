@@ -191,8 +191,26 @@ impl<W: ModuleWriterInternal> VirtualWriter<W> {
         self.add_entry_force(target, source)
     }
 
+    /// Adds bytes to the archive, bypassing exclusion checks.
+    /// Used for structural wheel files (`METADATA`, `WHEEL`, `entry_points.txt`, `.pth`, SBOMs)
+    /// that must never be dropped by user `exclude` globs.
+    pub(crate) fn add_bytes_force(
+        &mut self,
+        target: impl AsRef<Path>,
+        source: Option<&Path>,
+        bytes: impl AsRef<[u8]>,
+        executable: bool,
+    ) -> Result<()> {
+        let source = ArchiveSource::Generated(GeneratedSourceData {
+            data: bytes.as_ref().to_vec(),
+            path: source.map(Path::to_path_buf),
+            executable,
+        });
+        self.add_entry_force(target, source)
+    }
+
     /// Adds an entry to the archive, bypassing exclusion checks.
-    /// This is used for build artifacts and generated files that should
+    /// This is used for build artifacts and structural wheel files that should
     /// always be included regardless of exclude patterns.
     pub(crate) fn add_entry_force(
         &mut self,
@@ -201,12 +219,16 @@ impl<W: ModuleWriterInternal> VirtualWriter<W> {
     ) -> Result<()> {
         let target = target.as_ref();
         debug!("Adding {} (forced)", target.display());
-        // Directly insert into tracker, bypassing exclusion checks but still detecting duplicates
-        if self.tracker.insert(target.to_path_buf(), source).is_some() {
-            bail!(
-                "File {} overwrote an existing tracked file",
-                target.display()
-            );
+        match self.tracker.entry(target.to_path_buf()) {
+            Entry::Vacant(entry) => {
+                entry.insert(source);
+            }
+            Entry::Occupied(_) => {
+                bail!(
+                    "File {} overwrote an existing tracked file",
+                    target.display()
+                );
+            }
         }
         Ok(())
     }
@@ -261,8 +283,15 @@ impl<W: ModuleWriterInternal> VirtualWriter<W> {
                 0
             };
 
-            let mut new_data = Vec::with_capacity(file_content.len() + prepend_data.len());
+            let needs_leading_newline =
+                is_python && insert_pos > 0 && file_content[insert_pos - 1] != b'\n';
+            let mut new_data = Vec::with_capacity(
+                file_content.len() + prepend_data.len() + usize::from(needs_leading_newline),
+            );
             new_data.extend_from_slice(&file_content[..insert_pos]);
+            if needs_leading_newline {
+                new_data.push(b'\n');
+            }
             new_data.extend_from_slice(&prepend_data);
             new_data.extend_from_slice(&file_content[insert_pos..]);
 

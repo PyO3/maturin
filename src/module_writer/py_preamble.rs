@@ -1,3 +1,135 @@
+/// Update `paren_depth` for a line of Python code, ignoring comments (`#...`),
+/// and return whether the line ends with an explicit line continuation `\`.
+fn scan_continuation_line(line: &[u8], paren_depth: &mut usize) -> bool {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut code_end = line.len();
+
+    for (idx, &b) in line.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_single {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        if in_double {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+            continue;
+        }
+        match b {
+            b'#' => {
+                code_end = idx;
+                break;
+            }
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'(' => *paren_depth += 1,
+            b')' => *paren_depth = paren_depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+
+    let code = &line[..code_end];
+    code.iter()
+        .rposition(|b| !b.is_ascii_whitespace())
+        .is_some_and(|i| code[i] == b'\\')
+}
+
+/// Check whether `trimmed` starts with a `from __future__` import statement
+/// (allowing arbitrary ASCII spaces/tabs between `from` and `__future__`, and
+/// requiring a word boundary after `__future__`).
+fn is_future_import_start(trimmed: &[u8]) -> bool {
+    let Some(rest) = trimmed.strip_prefix(b"from") else {
+        return false;
+    };
+    let ws_len = rest
+        .iter()
+        .take_while(|&&b| b == b' ' || b == b'\t')
+        .count();
+    if ws_len == 0 {
+        return false;
+    }
+    let Some(after_future) = rest[ws_len..].strip_prefix(b"__future__") else {
+        return false;
+    };
+    after_future
+        .first()
+        .is_some_and(|&b| b == b' ' || b == b'\t' || b == b'\\')
+}
+
+/// Scan a Python string literal (single- or triple-quoted, with optional `r`/`u` prefix)
+/// starting at `trimmed_start` in `content`, returning the index immediately after the
+/// closing quote if valid.
+fn scan_docstring_end(content: &[u8], trimmed_start: usize) -> Option<usize> {
+    let rest = &content[trimmed_start..];
+    let (is_raw, prefix_len) = match rest.first().copied() {
+        Some(b'r' | b'R') => (true, 1),
+        Some(b'u' | b'U') => (false, 1),
+        _ => (false, 0),
+    };
+    let after_prefix = &rest[prefix_len..];
+    let (quote_char, is_triple) = if after_prefix.starts_with(b"\"\"\"") {
+        (b'"', true)
+    } else if after_prefix.starts_with(b"'''") {
+        (b'\'', true)
+    } else if after_prefix.starts_with(b"\"") {
+        (b'"', false)
+    } else if after_prefix.starts_with(b"'") {
+        (b'\'', false)
+    } else {
+        return None;
+    };
+
+    let quote_len = if is_triple { 3 } else { 1 };
+    let mut i = trimmed_start + prefix_len + quote_len;
+    let mut backslashes = 0usize;
+
+    while i < content.len() {
+        let b = content[i];
+        if !is_triple && (b == b'\n' || b == b'\r') {
+            // Unterminated single-line string literal
+            return None;
+        }
+        if b == b'\\' {
+            backslashes += 1;
+            i += 1;
+            continue;
+        }
+        let escaped = backslashes % 2 == 1;
+        backslashes = 0;
+
+        if !escaped {
+            if is_triple {
+                if i + 3 <= content.len()
+                    && content[i] == quote_char
+                    && content[i + 1] == quote_char
+                    && content[i + 2] == quote_char
+                {
+                    // In raw strings, a quote preceded by an odd number of backslashes
+                    // is still escaped (already handled by `escaped` above).
+                    let _ = is_raw;
+                    return Some(i + 3);
+                }
+            } else if b == quote_char {
+                return Some(i + 1);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Find the byte position in a Python file where injected code should be inserted.
 ///
 /// Returns the byte offset right after the module preamble, which includes:
@@ -21,7 +153,7 @@ pub(super) fn find_python_insertion_point(content: &[u8]) -> usize {
         pos = 3;
     }
 
-    // Helper to find end of current line
+    // Helper to find end of current line (including `\r\n` or `\n`)
     let find_line_end = |start: usize| -> usize {
         content[start..]
             .iter()
@@ -70,18 +202,21 @@ pub(super) fn find_python_insertion_point(content: &[u8]) -> usize {
 
     // Skip encoding declaration if present in the first two physical lines (PEP 263).
     // If we consumed a shebang above, we only need to check the next line.
-    // Otherwise check both the current and next line.
+    // Otherwise check both the first and second lines using a separate cursor so
+    // line 2 is actually inspected when line 1 is not an encoding comment.
     let lines_to_check: usize = if pos > pos_after_bom { 1 } else { 2 };
+    let mut scan_pos = pos;
     for _ in 0..lines_to_check {
-        if pos >= content.len() {
+        if scan_pos >= content.len() {
             break;
         }
-        let line_end = find_line_end(pos);
-        let line = &content[pos..line_end];
+        let line_end = find_line_end(scan_pos);
+        let line = &content[scan_pos..line_end];
         if is_encoding_line(line) {
             pos = line_end;
             break;
         }
+        scan_pos = line_end;
     }
 
     // Track minimum insertion point (after BOM/shebang/encoding)
@@ -99,7 +234,7 @@ pub(super) fn find_python_insertion_point(content: &[u8]) -> usize {
         }
     }
 
-    // Check for module docstring (triple-quoted string as first statement)
+    // Check for module docstring (single- or triple-quoted string as first statement)
     if pos < content.len() {
         let trimmed_start = content[pos..]
             .iter()
@@ -107,48 +242,13 @@ pub(super) fn find_python_insertion_point(content: &[u8]) -> usize {
             .map(|i| pos + i)
             .unwrap_or(pos);
 
-        let rest = &content[trimmed_start..];
-        let quote = if rest.starts_with(b"\"\"\"") {
-            Some(b"\"\"\"".as_slice())
-        } else if rest.starts_with(b"'''") {
-            Some(b"'''".as_slice())
-        } else if rest.starts_with(b"r\"\"\"")
-            || rest.starts_with(b"R\"\"\"")
-            || rest.starts_with(b"u\"\"\"")
-            || rest.starts_with(b"U\"\"\"")
-        {
-            Some(b"\"\"\"".as_slice())
-        } else if rest.starts_with(b"r'''")
-            || rest.starts_with(b"R'''")
-            || rest.starts_with(b"u'''")
-            || rest.starts_with(b"U'''")
-        {
-            Some(b"'''".as_slice())
-        } else {
-            None
-        };
-
-        if let Some(q) = quote {
-            // Find the closing triple quote
-            let start_offset = if rest.starts_with(b"r")
-                || rest.starts_with(b"R")
-                || rest.starts_with(b"u")
-                || rest.starts_with(b"U")
-            {
-                4
-            } else {
-                3
-            };
-            if let Some(end_idx) = rest[start_offset..]
-                .windows(3)
-                .position(|w| w == q)
-                .map(|i| trimmed_start + start_offset + i + 3)
-            {
-                // Move past the docstring and any trailing newline
-                pos = end_idx;
-                if pos < content.len() && content[pos] == b'\n' {
-                    pos += 1;
-                }
+        if let Some(end_idx) = scan_docstring_end(content, trimmed_start) {
+            // Only treat it as a standalone docstring statement if the remainder of
+            // its closing line is whitespace / comment (not e.g. `"a" + "b"`).
+            let line_end = find_line_end(end_idx);
+            let trailing = &content[end_idx..line_end];
+            if is_comment_or_blank(trailing) {
+                pos = line_end;
                 insertion_point = pos;
             }
         }
@@ -163,20 +263,7 @@ pub(super) fn find_python_insertion_point(content: &[u8]) -> usize {
         let line = &content[pos..line_end];
 
         if in_future_import {
-            // Count parentheses in this continuation line
-            for &b in line {
-                match b {
-                    b'(' => paren_depth += 1,
-                    b')' => paren_depth = paren_depth.saturating_sub(1),
-                    _ => {}
-                }
-            }
-            let ends_with_backslash = !line.is_empty()
-                && line
-                    .iter()
-                    .rposition(|b| !b.is_ascii_whitespace())
-                    .map(|i| line[i] == b'\\')
-                    .unwrap_or(false);
+            let ends_with_backslash = scan_continuation_line(line, &mut paren_depth);
             if paren_depth == 0 && !ends_with_backslash {
                 in_future_import = false;
                 insertion_point = line_end;
@@ -185,24 +272,11 @@ pub(super) fn find_python_insertion_point(content: &[u8]) -> usize {
             let trimmed_start = line
                 .iter()
                 .position(|b| !b.is_ascii_whitespace())
-                .unwrap_or(0);
+                .unwrap_or(line.len());
 
-            if line[trimmed_start..].starts_with(b"from __future__") {
-                // Check if this is a multi-line import
+            if is_future_import_start(&line[trimmed_start..]) {
                 paren_depth = 0;
-                for &b in line {
-                    match b {
-                        b'(' => paren_depth += 1,
-                        b')' => paren_depth = paren_depth.saturating_sub(1),
-                        _ => {}
-                    }
-                }
-                let ends_with_backslash = !line.is_empty()
-                    && line
-                        .iter()
-                        .rposition(|b| !b.is_ascii_whitespace())
-                        .map(|i| line[i] == b'\\')
-                        .unwrap_or(false);
+                let ends_with_backslash = scan_continuation_line(line, &mut paren_depth);
                 if paren_depth > 0 || ends_with_backslash {
                     in_future_import = true;
                 } else {
@@ -293,5 +367,34 @@ mod tests {
         // Multi-line docstring
         let content = b"\"\"\"Multi-line\ndocstring.\"\"\"\nimport os\n";
         assert_eq!(find_python_insertion_point(content), 28);
+
+        // Windows CRLF docstring must skip past `\r\n`, not insert before `\r\n`
+        let content = b"\"\"\"Windows docstring.\"\"\"\r\nimport os\r\n";
+        assert_eq!(
+            find_python_insertion_point(content),
+            "\"\"\"Windows docstring.\"\"\"\r\n".len()
+        );
+
+        // PEP 263 encoding comment on line 2 (after a non-shebang comment)
+        let content = b"# Copyright\n# -*- coding: utf-8 -*-\nimport os\n";
+        assert_eq!(
+            find_python_insertion_point(content),
+            "# Copyright\n# -*- coding: utf-8 -*-\n".len()
+        );
+
+        // Escaped triple quote inside docstring must not terminate prematurely
+        let content = b"\"\"\"Contains \\\"\"\" inside.\"\"\"\nimport os\n";
+        assert_eq!(
+            find_python_insertion_point(content),
+            "\"\"\"Contains \\\"\"\" inside.\"\"\"\n".len()
+        );
+
+        // Single-quoted module docstring
+        let content =
+            b"\"Single-line docstring.\"\nfrom __future__ import annotations\nimport os\n";
+        assert_eq!(
+            find_python_insertion_point(content),
+            "\"Single-line docstring.\"\nfrom __future__ import annotations\n".len()
+        );
     }
 }

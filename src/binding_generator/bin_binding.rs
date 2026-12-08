@@ -96,10 +96,9 @@ impl<'m> BindingGenerator for BinBindingGenerator<'m> {
 
         if context.project.target.is_wasi() {
             let dist_name = self.metadata.get_distribution_escaped();
+            let base_name = wasm_launcher_base_name(&bin_name)?;
             additional_files.insert(
-                Path::new(&dist_name)
-                    .join(bin_name.replace('-', "_"))
-                    .with_extension("py"),
+                Path::new(&dist_name).join(format!("{}.py", base_name.replace('-', "_"))),
                 ArchiveSource::Generated(GeneratedSourceData {
                     data: generate_wasm_launcher(&bin_name).into(),
                     path: None,
@@ -143,26 +142,35 @@ fn artifact_bin_name(artifact: &BuildArtifact) -> Result<String> {
 ///
 /// This approach matches [auditwheel's handling](https://github.com/pypa/auditwheel/pull/443).
 fn generate_script_shim(binary_path: &str, libs_dir_name: &str) -> String {
+    let binary_lit =
+        serde_json::to_string(binary_path).unwrap_or_else(|_| format!("\"{binary_path}\""));
+    let libs_dir_lit =
+        serde_json::to_string(libs_dir_name).unwrap_or_else(|_| format!("\"{libs_dir_name}\""));
     format!(
         "#!python\n\
          import os\n\
+         import subprocess\n\
          import sys\n\
          import sysconfig\n\
          \n\
          \n\
          if __name__ == \"__main__\":\n\
          \x20   platlib = sysconfig.get_path(\"platlib\")\n\
-         \x20   exe = os.path.join(platlib, \"{binary_path}\")\n\
-         \x20   libs_dir = os.path.join(platlib, \"{libs_dir_name}\")\n\
-         \x20   if sys.platform == \"win32\" and os.path.isdir(libs_dir):\n\
-         \x20       os.add_dll_directory(libs_dir)\n\
-         \x20       os.environ[\"PATH\"] = libs_dir + os.pathsep + os.environ.get(\"PATH\", \"\")\n\
+         \x20   exe = os.path.join(platlib, {binary_lit})\n\
+         \x20   libs_dir = os.path.join(platlib, {libs_dir_lit})\n\
+         \x20   if sys.platform == \"win32\":\n\
+         \x20       if os.path.isdir(libs_dir):\n\
+         \x20           os.add_dll_directory(libs_dir)\n\
+         \x20           os.environ[\"PATH\"] = libs_dir + os.pathsep + os.environ.get(\"PATH\", \"\")\n\
+         \x20       sys.exit(subprocess.call([exe] + sys.argv[1:]))\n\
          \x20   os.execv(exe, [exe] + sys.argv[1:])\n"
     )
 }
 
 /// Adds a wrapper script that starts the wasm binary through wasmtime.
 pub fn generate_wasm_launcher(bin_name: &str) -> String {
+    let bin_name_lit =
+        serde_json::to_string(bin_name).unwrap_or_else(|_| format!("\"{bin_name}\""));
     format!(
         r#"from pathlib import Path
 
@@ -172,7 +180,7 @@ import sysconfig
 
 def main():
     # The actual executable
-    program_location = Path(sysconfig.get_path("scripts")).joinpath("{bin_name}")
+    program_location = Path(sysconfig.get_path("scripts")).joinpath({bin_name_lit})
     # wasmtime-py boilerplate
     engine = Engine()
     store = Store(engine)
@@ -202,6 +210,12 @@ if __name__ == '__main__':
     )
 }
 
+fn wasm_launcher_base_name(bin_name: &str) -> Result<&str> {
+    bin_name
+        .strip_suffix(".wasm")
+        .context("No .wasm suffix in wasi binary")
+}
+
 /// Insert wasm launcher scripts as entrypoints and the wasmtime dependency
 fn update_entry_points(metadata24: &mut Metadata24, bin_name: &str) -> Result<()> {
     let distribution_name = metadata24.get_distribution_escaped();
@@ -210,16 +224,7 @@ fn update_entry_points(metadata24: &mut Metadata24, bin_name: &str) -> Result<()
         .entry("console_scripts".to_string())
         .or_default();
 
-    // From https://packaging.python.org/en/latest/specifications/entry-points/
-    // > The name may contain any characters except =, but it cannot start or end with any
-    // > whitespace character, or start with [. For new entry points, it is recommended to
-    // > use only letters, numbers, underscores, dots and dashes (regex [\w.-]+).
-    // All of these rules are already enforced by cargo:
-    // https://github.com/rust-lang/cargo/blob/58a961314437258065e23cb6316dfc121d96fb71/src/cargo/util/restricted_names.rs#L39-L84
-    // i.e. we don't need to do any bin name validation here anymore
-    let base_name = bin_name
-        .strip_suffix(".wasm")
-        .context("No .wasm suffix in wasi binary")?;
+    let base_name = wasm_launcher_base_name(bin_name)?;
     console_scripts.insert(
         base_name.to_string(),
         format!("{distribution_name}.{}:main", base_name.replace('-', "_")),

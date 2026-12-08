@@ -1,8 +1,6 @@
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
-use std::io;
-use std::io::Read;
-use std::io::Write as _;
+use std::io::{self, BufWriter, Read, Write as _};
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
@@ -33,7 +31,7 @@ const SDIST_DETERMINISTIC_TIMESTAMP: u64 = 1153704088;
 
 /// Creates a .tar.gz archive containing the source distribution
 pub struct SDistWriter {
-    tar: tar::Builder<GzEncoder<Vec<u8>>>,
+    tar: tar::Builder<GzEncoder<BufWriter<File>>>,
     path: PathBuf,
     mtime: u64,
     pax_header_index: u64,
@@ -57,8 +55,11 @@ impl ModuleWriterInternal for SDistWriter {
         header.set_mode(default_permission(source.executable()));
         set_sdist_header_metadata(&mut header, self.mtime);
 
-        let data = match source {
-            ArchiveSource::Generated(source) => source.data,
+        match source {
+            ArchiveSource::Generated(source) => {
+                let len = source.data.len() as u64;
+                self.append_reader(&mut header, target, len, source.data.as_slice())
+            }
             ArchiveSource::File(source) => {
                 let mut file =
                     File::options()
@@ -67,26 +68,26 @@ impl ModuleWriterInternal for SDistWriter {
                         .with_context(|| {
                             format!("Failed to open file {:?} for reading", source.path)
                         })?;
-                let mut buffer = Vec::new();
-                file.read_to_end(&mut buffer)
-                    .context("Failed to read file into buffer")?;
-                buffer
+                let len = file
+                    .metadata()
+                    .with_context(|| format!("Failed to read metadata for file {:?}", source.path))?
+                    .len();
+                self.append_reader(&mut header, target, len, &mut file)
             }
-        };
-
-        self.append(&mut header, target, &data)
+        }
     }
 }
 
 impl SDistWriter {
     /// Create a source distribution .tar.gz which can be subsequently expanded
     pub fn new(
-        wheel_dir: impl AsRef<Path>,
+        out_dir: impl AsRef<Path>,
         metadata24: &Metadata24,
         mtime_override: Option<u64>,
     ) -> Result<Self, io::Error> {
-        let path = wheel_dir
-            .as_ref()
+        let out_dir = out_dir.as_ref();
+        fs::create_dir_all(out_dir)?;
+        let path = out_dir
             .normalize()?
             .join(format!(
                 "{}-{}.tar.gz",
@@ -95,7 +96,8 @@ impl SDistWriter {
             ))
             .into_path_buf();
 
-        let enc = GzEncoder::new(Vec::new(), Compression::default());
+        let file = File::create(&path)?;
+        let enc = GzEncoder::new(BufWriter::new(file), Compression::default());
         let mut tar = tar::Builder::new(enc);
         tar.mode(tar::HeaderMode::Deterministic);
 
@@ -120,21 +122,23 @@ impl SDistWriter {
         self.directories.iter().map(PathBuf::as_path)
     }
 
-    fn append(&mut self, header: &mut tar::Header, target: &Path, data: &[u8]) -> Result<()> {
+    fn append_reader<R: Read>(
+        &mut self,
+        header: &mut tar::Header,
+        target: &Path,
+        len: u64,
+        reader: R,
+    ) -> Result<()> {
         let archive_path = portable_path(target)?;
-        header.set_size(data.len() as u64);
+        header.set_size(len);
         if set_ustar_path_or_needs_pax(header, &archive_path)? {
             self.append_pax_path(&archive_path)?;
             header.set_path(format!("PaxHeaders/{}", self.pax_header_index))?;
             self.pax_header_index += 1;
         }
         header.set_cksum();
-        self.tar.append(header, data).with_context(|| {
-            format!(
-                "Failed to add {} bytes to sdist as {}",
-                data.len(),
-                target.display()
-            )
+        self.tar.append(header, reader).with_context(|| {
+            format!("Failed to add {len} bytes to sdist as {}", target.display())
         })?;
         Ok(())
     }
@@ -179,11 +183,12 @@ impl SDistWriter {
             header.set_entry_type(tar::EntryType::Directory);
             header.set_mode(0o755);
             set_sdist_header_metadata(&mut header, self.mtime);
-            self.append(&mut header, &directory, &[])
+            self.append_reader(&mut header, &directory, 0, io::empty())
                 .map_err(io::Error::other)?;
         }
-        let archive = self.tar.into_inner()?;
-        fs::write(&self.path, archive.finish()?)?;
+        let gz = self.tar.into_inner()?;
+        let mut buf_writer = gz.finish()?;
+        buf_writer.flush()?;
         Ok(self.path)
     }
 }

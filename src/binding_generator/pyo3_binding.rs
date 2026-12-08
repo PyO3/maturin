@@ -122,7 +122,10 @@ impl<'a> BindingGenerator for Pyo3BindingGenerator<'a> {
         };
 
         let stubs_files = if context.artifact.generate_stubs {
-            let module_introspection = introspect_cdylib(&artifact.path, ext_name).context("Failed to introspect the built libraries to generate type stubs, have you enabled the \"experimental-inspect\" PyO3 Cargo feature?")?;
+            let introspect_path = artifact_source_override
+                .as_deref()
+                .unwrap_or(&artifact.path);
+            let module_introspection = introspect_cdylib(introspect_path, ext_name).context("Failed to introspect the built libraries to generate type stubs, have you enabled the \"experimental-inspect\" PyO3 Cargo feature?")?;
             eprintln!("📖 Type stub extracted from the built binary");
             Some(module_stub_files(&module_introspection))
         } else {
@@ -199,7 +202,11 @@ fn unpack_big_archive(target: &Target, artifact: &Path, temp_dir_path: &Path) ->
     if !status.success() {
         bail!(r#"ar finished with "{}": `{:?}`"#, status, ar_command,)
     }
-    let unpacked_artifact = temp_dir_path.join(artifact.with_extension("so").file_name().unwrap());
+    let so_path = artifact.with_extension("so");
+    let so_name = so_path
+        .file_name()
+        .with_context(|| format!("Artifact path `{}` has no file name", artifact.display()))?;
+    let unpacked_artifact = temp_dir_path.join(so_name);
     Ok(unpacked_artifact)
 }
 

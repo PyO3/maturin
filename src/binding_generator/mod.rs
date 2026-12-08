@@ -125,7 +125,9 @@ impl<'writer, 'base> InstallDest<'writer, 'base> {
                 ArtifactTarget::ExtensionModule(path) => {
                     let target = base_path.join(path);
                     debug!("Removing previously built module {}", target.display());
-                    fs::create_dir_all(target.parent().unwrap())?;
+                    if let Some(parent) = target.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
                     // Remove existing so file to avoid triggering SIGSEV in running process
                     // See https://github.com/PyO3/maturin/issues/758
                     let _ = fs::remove_file(&target);
@@ -165,9 +167,23 @@ impl<'writer, 'base> InstallDest<'writer, 'base> {
 
     fn add_generated_file(&mut self, target: PathBuf, source: ArchiveSource) -> Result<()> {
         match self {
-            Self::Editable { base_path, .. } => {
+            Self::Editable { writer, base_path } => {
+                // `.data/` wheel entries (e.g. shimmed binary scripts) belong in the wheel
+                // archive even in editable mode, never written into the user's source tree.
+                let is_wheel_data_entry = target
+                    .components()
+                    .next()
+                    .and_then(|c| c.as_os_str().to_str())
+                    .is_some_and(|first| first.ends_with(".data"));
+                if is_wheel_data_entry {
+                    debug!("Generating archive entry {}", target.display());
+                    writer.add_entry_force(target, source)?;
+                    return Ok(());
+                }
                 let target = base_path.join(target);
-                fs::create_dir_all(target.parent().unwrap())?;
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)?;
+                }
                 debug!("Generating file {}", target.display());
                 let mut options = File::options();
                 options.write(true).create(true).truncate(true);
@@ -195,15 +211,23 @@ impl<'writer, 'base> InstallDest<'writer, 'base> {
     }
 
     fn add_import_lib(&mut self, import_lib: &Path, module: &Path) -> Result<()> {
+        let file_name = import_lib.file_name().with_context(|| {
+            format!(
+                "Import library path `{}` has no file name",
+                import_lib.display()
+            )
+        })?;
         match self {
             Self::Editable { base_path, .. } => {
-                let target = base_path.join(import_lib.file_name().unwrap());
-                fs::create_dir_all(target.parent().unwrap())?;
+                let target = base_path.join(module).join(file_name);
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)?;
+                }
                 debug!("Installing import library {}", target.display());
                 fs::copy(import_lib, &target)?;
             }
             Self::Archive { writer } => {
-                let dest = module.join(import_lib.file_name().unwrap());
+                let dest = module.join(file_name);
                 debug!("Adding import library to archive {}", dest.display());
                 writer.add_file_force(dest, import_lib, false)?;
             }
@@ -254,7 +278,9 @@ impl<'writer, 'base> InstallDest<'writer, 'base> {
                         debuginfo.display(),
                         target.display()
                     );
-                    fs::create_dir_all(target.parent().unwrap())?;
+                    if let Some(parent) = target.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
                     fs::copy(debuginfo, &target)?;
                 } else {
                     warn!(
@@ -264,14 +290,17 @@ impl<'writer, 'base> InstallDest<'writer, 'base> {
                 }
             }
             Self::Archive { writer } => {
-                // Binary artifacts go into the `.data/scripts/` directory.
-                // The wheel spec only permits regular files in `scripts/`, so
-                // a `.dSYM` directory bundle (macOS debug info) cannot be
-                // placed there.  Skip debug-info installation for binaries to
-                // avoid producing an invalid wheel that tools like uv reject.
-                if matches!(artifact_target, ArtifactTarget::Binary(_)) {
+                // The wheel spec only permits regular files in `.data/scripts/`, so
+                // a `.dSYM` directory bundle cannot be placed there. Regular debug info
+                // files (`.pdb`/`.dwp`) and shimmed binaries outside `.data/scripts/` are fine.
+                let is_in_data_scripts = matches!(artifact_target, ArtifactTarget::Binary(p) if p
+                    .components()
+                    .next()
+                    .and_then(|c| c.as_os_str().to_str())
+                    .is_some_and(|first| first.ends_with(".data")));
+                if is_in_data_scripts && debuginfo.is_dir() {
                     warn!(
-                        "Skipping debug info for binary artifact in wheel: {} \
+                        "Skipping debug info directory bundle for binary artifact in wheel: {} \
                          (directory bundles such as .dSYM are not permitted in \
                          the wheel `scripts` directory)",
                         debuginfo.display()

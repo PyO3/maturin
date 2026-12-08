@@ -70,17 +70,22 @@ pub fn find_bridge_with_deps(
             Bindings::Cffi => BridgeModel::Cffi,
             Bindings::UniFfi => BridgeModel::UniFfi,
             Bindings::Bin => {
-                let bindings = find_pyo3_bindings(cargo_metadata, deps)?;
+                let bindings = find_pyo3_bindings(cargo_metadata, deps, None)?;
                 BridgeModel::Bin(bindings)
             }
-            Bindings::PyO3 | Bindings::PyO3Ffi => {
-                let bindings =
-                    find_pyo3_bindings(cargo_metadata, deps)?.context("unknown binding type")?;
+            Bindings::PyO3 => {
+                let bindings = find_pyo3_bindings(cargo_metadata, deps, Some(PyO3Crate::PyO3))?
+                    .context("`--bindings pyo3` specified, but `pyo3` was not found in Cargo dependencies")?;
+                BridgeModel::PyO3(bindings)
+            }
+            Bindings::PyO3Ffi => {
+                let bindings = find_pyo3_bindings(cargo_metadata, deps, Some(PyO3Crate::PyO3Ffi))?
+                    .context("`--bindings pyo3-ffi` specified, but `pyo3-ffi` was not found in Cargo dependencies")?;
                 BridgeModel::PyO3(bindings)
             }
         }
     } else {
-        match find_pyo3_bindings(cargo_metadata, deps)? {
+        match find_pyo3_bindings(cargo_metadata, deps, None)? {
             Some(bindings) => {
                 if !targets.contains(&CrateType::CDyLib) && targets.contains(&CrateType::Bin) {
                     BridgeModel::Bin(Some(bindings))
@@ -88,13 +93,13 @@ pub fn find_bridge_with_deps(
                     BridgeModel::PyO3(bindings)
                 }
             }
-            _ => {
+            None => {
                 if deps.contains("uniffi") {
                     BridgeModel::UniFfi
                 } else if targets.contains(&CrateType::CDyLib) {
                     BridgeModel::Cffi
                 } else if targets.contains(&CrateType::Bin) {
-                    BridgeModel::Bin(find_pyo3_bindings(cargo_metadata, deps)?)
+                    BridgeModel::Bin(None)
                 } else {
                     bail!(
                         "Couldn't detect the binding type; Please specify them with --bindings/-b"
@@ -154,8 +159,8 @@ pub fn upgrade_bridge_stable_abi(
     pyproject: Option<&PyProjectToml>,
     interpreters: &[crate::PythonInterpreter],
 ) -> Result<BridgeModel> {
-    // Only relevant for pyo3 bridges
-    let Some(pyo3) = bridge.pyo3() else {
+    // Stable ABI only applies to PyO3 extension modules, not `bin` wheels.
+    let BridgeModel::PyO3(ref pyo3) = bridge else {
         return Ok(bridge);
     };
 
@@ -165,11 +170,7 @@ pub fn upgrade_bridge_stable_abi(
             stable_abi: Some(stable_abi),
             ..pyo3.clone()
         };
-        return Ok(match bridge {
-            BridgeModel::PyO3(_) => BridgeModel::PyO3(upgraded),
-            BridgeModel::Bin(Some(_)) => BridgeModel::Bin(Some(upgraded)),
-            _ => return Ok(bridge),
-        });
+        return Ok(BridgeModel::PyO3(upgraded));
     }
 
     Ok(bridge)
@@ -257,60 +258,73 @@ fn has_stable_abi_from_kind(
     extra_features: &HashMap<&str, Vec<String>>,
     abi_kind: StableAbiKind,
 ) -> Result<Option<StableAbi>> {
+    let abi_str = format!("{abi_kind}");
+    let search_str = format!("{abi_kind}-py");
+
+    let mut stable_abi_selected = false;
+    let mut min_stable_abi_version: Option<(u8, u8)> = None;
+
+    // Collect across all present PyO3 binding crates (`pyo3-ffi` and `pyo3`) so that
+    // plain `abi3` on `pyo3-ffi` cannot shadow a versioned conditional `pyo3/abi3-py3XX`.
     for &lib in PYO3_BINDING_CRATES.iter() {
         let lib = lib.as_str();
-        if deps.contains(lib) {
-            let extra = extra_features.get(lib);
-            // Find the minimal stable abi python version. If there is none, stable abi hasn't been selected
-            // This parses abi3-py{major}{minor} and returns the minimal (major, minor) tuple
-            let all_features: Vec<&str> = deps
-                .features(lib)
-                .into_iter()
-                .chain(extra.into_iter().flatten().map(String::as_str))
-                .collect();
+        if !deps.contains(lib) {
+            continue;
+        }
+        let extra = extra_features.get(lib);
+        let all_features: Vec<&str> = deps
+            .features(lib)
+            .into_iter()
+            .chain(extra.into_iter().flatten().map(String::as_str))
+            .collect();
 
-            let abi_str = format!("{abi_kind}");
-            let search_str = format!("{abi_kind}-py");
-            let stable_abi_selected = all_features.contains(&abi_str.as_str());
-            let offset = search_str.len();
-            let filter_len = offset + 2;
+        if all_features.contains(&abi_str.as_str()) {
+            stable_abi_selected = true;
+        }
 
-            let min_stable_abi_version = all_features
-                .iter()
-                .filter(|&&x| x.starts_with(search_str.as_str()) && x.len() >= filter_len)
-                .map(|x| {
-                    Ok((
-                        (x.as_bytes()[offset] as char).to_string().parse::<u8>()?,
-                        x[offset + 1..].parse::<u8>()?,
-                    ))
-                })
-                .collect::<Result<Vec<(u8, u8)>>>()
-                .context(format!("Bogus {lib} cargo features"))?
-                .into_iter()
-                .min();
-            match min_stable_abi_version {
-                Some((major, minor)) => {
-                    let (major, minor) = if abi_kind == StableAbiKind::Abi3t {
-                        (major, minor).max((3, ABI3T_MINIMUM_PYTHON_MINOR))
-                    } else {
-                        (major, minor)
-                    };
-                    return Ok(Some(StableAbi {
-                        kind: abi_kind,
-                        version: StableAbiVersion::Version(major, minor),
-                    }));
+        for &feat in &all_features {
+            if let Some(ver_suffix) = feat.strip_prefix(search_str.as_str()) {
+                let mut chars = ver_suffix.chars();
+                let Some(major_ch) = chars.next() else {
+                    bail!("Bogus {lib} cargo feature `{feat}`");
+                };
+                let minor_str = chars.as_str();
+                if minor_str.is_empty() {
+                    bail!("Bogus {lib} cargo feature `{feat}`");
                 }
-                None if stable_abi_selected => {
-                    return Ok(Some(StableAbi {
-                        kind: abi_kind,
-                        version: StableAbiVersion::CurrentPython,
-                    }));
-                }
-                None => {}
+                let major = major_ch
+                    .to_digit(10)
+                    .map(|d| d as u8)
+                    .with_context(|| format!("Bogus {lib} cargo feature `{feat}`"))?;
+                let minor = minor_str
+                    .parse::<u8>()
+                    .with_context(|| format!("Bogus {lib} cargo feature `{feat}`"))?;
+                min_stable_abi_version = Some(match min_stable_abi_version {
+                    Some(prev) => prev.min((major, minor)),
+                    None => (major, minor),
+                });
             }
         }
     }
-    Ok(None)
+
+    match min_stable_abi_version {
+        Some((major, minor)) => {
+            let (major, minor) = if abi_kind == StableAbiKind::Abi3t {
+                (major, minor).max((3, ABI3T_MINIMUM_PYTHON_MINOR))
+            } else {
+                (major, minor)
+            };
+            Ok(Some(StableAbi {
+                kind: abi_kind,
+                version: StableAbiVersion::Version(major, minor),
+            }))
+        }
+        None if stable_abi_selected => Ok(Some(StableAbi {
+            kind: abi_kind,
+            version: StableAbiVersion::CurrentPython,
+        })),
+        None => Ok(None),
+    }
 }
 
 /// Tries to determine the bindings type from dependency.
@@ -321,8 +335,12 @@ fn has_stable_abi_from_kind(
 fn find_pyo3_bindings(
     cargo_metadata: &Metadata,
     deps: &CrateDependencies,
+    requested_crate: Option<PyO3Crate>,
 ) -> anyhow::Result<Option<PyO3>> {
-    if deps.contains("pyo3") {
+    let check_pyo3 = matches!(requested_crate, None | Some(PyO3Crate::PyO3));
+    let check_pyo3_ffi = matches!(requested_crate, None | Some(PyO3Crate::PyO3Ffi));
+
+    if check_pyo3 && deps.contains("pyo3") {
         let node = deps
             .get_unambiguous("pyo3")
             .with_context(|| ambiguous_bindings_crate_msg("pyo3"))?;
@@ -339,7 +357,11 @@ fn find_pyo3_bindings(
         };
         let metadata = match serde_json::from_value::<Option<PyO3MetadataRaw>>(pyo3_metadata) {
             Ok(Some(metadata)) => Some(metadata.try_into()?),
-            Ok(None) | Err(_) => None,
+            Ok(None) => None,
+            Err(err) => {
+                tracing::debug!("Failed to parse pyo3-ffi metadata: {err}");
+                None
+            }
         };
         Ok(Some(PyO3 {
             crate_name: PyO3Crate::PyO3,
@@ -347,7 +369,7 @@ fn find_pyo3_bindings(
             stable_abi: None,
             metadata,
         }))
-    } else if deps.contains("pyo3-ffi") {
+    } else if check_pyo3_ffi && deps.contains("pyo3-ffi") {
         let node = deps
             .get_unambiguous("pyo3-ffi")
             .with_context(|| ambiguous_bindings_crate_msg("pyo3-ffi"))?;
@@ -355,7 +377,11 @@ fn find_pyo3_bindings(
         let metadata =
             match serde_json::from_value::<Option<PyO3MetadataRaw>>(package.metadata.clone()) {
                 Ok(Some(metadata)) => Some(metadata.try_into()?),
-                Ok(None) | Err(_) => None,
+                Ok(None) => None,
+                Err(err) => {
+                    tracing::debug!("Failed to parse pyo3-ffi metadata: {err}");
+                    None
+                }
             };
         Ok(Some(PyO3 {
             crate_name: PyO3Crate::PyO3Ffi,

@@ -265,21 +265,22 @@ impl TryFrom<PyO3VersionMetadataRaw> for PyO3VersionMetadata {
     type Error = anyhow::Error;
 
     fn try_from(raw: PyO3VersionMetadataRaw) -> Result<Self, Self::Error> {
-        let min_version = raw
-            .min_version
-            .rsplit('.')
-            .next()
-            .context("invalid min-version in pyo3-ffi metadata")?
-            .parse()?;
-        let max_version = raw
-            .max_version
-            .rsplit('.')
-            .next()
-            .context("invalid max-version in pyo3-ffi metadata")?
-            .parse()?;
+        let parse_py3_minor = |version: &str, field: &str| -> anyhow::Result<usize> {
+            let (major, minor) = version
+                .split_once('.')
+                .with_context(|| format!("invalid {field} `{version}` in pyo3-ffi metadata"))?;
+            if major != "3" {
+                anyhow::bail!(
+                    "unsupported Python major version `{major}` in pyo3-ffi metadata {field}"
+                );
+            }
+            minor
+                .parse::<usize>()
+                .with_context(|| format!("invalid {field} `{version}` in pyo3-ffi metadata"))
+        };
         Ok(Self {
-            min_minor: min_version,
-            max_minor: max_version,
+            min_minor: parse_py3_minor(&raw.min_version, "min-version")?,
+            max_minor: parse_py3_minor(&raw.max_version, "max-version")?,
         })
     }
 }

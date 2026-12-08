@@ -10,7 +10,7 @@ use sha2::Sha256;
 pub(super) struct StreamSha256<'a, W> {
     hasher: Sha256,
     inner: &'a mut W,
-    bytes_written: usize,
+    bytes_written: u64,
 }
 
 impl<'a, W> StreamSha256<'a, W>
@@ -25,7 +25,7 @@ where
         }
     }
 
-    pub(super) fn finalize(self) -> Result<(String, usize)> {
+    pub(super) fn finalize(self) -> Result<(String, u64)> {
         self.inner.flush()?;
         let hash = URL_SAFE_NO_PAD.encode(self.hasher.finalize());
         Ok((hash, self.bytes_written))
@@ -39,7 +39,7 @@ where
     fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
         let written = self.inner.write(buf)?;
         self.hasher.update(&buf[..written]);
-        self.bytes_written += written;
+        self.bytes_written += written as u64;
         Ok(written)
     }
 

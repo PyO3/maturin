@@ -184,27 +184,30 @@ fn generate_cffi_declarations(
 
     let ffi_py = tempdir.as_ref().join("ffi.py");
 
-    // Using raw strings is important because on windows there are path like
-    // `C:\Users\JohnDoe\AppData\Local\TEmpl\pip-wheel-asdf1234` where the \U
-    // would otherwise be a broken unicode escape sequence
-    let cffi_invocation = format!(
-        r#"
+    // Pass paths via sys.argv rather than string interpolation so quotes, backslashes,
+    // or special characters in directory names cannot break or inject Python code.
+    const CFFI_SCRIPT: &str = "\
+import sys
 import cffi
 from cffi import recompiler
 
 ffi = cffi.FFI()
-with open(r"{header}") as header:
+with open(sys.argv[1]) as header:
     ffi.cdef(header.read())
-recompiler.make_py_source(ffi, "ffi", r"{ffi_py}")
-"#,
-        ffi_py = ffi_py.display(),
-        header = header.display(),
-    );
+recompiler.make_py_source(ffi, 'ffi', sys.argv[2])
+";
 
-    let output = call_python(python, ["-c", &cffi_invocation])?;
+    let cffi_args = [
+        std::ffi::OsStr::new("-c"),
+        std::ffi::OsStr::new(CFFI_SCRIPT),
+        header.as_os_str(),
+        ffi_py.as_os_str(),
+    ];
+    let output = call_python(python, cffi_args)?;
     let install_cffi = if !output.status.success() {
         // First, check whether the error was cffi not being installed
-        let last_line = str::from_utf8(&output.stderr)?.lines().last().unwrap_or("");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let last_line = stderr.lines().last().unwrap_or("");
         if last_line == "ModuleNotFoundError: No module named 'cffi'" {
             // Then check whether we're running in a virtualenv.
             // We don't want to modify any global environment
@@ -214,7 +217,7 @@ recompiler.make_py_source(ffi, "ffi", r"{ffi_py}")
                 ["-c", "import sys\nprint(sys.base_prefix != sys.prefix)"],
             )?;
 
-            match str::from_utf8(&output.stdout)?.trim() {
+            match String::from_utf8_lossy(&output.stdout).trim() {
                 "True" => true,
                 "False" => false,
                 _ => {
@@ -253,14 +256,14 @@ recompiler.make_py_source(ffi, "ffi", r"{ffi_py}")
         bail!(
             "Installing cffi with `{python:?} -m pip install cffi` failed: {}\n--- Stdout:\n{}\n--- Stderr:\n{}\n---\nPlease install cffi yourself.",
             output.status,
-            str::from_utf8(&output.stdout)?,
-            str::from_utf8(&output.stderr)?
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
     }
     eprintln!("🎁 Installed cffi");
 
     // Try again
-    let output = call_python(python, ["-c", &cffi_invocation])?;
+    let output = call_python(python, cffi_args)?;
     handle_cffi_call_result(python, &ffi_py, &output)
 }
 
@@ -271,8 +274,8 @@ fn handle_cffi_call_result(python: &Path, ffi_py: &Path, output: &Output) -> Res
             "Failed to generate cffi declarations using {}: {}\n--- Stdout:\n{}\n--- Stderr:\n{}",
             python.display(),
             output.status,
-            str::from_utf8(&output.stdout)?,
-            str::from_utf8(&output.stderr)?,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
         );
     } else {
         // Don't swallow warnings

@@ -276,6 +276,76 @@ fn sdist_excludes_explicit_build_script() {
 }
 
 #[test]
+fn sdist_includes_hidden_files_in_python_source() {
+    // Built from scratch in a tempdir so the snapshot does not depend on
+    // untracked files in the working tree.
+    let temp_dir = tempfile::tempdir().unwrap();
+    let project_dir = temp_dir.path();
+    fs_err::create_dir_all(project_dir.join("src")).unwrap();
+    fs_err::write(project_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs_err::write(
+        project_dir.join("Cargo.toml"),
+        indoc!(
+            r#"
+            [package]
+            name = "python-pkg"
+            version = "0.1.0"
+            edition = "2021"
+            "#
+        ),
+    )
+    .unwrap();
+    fs_err::write(
+        project_dir.join("pyproject.toml"),
+        indoc!(
+            r#"
+            [project]
+            name = "python-pkg"
+            version = "0.1.0"
+
+            [build-system]
+            requires = ["maturin>=1.0,<2.0"]
+            build-backend = "maturin"
+
+            [tool.maturin]
+            bindings = "bin"
+            module-name = "python_pkg"
+            "#
+        ),
+    )
+    .unwrap();
+    fs_err::create_dir_all(project_dir.join("python_pkg")).unwrap();
+    fs_err::write(project_dir.join("python_pkg/__init__.py"), "").unwrap();
+    // Dot-directories inside the python package (e.g. `.agents` agent
+    // skill bundles) are regular package content: wheels package them
+    // and git sdists list them, so cargo sdists must too.
+    fs_err::create_dir_all(project_dir.join("python_pkg/.agents/skills")).unwrap();
+    fs_err::write(
+        project_dir.join("python_pkg/.agents/skills/SKILL.md"),
+        "skill\n",
+    )
+    .unwrap();
+
+    handle_result(other::test_source_distribution(
+        project_dir,
+        SdistGenerator::Cargo,
+        expect![[r#"
+            {
+                "python_pkg-0.1.0/Cargo.lock",
+                "python_pkg-0.1.0/Cargo.toml",
+                "python_pkg-0.1.0/PKG-INFO",
+                "python_pkg-0.1.0/pyproject.toml",
+                "python_pkg-0.1.0/python_pkg/.agents/skills/SKILL.md",
+                "python_pkg-0.1.0/python_pkg/__init__.py",
+                "python_pkg-0.1.0/src/main.rs",
+            }
+        "#]],
+        None,
+        "sdist-python-source-hidden-files",
+    ))
+}
+
+#[test]
 fn workspace_cargo_lock() {
     handle_result(other::test_workspace_cargo_lock())
 }

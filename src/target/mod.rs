@@ -762,6 +762,11 @@ impl Target {
         self.cross_compiling
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_cross_compiling(&mut self, cross_compiling: bool) {
+        self.cross_compiling = cross_compiling;
+    }
+
     /// Returns the path to the python executable inside a venv
     pub fn get_venv_python(&self, venv_base: impl AsRef<Path>) -> PathBuf {
         let python = if self.is_windows() {

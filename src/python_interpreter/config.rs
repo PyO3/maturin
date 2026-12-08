@@ -554,12 +554,14 @@ suppress_build_script_link_lines=false"#,
             };
             write!(content, "\nlib_name={lib_name}").unwrap();
         }
-        // On iOS, pyo3 also forces linking libpython, and has the same problem
-        // with the abi3 minimum version. However, iOS only ships the
-        // version-specific `libpython3.X.dylib` (a symlink into
-        // `Python.framework`), with no unversioned stable ABI library, so we
+        // On iOS and AIX, pyo3 also forces linking libpython, and has the same
+        // problem with the abi3 minimum version. Neither platform ships an
+        // unversioned stable ABI library (`libpython3.dylib` / `libpython3.so`)
+        // — iOS only ships the version-specific `libpython3.X.dylib` (a symlink
+        // into `Python.framework`) and AIX only ships `libpython3.X.so` — so we
         // always link against the version of the target interpreter.
-        if target.is_ios() && self.interpreter_kind == InterpreterKind::CPython {
+        if (target.is_ios() || target.is_aix()) && self.interpreter_kind == InterpreterKind::CPython
+        {
             write!(
                 content,
                 "\nlib_name=python{}.{}{}",
@@ -1313,6 +1315,47 @@ mod tests {
             version=3.9
             shared=true
             abi3=true
+            build_flags=
+            suppress_build_script_link_lines=false
+            lib_name=python3.13
+            pointer_width=64"#]];
+        expected.assert_eq(&config_file);
+    }
+
+    #[test]
+    fn test_pyo3_config_file_aix() {
+        let target = Target::from_resolved_target_triple("powerpc64-ibm-aix").unwrap();
+        let config = InterpreterConfig {
+            major: 3,
+            minor: 13,
+            interpreter_kind: InterpreterKind::CPython,
+            abiflags: String::new(),
+            ext_suffix: ".cpython-313.so".to_string(),
+            pointer_width: Some(64),
+            gil_disabled: false,
+        };
+        // Non-abi3: links against version-specific libpython3.13.so
+        let config_file = config.pyo3_config_file(&target, None, true);
+        let expected = expect![[r#"
+            implementation=CPython
+            version=3.13
+            target_abi=CPython-gil_enabled-3.13
+            shared=true
+            build_flags=
+            suppress_build_script_link_lines=false
+            lib_name=python3.13
+            pointer_width=64"#]];
+        expected.assert_eq(&config_file);
+
+        // Abi3: AIX only ships the version-specific libpython3.13.so (there is
+        // no libpython3.so), so lib_name must match the target interpreter.
+        let config_file =
+            config.pyo3_config_file(&target, Some(StableAbi::from_abi3_version(3, 9)), true);
+        let expected = expect![[r#"
+            implementation=CPython
+            version=3.9
+            target_abi=CPython-abi3-3.9
+            shared=true
             build_flags=
             suppress_build_script_link_lines=false
             lib_name=python3.13

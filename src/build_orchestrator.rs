@@ -133,9 +133,6 @@ impl<'a> BuildOrchestrator<'a> {
     /// Standard wheel build pipeline (no PGO).
     #[instrument(skip_all)]
     pub(crate) fn build_wheels_inner(&self) -> Result<Vec<BuiltWheel>> {
-        fs::create_dir_all(&self.context.artifact.out)
-            .context("Failed to create the target directory for the wheels")?;
-
         // Generate SBOM data once for all wheels (the Rust dependency graph
         // is the same regardless of the target Python interpreter).
         let sbom_data = SbomData::generate(self.context)?;
@@ -450,6 +447,8 @@ impl<'a> BuildOrchestrator<'a> {
             .get_file_options()
             .last_modified_time(zip_mtime());
         let tag_string = tag.to_string();
+        fs::create_dir_all(&self.context.artifact.out)
+            .context("Failed to create the target directory for the wheels")?;
         let writer = WheelWriter::new(
             &tag_string,
             &self.context.artifact.out,

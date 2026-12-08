@@ -14,7 +14,7 @@
 //!    discovery
 
 use super::repair::{AuditResult, AuditedArtifact, GraftedLib, PatchKind, WheelRepairer};
-use crate::compile::BuildArtifact;
+use crate::artifact::BuildArtifact;
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -40,7 +40,7 @@ impl WheelRepairer for WindowsRepairer {
     fn audit(&self, artifact: &BuildArtifact, ld_paths: Vec<PathBuf>) -> Result<AuditResult> {
         let external_libs = find_external_libs(&artifact.path, ld_paths, self.is_pypy)
             .context("Failed to find external libraries for Windows wheel")?;
-        Ok(AuditResult::new(super::Policy::default(), external_libs))
+        Ok(AuditResult::new(external_libs))
     }
 
     fn patch(&self, audited: &[AuditedArtifact], kind: &PatchKind<'_>) -> Result<()> {

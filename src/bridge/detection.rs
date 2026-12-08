@@ -5,8 +5,8 @@
 //! whether abi3 is enabled, and whether `generate-import-lib` is active.
 
 use super::{
-    ABI3T_MINIMUM_PYTHON_MINOR, Bindings, BridgeModel, PyO3, PyO3Crate, PyO3MetadataRaw, StableAbi,
-    StableAbiKind, StableAbiVersion,
+    ABI3T_MINIMUM_PYTHON_MINOR, Bindings, BridgeModel, InterpreterAbiInfo, PyO3, PyO3Crate,
+    PyO3MetadataRaw, StableAbi, StableAbiKind, StableAbiVersion,
 };
 use crate::pyproject_toml::{FeatureConditionEnv, FeatureSpec};
 use crate::{CargoOptions, PyProjectToml};
@@ -27,6 +27,7 @@ const PYO3_BINDING_CRATES: [PyO3Crate; 2] = [PyO3Crate::PyO3Ffi, PyO3Crate::PyO3
 /// Conditional pyo3/pyo3-ffi features from pyproject.toml are excluded from
 /// abi3 inference here. Use [`upgrade_bridge_stable_abi`] after interpreter resolution
 /// to evaluate them.
+#[cfg(any(test, feature = "scaffolding"))]
 pub fn find_bridge(
     cargo_metadata: &Metadata,
     bridge: Option<Bindings>,
@@ -129,7 +130,24 @@ pub fn find_bridge_with_deps(
                 }
             }
 
-            return if let Some(stable_abi) = has_stable_abi(deps, &no_extra_features, &[])? {
+            enum NoInterpreter {}
+            impl InterpreterAbiInfo for NoInterpreter {
+                fn major(&self) -> usize {
+                    match *self {}
+                }
+                fn minor(&self) -> usize {
+                    match *self {}
+                }
+                fn implementation_name(&self) -> &str {
+                    match *self {}
+                }
+                fn has_stable_api(&self, _kind: StableAbiKind) -> bool {
+                    match *self {}
+                }
+            }
+            return if let Some(stable_abi) =
+                has_stable_abi::<NoInterpreter>(deps, &no_extra_features, &[])?
+            {
                 let bindings = PyO3 {
                     crate_name: lib,
                     version: pyo3.version.clone(),
@@ -153,11 +171,11 @@ pub fn find_bridge_with_deps(
 /// interpreter resolution this function re-checks plain and conditional
 /// stable ABI features and chooses the single stable ABI family this build
 /// should attempt.
-pub fn upgrade_bridge_stable_abi(
+pub fn upgrade_bridge_stable_abi<I: InterpreterAbiInfo>(
     bridge: BridgeModel,
     deps: &CrateDependencies,
     pyproject: Option<&PyProjectToml>,
-    interpreters: &[crate::PythonInterpreter],
+    interpreters: &[I],
 ) -> Result<BridgeModel> {
     // Stable ABI only applies to PyO3 extension modules, not `bin` wheels.
     let BridgeModel::PyO3(ref pyo3) = bridge else {
@@ -226,10 +244,10 @@ fn import_lib_support_for(
         .any(|&x| x == "generate-import-lib" || x == "generate-abi3-import-lib")
 }
 
-fn has_stable_abi(
+fn has_stable_abi<I: InterpreterAbiInfo>(
     deps: &CrateDependencies,
     extra_features: &HashMap<&str, Vec<String>>,
-    interpreters: &[crate::PythonInterpreter],
+    interpreters: &[I],
 ) -> Result<Option<StableAbi>> {
     let abi3t = has_stable_abi_from_kind(deps, extra_features, StableAbiKind::Abi3t)?;
     let abi3 = has_stable_abi_from_kind(deps, extra_features, StableAbiKind::Abi3)?;
@@ -241,7 +259,7 @@ fn has_stable_abi(
                     .version
                     .min_version()
                     .is_none_or(|(major, minor)| {
-                        (interpreter.major as u8, interpreter.minor as u8) >= (major, minor)
+                        (interpreter.major() as u8, interpreter.minor() as u8) >= (major, minor)
                     })
         })
     });
@@ -689,9 +707,9 @@ fn scoped_dependency_features(
 ///
 /// For a conditional feature like `pyo3/abi3-py311`, this extracts `abi3-py311`
 /// for the corresponding binding crate.
-fn pyo3_features_from_conditional(
+fn pyo3_features_from_conditional<I: InterpreterAbiInfo>(
     pyproject: Option<&PyProjectToml>,
-    interpreters: &[crate::PythonInterpreter],
+    interpreters: &[I],
 ) -> HashMap<&'static str, Vec<String>> {
     let mut extra: HashMap<&'static str, Vec<String>> = HashMap::new();
     let features = match pyproject
@@ -712,9 +730,9 @@ fn pyo3_features_from_conditional(
     let mut seen = HashSet::new();
     for interp in interpreters {
         let env = FeatureConditionEnv {
-            major: interp.major,
-            minor: interp.minor,
-            implementation_name: &interp.implementation_name,
+            major: interp.major(),
+            minor: interp.minor(),
+            implementation_name: interp.implementation_name(),
         };
         for feature in FeatureSpec::resolve_conditional(&conditional, &env) {
             if seen.insert(feature.clone()) {

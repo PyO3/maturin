@@ -1,11 +1,9 @@
-use crate::auditwheel::{AuditWheelMode, CompatibilityTag};
 use crate::bridge::Bindings;
-use crate::build_context::BuildContextBuilder;
 pub use crate::cargo_options::{CargoOptions, TargetTriple};
 use crate::compression::CompressionOptions;
+use crate::target::{AuditWheelMode, CompatibilityTag};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use tracing::instrument;
 
 /// Options for configuring the target Python environment and bindings.
 ///
@@ -128,14 +126,6 @@ pub struct BuildOptions {
     /// Auto generate Python type stubs by introspecting the binary. Requires PyO3 and its "experimental-inspect" feature
     #[arg(long)]
     pub generate_stubs: bool,
-}
-
-impl BuildOptions {
-    /// Tries to fill the missing metadata for a BuildContext by querying cargo and python
-    #[instrument(skip_all)]
-    pub fn into_build_context(self) -> BuildContextBuilder {
-        BuildContextBuilder::new(self)
-    }
 }
 
 #[cfg(test)]

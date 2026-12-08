@@ -7,7 +7,6 @@ mod macos_sign;
 mod musllinux;
 pub mod patchelf;
 pub(crate) mod pe_patch;
-mod platform_tag;
 mod policy;
 mod repair;
 #[cfg(feature = "sbom")]
@@ -16,11 +15,12 @@ pub mod sbom;
 mod whichprovides;
 mod windows;
 
-pub use audit::*;
+pub use crate::target::PlatformTag;
+#[cfg(feature = "sbom")]
+pub use audit::get_sysroot_path;
 pub use linux::ElfRepairer;
 #[cfg(feature = "auditwheel")]
 pub use macos::MacOSRepairer;
-pub use platform_tag::{CompatibilityTag, PlatformTag};
 pub use policy::Policy;
 pub use repair::{
     AuditResult, AuditedArtifact, PatchKind, WheelRepairer, log_grafted_libs, prepare_grafted_libs,

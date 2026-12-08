@@ -30,6 +30,47 @@ fn graalpy_version_for_python_version(major: usize, minor: usize) -> Option<(usi
     }
 }
 
+/// Returns the extension architecture name Python uses in `EXT_SUFFIX` for `target`.
+pub(crate) fn python_ext_arch(target: &Target, python_impl: InterpreterKind) -> &str {
+    if matches!(
+        target.target_arch(),
+        Arch::Armv5teL | Arch::Armv6L | Arch::Armv7L
+    ) {
+        "arm"
+    } else if matches!(target.target_arch(), Arch::Powerpc64Le)
+        && python_impl == InterpreterKind::PyPy
+    {
+        "ppc_64"
+    } else if matches!(target.target_arch(), Arch::X86) && python_impl == InterpreterKind::PyPy {
+        "x86"
+    } else if matches!(target.target_arch(), Arch::Powerpc) {
+        "powerpc"
+    } else {
+        target.get_python_arch()
+    }
+}
+
+/// Returns the environment string Python uses in `EXT_SUFFIX` for `target`.
+pub(crate) fn python_target_env(
+    target: &Target,
+    python_impl: InterpreterKind,
+    python_version: (usize, usize),
+) -> String {
+    match python_impl {
+        InterpreterKind::CPython => {
+            // For musl handling see https://github.com/pypa/auditwheel/issues/349
+            if matches!(target.target_arch(), Arch::Mips64 | Arch::Mips64el) && target.is_linux() {
+                "gnuabi64".to_string()
+            } else if python_version >= (3, 11) {
+                target.target_env().to_string()
+            } else {
+                target.target_env().to_string().replace("musl", "gnu")
+            }
+        }
+        InterpreterKind::PyPy | InterpreterKind::GraalPy => "gnu".to_string(),
+    }
+}
+
 /// Synthesize the Python extension suffix (`EXT_SUFFIX`) for a target platform,
 /// interpreter implementation, `(major, minor)` version, and ABI tag.
 ///
@@ -45,7 +86,7 @@ fn synthesize_ext_suffix(
 
     let (major, minor) = python_version;
     let file_ext = if target.is_windows() { "pyd" } else { "so" };
-    let python_ext_arch = target.get_python_ext_arch(interpreter_kind);
+    let ext_arch = python_ext_arch(target, interpreter_kind);
 
     match (target.target_os(), interpreter_kind) {
         (Os::Linux | Os::Android | Os::Hurd, CPython) => {
@@ -54,9 +95,9 @@ fn synthesize_ext_suffix(
             } else {
                 target.get_python_os()
             };
-            let target_env = target.get_python_target_env(interpreter_kind, python_version);
+            let target_env = python_target_env(target, interpreter_kind, python_version);
             Some(format!(
-                ".cpython-{abi_tag}-{python_ext_arch}-{os}-{target_env}.{file_ext}",
+                ".cpython-{abi_tag}-{ext_arch}-{os}-{target_env}.{file_ext}",
             ))
         }
         (Os::Linux | Os::Android | Os::Hurd, PyPy) => {
@@ -65,20 +106,20 @@ fn synthesize_ext_suffix(
             } else {
                 target.get_python_os()
             };
-            let target_env = target.get_python_target_env(interpreter_kind, python_version);
+            let target_env = python_target_env(target, interpreter_kind, python_version);
             Some(format!(
-                ".pypy{major}{minor}-{abi_tag}-{python_ext_arch}-{os}-{target_env}.{file_ext}",
+                ".pypy{major}{minor}-{abi_tag}-{ext_arch}-{os}-{target_env}.{file_ext}",
             ))
         }
         (Os::Linux | Os::Android | Os::Hurd, GraalPy) => Some(format!(
-            ".{}-{python_ext_arch}-{}.{file_ext}",
+            ".{}-{ext_arch}-{}.{file_ext}",
             abi_tag.replace('_', "-"),
             target.get_python_os(),
         )),
         (Os::Macos, CPython) => Some(format!(".cpython-{abi_tag}-darwin.{file_ext}")),
         (Os::Macos, PyPy) => Some(format!(".pypy{major}{minor}-{abi_tag}-darwin.{file_ext}")),
         (Os::Macos, GraalPy) => Some(format!(
-            ".{}-{python_ext_arch}-darwin.{file_ext}",
+            ".{}-{ext_arch}-darwin.{file_ext}",
             abi_tag.replace('_', "-"),
         )),
         (Os::Windows, CPython) => {
@@ -114,7 +155,7 @@ fn synthesize_ext_suffix(
         (Os::NetBsd, CPython) => Some(".so".to_string()),
         (Os::OpenBsd, CPython) => Some(format!(".cpython-{abi_tag}.so")),
         (Os::Emscripten, CPython) => Some(format!(
-            ".cpython-{abi_tag}-{python_ext_arch}-{}.{file_ext}",
+            ".cpython-{abi_tag}-{ext_arch}-{}.{file_ext}",
             target.get_python_os(),
         )),
         (_, _) => None,

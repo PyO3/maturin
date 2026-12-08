@@ -2,9 +2,7 @@ use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use clap::builder::{OsStringValueParser, TypedValueParser as _};
 use ignore::overrides::Override;
-use maturin::{
-    BuildContext, BuildOptions, BuildOrchestrator, PathWriter, VirtualWriter, write_dist_info,
-};
+use maturin::{BuildOptions, BuildOrchestrator, PathWriter, VirtualWriter, write_dist_info};
 use std::path::PathBuf;
 use tracing::instrument;
 
@@ -135,13 +133,6 @@ fn emit_result(artifact: &str, result_file: Option<&std::path::Path>) -> Result<
 /// of stdout for compatibility with older Python shims).
 #[instrument(skip_all)]
 pub fn pep517(subcommand: Pep517Command) -> Result<()> {
-    // PEP 517 builds default to release profile.
-    fn ensure_release_profile(context: &mut BuildContext) {
-        if context.project.cargo_options.profile.is_none() {
-            context.project.cargo_options.profile = Some("release".to_string());
-        }
-    }
-
     match subcommand {
         Pep517Command::WriteDistInfo {
             mut build_options,
@@ -151,13 +142,13 @@ pub fn pep517(subcommand: Pep517Command) -> Result<()> {
             result_file,
         } => {
             require_single_interpreter(&mut build_options, "write-dist-info")?;
-            let mut context = build_options
+            let context = build_options
                 .into_build_context()
                 .strip(strip_opt.strip)
                 .editable(false)
                 .pgo(pgo)
+                .default_profile("release")
                 .build()?;
-            ensure_release_profile(&mut context);
 
             let mut writer =
                 VirtualWriter::new(PathWriter::from_path(metadata_directory), Override::empty());
@@ -184,14 +175,14 @@ pub fn pep517(subcommand: Pep517Command) -> Result<()> {
             let metadata_directory = non_empty_path(metadata_directory);
             let result_file = non_empty_path(result_file);
             require_single_interpreter(&mut build_options, "build-wheel")?;
-            let mut build_context = build_options
+            let build_context = build_options
                 .into_build_context()
                 .strip(strip_opt.strip)
                 .editable(editable)
                 .pgo(pgo)
                 .pre_existing_metadata_dir(metadata_directory)
+                .default_profile("release")
                 .build()?;
-            ensure_release_profile(&mut build_context);
 
             let orchestrator = BuildOrchestrator::new(&build_context);
             let wheels = orchestrator.build_wheels()?;

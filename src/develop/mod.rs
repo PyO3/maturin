@@ -1,23 +1,21 @@
-pub(crate) mod install_backend;
-
 use crate::PlatformTag;
 use crate::PythonInterpreter;
 use crate::Target;
-use crate::auditwheel::AuditWheelMode;
 use crate::bridge::Bindings;
 use crate::build_options::CargoOptions;
 use crate::compression::CompressionOptions;
-use crate::target::detect_arch_from_python;
+use crate::install_backend::{
+    InstallBackend, check_pip_exists, find_uv_bin, find_uv_bin_in_venv, find_uv_python,
+    is_pixi_venv, is_uv_venv,
+};
+use crate::python_interpreter::detect_arch_from_python;
+use crate::target::AuditWheelMode;
 use crate::{
     BuildContext, BuildOptions, BuildOrchestrator, OutputOptions, PlatformOptions, PythonOptions,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use cargo_options::heading;
 use fs_err as fs;
-use install_backend::{
-    InstallBackend, check_pip_exists, find_uv_bin, find_uv_bin_in_venv, find_uv_python,
-    is_pixi_venv, is_uv_venv,
-};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use std::path::Path;

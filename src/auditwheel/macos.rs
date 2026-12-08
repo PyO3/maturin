@@ -6,11 +6,10 @@
 //! Uses `arwen` for Mach-O install name / rpath manipulation and
 //! pure-Rust signing helpers from `macos_sign` for both thin and fat binaries.
 
-use super::Policy;
 use super::audit::{get_sysroot_path, relpath};
 use super::macos_sign::ad_hoc_sign;
 use super::repair::{AuditResult, AuditedArtifact, PatchKind, WheelRepairer, leaf_filename};
-use crate::compile::BuildArtifact;
+use crate::artifact::BuildArtifact;
 use crate::target::Target;
 use anyhow::{Context, Result, bail};
 use arwen::macho::MachoContainer;
@@ -84,7 +83,7 @@ impl WheelRepairer for MacOSRepairer {
             }
 
             Ok(AuditResult {
-                policy: Policy::default(),
+                policy: None,
                 external_libs: all_libs,
                 arch_requirements,
             })
@@ -92,7 +91,7 @@ impl WheelRepairer for MacOSRepairer {
             // Single-arch build: analyze the artifact directly.
             let ld_paths: Vec<PathBuf> = artifact.linked_paths.iter().map(PathBuf::from).collect();
             let ext_libs = find_external_libs(&artifact.path, ld_paths, &sysroot)?;
-            Ok(AuditResult::new(Policy::default(), ext_libs))
+            Ok(AuditResult::new(ext_libs))
         }
     }
 

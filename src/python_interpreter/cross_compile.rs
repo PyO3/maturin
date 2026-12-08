@@ -1,5 +1,4 @@
 use crate::python_interpreter::{InterpreterConfig, InterpreterKind};
-use crate::target::Os;
 use crate::{PythonInterpreter, Target};
 use anyhow::{Context, Result, bail};
 use fs_err::{self as fs, DirEntry};
@@ -9,50 +8,6 @@ use std::collections::HashMap;
 use std::env;
 use std::path::{Path, PathBuf};
 use tracing::debug;
-
-pub fn is_cross_compiling(target: &Target) -> Result<bool> {
-    let target_triple = target.target_triple();
-    let host = target.host_triple();
-    if target_triple == host {
-        // Not cross-compiling
-        return Ok(false);
-    }
-
-    if target_triple == "x86_64-apple-darwin" && host == "aarch64-apple-darwin" {
-        // Not cross-compiling to compile for x86-64 Python from macOS arm64
-        return Ok(false);
-    }
-    if target_triple == "aarch64-apple-darwin" && host == "x86_64-apple-darwin" {
-        // Not cross-compiling to compile for arm64 Python from macOS x86_64
-        return Ok(false);
-    }
-
-    if target_triple.starts_with("i686-pc-windows") && host.starts_with("x86_64-pc-windows") {
-        // Not cross-compiling to compile for 32-bit Python from windows 64-bit
-        return Ok(false);
-    }
-    if target_triple.starts_with("x86_64-pc-windows") && host.starts_with("aarch64-pc-windows") {
-        // Not cross-compiling to compile for x86-64 Python from Windows arm64,
-        // Windows arm64 can run x86-64 binaries natively
-        return Ok(false);
-    }
-    if target_triple.ends_with("windows-gnu")
-        && host.ends_with("windows-msvc")
-        && target_triple.split('-').next() == host.split('-').next()
-    {
-        // Not cross-compiling to compile for Windows GNU from same-arch Windows MSVC host
-        return Ok(false);
-    }
-
-    if target.target_os() == Os::Ios {
-        // Not cross-compiling to compile for iOS. There's no on-device compilation,
-        // so compilation will always be in a "fake" cross-platform venv with a
-        // working python/sysconfig that can interrogated.
-        return Ok(false);
-    }
-
-    Ok(true)
-}
 
 /// Parse sysconfigdata file
 ///

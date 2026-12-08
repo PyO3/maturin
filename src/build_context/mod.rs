@@ -1,16 +1,12 @@
 mod builder;
-mod repair;
 
 pub use builder::BuildContextBuilder;
-pub(crate) use repair::{finalize_staged_artifact, finalize_staged_artifacts};
 
-use crate::auditwheel::AuditWheelMode;
-use crate::auditwheel::PlatformTag;
 use crate::cargo_options::CargoOptions;
 use crate::compression::CompressionOptions;
-use crate::pgo::PgoPhase;
 use crate::project_layout::ProjectLayout;
 use crate::pyproject_toml::ConditionalFeature;
+use crate::target::{AuditWheelMode, MacosDeploymentTargets, PlatformTag, WheelTag};
 use crate::{
     BridgeModel, Metadata24, PyProjectToml, PythonInterpreter, Target, pyproject_toml::SbomConfig,
 };
@@ -70,14 +66,37 @@ impl ProjectContext {
 
     /// Returns the platform tags for the wheel name
     pub fn get_platform_tag(&self, platform_tags: &[PlatformTag]) -> Result<BTreeSet<String>> {
+        let macos_deployment_targets = MacosDeploymentTargets {
+            x86_64: self
+                .pyproject_toml
+                .as_ref()
+                .and_then(|p| p.target_config("x86_64-apple-darwin"))
+                .and_then(|c| c.macos_deployment_target.as_deref()),
+            arm64: self
+                .pyproject_toml
+                .as_ref()
+                .and_then(|p| p.target_config("aarch64-apple-darwin"))
+                .and_then(|c| c.macos_deployment_target.as_deref()),
+        };
         crate::target::get_platform_tag(
             &self.target,
             platform_tags,
             self.universal2,
-            self.pyproject_toml.as_ref(),
+            macos_deployment_targets,
             &self.manifest_path,
             self.bridge.is_bin(),
         )
+    }
+
+    /// Returns the structured PEP 425 wheel tag for `interpreter` in this project.
+    pub fn get_wheel_tag(
+        &self,
+        interpreter: &PythonInterpreter,
+        platform_tags: &[PlatformTag],
+    ) -> Result<WheelTag> {
+        interpreter.get_wheel_tag(&self.target, platform_tags, || {
+            self.get_platform_tag(platform_tags)
+        })
     }
 }
 
@@ -100,8 +119,6 @@ pub struct ArtifactContext {
     pub include_import_lib: bool,
     /// Include debug info files (.pdb, .dSYM, .dwp) in the wheel
     pub include_debuginfo: bool,
-    /// Current PGO build phase (if PGO is enabled)
-    pub pgo_phase: Option<PgoPhase>,
     /// PGO training command from pyproject.toml (only set when --pgo is passed)
     pub pgo_command: Option<String>,
     /// Auto generate Python type stubs by introspecting the binary. Requires PyO3 and its "experimental-inspect" feature
@@ -110,13 +127,9 @@ pub struct ArtifactContext {
     pub pre_existing_metadata_dir: Option<PathBuf>,
 }
 
-/// The constraint part of the build context.
-///
-/// Defines the target environment where the built artifacts will run,
-/// including the resolved Python interpreters, platform tags, and
-/// compatibility requirements (e.g. auditwheel).
+/// Platform compatibility, wheel-repair, and cross-linker settings.
 #[derive(Clone, Debug)]
-pub struct PythonContext {
+pub struct PlatformContext {
     /// Checking the linked libraries for manylinux compliance
     pub auditwheel: AuditWheelMode,
     /// When compiling for manylinux, use zig as linker
@@ -124,26 +137,33 @@ pub struct PythonContext {
     pub zig: bool,
     /// Whether to use the manylinux/musllinux or use the native linux tag
     pub platform_tag: Vec<PlatformTag>,
+    /// Whether to validate wheels against PyPI platform tag rules
+    pub pypi_validation: bool,
+}
+
+/// Resolved target and host Python interpreters for the build.
+#[derive(Clone, Debug)]
+pub struct PythonContext {
     /// The available python interpreters
     pub interpreter: Vec<PythonInterpreter>,
     /// Host Python to expose to PyO3 when target interpreters are not runnable.
     pub host_python: Option<PathBuf>,
-    /// Whether to validate wheels against PyPI platform tag rules
-    pub pypi_validation: bool,
 }
 
 /// The complete build context, partitioned into modular sub-contexts.
 ///
 /// This structure reflects the build lifecycle:
-/// **Input (Project) → Constraints (Python) → Output (Artifact).**
+/// **Input (Project) → Target/Platform & Python Constraints → Output (Artifact).**
 #[derive(Clone, Debug)]
 pub struct BuildContext {
     /// Project context
     pub project: ProjectContext,
-    /// Artifact context
-    pub artifact: ArtifactContext,
-    /// Python context
+    /// Platform compatibility and repair context
+    pub platform: PlatformContext,
+    /// Python interpreter context
     pub python: PythonContext,
+    /// Artifact output context
+    pub artifact: ArtifactContext,
 }
 
 /// A built distribution artifact and the high-level tag maturin associates with it.

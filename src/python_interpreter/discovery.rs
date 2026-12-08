@@ -759,6 +759,66 @@ fn parse_conda_env_paths(stdout: &str) -> Vec<String> {
     paths
 }
 
+pub(crate) fn detect_arch_from_python(
+    python: &Path,
+    target: &Target,
+) -> Option<crate::target::TargetTriple> {
+    use crate::target::{Arch, TargetTriple};
+
+    match python_command(python)
+        .arg("-c")
+        .arg("import sysconfig; print(sysconfig.get_platform(), end='')")
+        .output()
+    {
+        Ok(output) if output.status.success() => {
+            let platform = String::from_utf8_lossy(&output.stdout);
+            if platform.contains("macos") {
+                if platform.contains("x86_64") && target.target_arch() != Arch::X86_64 {
+                    return Some(TargetTriple::Regular("x86_64-apple-darwin".to_string()));
+                } else if platform.contains("arm64") && target.target_arch() != Arch::Aarch64 {
+                    return Some(TargetTriple::Regular("aarch64-apple-darwin".to_string()));
+                }
+            } else if platform.contains("win") {
+                // Detect Windows arch mismatches (32-bit win32, x86_64 win-amd64, ARM64 win-arm64)
+                if platform.trim() == "win32" && target.target_arch() != Arch::X86 {
+                    return Some(TargetTriple::Regular("i686-pc-windows-msvc".to_string()));
+                } else if platform.contains("amd64") && target.target_arch() != Arch::X86_64 {
+                    return Some(TargetTriple::Regular("x86_64-pc-windows-msvc".to_string()));
+                } else if platform.contains("arm64") && target.target_arch() != Arch::Aarch64 {
+                    return Some(TargetTriple::Regular("aarch64-pc-windows-msvc".to_string()));
+                }
+            }
+        }
+        _ => crate::ui::warning!("⚠️  Warning: Failed to determine python platform"),
+    }
+    None
+}
+
+pub(crate) fn detect_target_from_cross_python(
+    python: &Path,
+) -> Option<crate::target::TargetTriple> {
+    use crate::target::TargetTriple;
+
+    match python_command(python)
+        .arg("-c")
+        .arg("import sys, sysconfig; print(sysconfig.get_platform(), end='') if getattr(sys, 'cross_compiling', False) else ''")
+        .output()
+    {
+        Ok(output) if output.status.success() => {
+            let platform = String::from_utf8_lossy(&output.stdout);
+            if platform.ends_with("-arm64-iphoneos") {
+                return Some(TargetTriple::Regular("aarch64-apple-ios".to_string()));
+            } else if platform.ends_with("-arm64-iphonesimulator") {
+                return Some(TargetTriple::Regular("aarch64-apple-ios-sim".to_string()));
+            } else if platform.ends_with("-x86_64-iphonesimulator") {
+                return Some(TargetTriple::Regular("x86_64-apple-ios".to_string()));
+            }
+        }
+        _ => crate::ui::warning!("⚠️  Warning: Failed to determine python platform"),
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

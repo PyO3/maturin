@@ -7,7 +7,7 @@
 //! - [`super::linux::ElfRepairer`]
 //! - [`super::macos::MacOSRepairer`]
 
-use crate::compile::BuildArtifact;
+use crate::artifact::BuildArtifact;
 use crate::util::hash_file;
 use anyhow::{Context, Result};
 use std::borrow::Borrow;
@@ -84,12 +84,14 @@ pub struct GraftedLib {
 
 /// Result of auditing a build artifact for external dependencies.
 ///
-/// Contains the platform policy, discovered external libraries, and
-/// (for universal2 macOS builds) architecture requirements.
+/// Contains the optional Linux platform policy (`Some` on Linux, `None` on
+/// macOS/Windows or when auditwheel is skipped), discovered external libraries,
+/// and (for universal2 macOS builds) architecture requirements.
 #[derive(Debug)]
 pub struct AuditResult {
-    /// The determined platform policy (e.g., manylinux tag).
-    pub policy: super::Policy,
+    /// The determined Linux platform policy (e.g., manylinux/musllinux tag).
+    /// Always `None` on non-Linux targets or when auditwheel is skipped.
+    pub policy: Option<super::Policy>,
     /// External shared libraries that need to be bundled.
     pub external_libs: Vec<lddtree::Library>,
     /// **Universal2 only**: CPU architectures that require each library.
@@ -102,10 +104,24 @@ pub struct AuditResult {
 }
 
 impl AuditResult {
-    /// Create a new AuditResult with no arch requirements (for single-arch/Linux).
-    pub fn new(policy: super::Policy, external_libs: Vec<lddtree::Library>) -> Self {
+    /// Create an empty AuditResult with no policy and no external libraries.
+    pub fn empty() -> Self {
+        Self::new(Vec::new())
+    }
+
+    /// Create an AuditResult with no Linux policy (e.g., macOS or Windows).
+    pub fn new(external_libs: Vec<lddtree::Library>) -> Self {
         Self {
-            policy,
+            policy: None,
+            external_libs,
+            arch_requirements: HashMap::new(),
+        }
+    }
+
+    /// Create an AuditResult carrying a resolved Linux policy.
+    pub fn with_policy(policy: super::Policy, external_libs: Vec<lddtree::Library>) -> Self {
+        Self {
+            policy: Some(policy),
             external_libs,
             arch_requirements: HashMap::new(),
         }

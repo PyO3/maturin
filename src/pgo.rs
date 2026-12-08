@@ -1,5 +1,5 @@
-use crate::develop::install_backend::{find_uv_bin, find_uv_python};
-use crate::{PythonInterpreter, Target};
+use crate::install_backend::{find_uv_bin, find_uv_python};
+use crate::{PyProjectToml, PythonInterpreter, Target};
 use anyhow::{Context, Result, bail};
 use fs_err as fs;
 use std::path::{Path, PathBuf};
@@ -19,9 +19,8 @@ pub enum PgoPhase {
 /// Manages the PGO profiling environment: profdata directory, llvm-profdata
 /// resolution, instrumentation execution, and profile merging.
 ///
-/// Build orchestration (the three-phase PGO loop) lives in
-/// [`BuildOrchestrator`](crate::BuildOrchestrator); this struct is only
-/// responsible for the profiling toolchain mechanics.
+/// Build orchestration (the three-phase PGO loop) lives in the build orchestrator;
+/// this struct is only responsible for the profiling toolchain mechanics.
 pub struct PgoContext {
     /// Temporary directory for .profraw files
     profdata_dir: TempDir,
@@ -141,7 +140,10 @@ impl PgoContext {
         &self,
         python: &PythonInterpreter,
         wheel_path: &Path,
-        build_context: &crate::BuildContext,
+        project_root: &Path,
+        pyproject_toml_path: &Path,
+        pyproject_toml: Option<&PyProjectToml>,
+        requires_dist: &[pep508_rs::Requirement],
     ) -> Result<()> {
         let venv_dir = TempDir::new().context("Failed to create temporary venv directory")?;
         let venv_path = venv_dir.path();
@@ -184,7 +186,7 @@ impl PgoContext {
         let host_target = Target::from_target_triple(None)?;
         let venv_python = host_target.get_venv_python(venv_path);
         let venv_bin_dir = host_target.get_venv_bin_dir(venv_path);
-        let project_dir = build_context.project.project_layout.project_root.as_path();
+        let project_dir = project_root;
 
         // Install the instrumented wheel
         crate::ui::status!("📦 Installing instrumented wheel into temporary venv...");
@@ -199,15 +201,9 @@ impl PgoContext {
         }
 
         // Install requires_dist dependencies
-        if !build_context.project.metadata24.requires_dist.is_empty() {
+        if !requires_dist.is_empty() {
             debug!("Installing requires_dist dependencies");
-            let deps: Vec<String> = build_context
-                .project
-                .metadata24
-                .requires_dist
-                .iter()
-                .map(|x| x.to_string())
-                .collect();
+            let deps: Vec<String> = requires_dist.iter().map(|x| x.to_string()).collect();
             let dep_refs: Vec<&Path> = deps.iter().map(|s| Path::new(s.as_str())).collect();
             let status = self.pip_install(&uv, &venv_python, &[], &dep_refs)?;
             if !status.success() {
@@ -218,16 +214,10 @@ impl PgoContext {
         // Install the configured PGO dependency group, defaulting to `dev`.
         // With uv, export the group first so the project's lockfile is respected
         // without syncing away the already-installed instrumented wheel.
-        let dependency_group = build_context
-            .project
-            .pyproject_toml
-            .as_ref()
+        let dependency_group = pyproject_toml
             .and_then(|p| p.pgo_dependency_group())
             .unwrap_or("dev");
-        let has_dependency_group = build_context
-            .project
-            .pyproject_toml
-            .as_ref()
+        let has_dependency_group = pyproject_toml
             .and_then(|p| p.dependency_groups.as_ref())
             .is_some_and(|dg| dg.0.contains_key(dependency_group));
         if has_dependency_group {
@@ -263,7 +253,7 @@ impl PgoContext {
             } else {
                 let pyproject_group = format!(
                     "{}:{dependency_group}",
-                    dunce::simplified(&build_context.project.pyproject_toml_path).display()
+                    dunce::simplified(pyproject_toml_path).display()
                 );
                 debug!("Installing {dependency_group} dependency group");
                 let status = Command::new(&venv_python)

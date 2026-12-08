@@ -1,7 +1,10 @@
 pub use self::config::InterpreterConfig;
-use crate::auditwheel::PlatformTag;
-use crate::bridge::{ABI3T_MINIMUM_PYTHON_MINOR, StableAbiKind};
-use crate::target::WheelTag;
+use self::config::{python_ext_arch, python_target_env};
+use crate::bridge::{ABI3T_MINIMUM_PYTHON_MINOR, InterpreterAbiInfo, StableAbiKind};
+pub use crate::bridge::{
+    MAXIMUM_PYPY_MINOR, MAXIMUM_PYTHON_MINOR, MINIMUM_PYPY_MINOR, MINIMUM_PYTHON_MINOR,
+};
+use crate::target::{PlatformTag, WheelTag};
 use crate::{StableAbi, Target};
 use anyhow::{Result, bail};
 use std::borrow::Cow;
@@ -14,22 +17,68 @@ use std::str::FromStr;
 
 mod abiflags;
 mod config;
+mod cross_compile;
 mod discovery;
 mod resolver;
 
-pub(crate) use self::discovery::python_command;
+pub(crate) use self::discovery::{detect_arch_from_python, detect_target_from_cross_python};
 pub(crate) use self::resolver::InterpreterResolver;
 
-/// Minimum supported CPython minor version.
-pub const MINIMUM_PYTHON_MINOR: usize = 7;
-/// Minimum supported PyPy minor version.
-pub const MINIMUM_PYPY_MINOR: usize = 8;
-/// Be liberal here to include preview versions
-pub const MAXIMUM_PYTHON_MINOR: usize = 15;
+/// Returns CPython's `SOABI_PLATFORM` for `target`, if it can be derived from the
+/// target alone.
+///
+/// On Linux and Android this is the multiarch triplet (e.g. `x86_64-linux-gnu`),
+/// on macOS it is `darwin`.
+pub(crate) fn default_soabi_platform(target: &Target) -> Option<String> {
+    if target.is_linux() || target.is_android() {
+        let ext_arch = python_ext_arch(target, InterpreterKind::CPython);
+        let target_env = python_target_env(target, InterpreterKind::CPython, (3, 15));
+        Some(format!("{ext_arch}-linux-{target_env}"))
+    } else if target.is_macos() {
+        Some("darwin".to_string())
+    } else {
+        None
+    }
+}
+
+/// Returns the stable ABI extension suffix for unix targets, e.g. `.abi3.so`.
+///
+/// Python 3.15+ also accepts suffixes that include `SOABI_PLATFORM`, e.g.
+/// `.abi3-x86_64-linux-gnu.so` (gh-122931), so the platform is only added when the
+/// stable ABI minimum version is 3.15 or newer; older Pythons reject such filenames.
+///
+/// The interpreter's `SOABI_PLATFORM` is only used when it describes the target,
+/// i.e. when not cross compiling or when it was read from the target's sysconfig.
+pub(crate) fn stable_abi_extension_suffix(
+    target: &Target,
+    kind: StableAbiKind,
+    min_version: (u8, u8),
+    interpreter: Option<&PythonInterpreter>,
+) -> String {
+    if target.is_cygwin() {
+        return format!(".{kind}.dll");
+    }
+    if min_version < (3, 15) {
+        return format!(".{kind}.so");
+    }
+    let soabi_platform = interpreter
+        .filter(|interp| !target.cross_compiling() || !interp.runnable)
+        .and_then(|interp| {
+            interp
+                .soabi_platform
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| default_soabi_platform(target));
+    match soabi_platform {
+        Some(platform) => format!(".{kind}-{platform}.so"),
+        None => format!(".{kind}.so"),
+    }
+}
+
 /// Minimum supported version for free-threaded CPython
 pub const FREE_THREADED_MINIMUM_PYTHON_MINOR: usize = 14;
-/// Maximum supported PyPy minor version.
-pub const MAXIMUM_PYPY_MINOR: usize = 12;
 
 /// The kind of Python interpreter (CPython, PyPy, or GraalPy).
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, serde::Deserialize, clap::ValueEnum)]
@@ -116,6 +165,24 @@ pub struct PythonInterpreter {
     pub lib_dir: Option<String>,
 }
 
+impl InterpreterAbiInfo for PythonInterpreter {
+    fn major(&self) -> usize {
+        self.config.major
+    }
+
+    fn minor(&self) -> usize {
+        self.config.minor
+    }
+
+    fn implementation_name(&self) -> &str {
+        &self.implementation_name
+    }
+
+    fn has_stable_api(&self, kind: StableAbiKind) -> bool {
+        PythonInterpreter::has_stable_api(self, kind)
+    }
+}
+
 impl Deref for PythonInterpreter {
     type Target = InterpreterConfig;
 
@@ -168,7 +235,7 @@ impl PythonInterpreter {
     /// interpreter. Use `platform` (from `sysconfig.get_platform()`) to preserve
     /// the `libpython3` / `libpython3t` names PyO3's native MinGW discovery
     /// would otherwise select.
-    pub(crate) fn pyo3_config_file_with_platform(
+    pub fn pyo3_config_file(
         &self,
         target: &Target,
         stable_abi: Option<StableAbi>,
@@ -247,33 +314,18 @@ impl PythonInterpreter {
         Cow::Owned(request.into())
     }
 
-    /// Returns the supported python environment in the PEP 425 format used for the wheel filename:
-    /// `{python tag}-{abi tag}-{platform tag}`.
-    ///
-    /// This is a **compatibility string helper** for external callers that need the tag as a
-    /// single string. New maturin code should prefer [`Self::get_wheel_tag`] and keep the
-    /// structured [`crate::WheelTag`] through to WHEEL metadata generation.
-    ///
-    /// If abi3 is true, cpython wheels use the generic abi3 with the given version as minimum.
-    pub fn get_tag(
-        &self,
-        project: &crate::ProjectContext,
-        platform_tags: &[PlatformTag],
-    ) -> Result<String> {
-        Ok(self.get_wheel_tag(project, platform_tags)?.to_string())
-    }
-
     /// Structured PEP 425 wheel tag for this interpreter.
     ///
-    /// Prefer this over [`Self::get_tag`] inside maturin so tags are not re-parsed from strings.
-    pub(crate) fn get_wheel_tag(
+    /// Uses the interpreter's own `sysconfig.get_platform()` on Windows, illumos,
+    /// and non-portable Linux; otherwise falls back to `resolve_platform`.
+    pub fn get_wheel_tag(
         &self,
-        project: &crate::ProjectContext,
+        target: &Target,
         platform_tags: &[PlatformTag],
+        resolve_platform: impl FnOnce() -> Result<BTreeSet<String>>,
     ) -> Result<WheelTag> {
         // Restrict `sysconfig.get_platform()` usage to Windows and non-portable Linux only for now
         // so we don't need to deal with macOS deployment target
-        let target = &project.target;
         let use_sysconfig_platform = target.is_windows()
             || (target.is_linux() && platform_tags.iter().any(|tag| !tag.is_portable()))
             || target.is_illumos();
@@ -281,10 +333,10 @@ impl PythonInterpreter {
             if let Some(platform) = self.platform.clone() {
                 BTreeSet::from_iter([platform])
             } else {
-                project.get_platform_tag(platform_tags)?
+                resolve_platform()?
             }
         } else {
-            project.get_platform_tag(platform_tags)?
+            resolve_platform()?
         };
         let tag = if self.implementation_name.parse::<InterpreterKind>().is_err() {
             // Use generic tags when `sys.implementation.name` != `platform.python_implementation()`, for example Pyston
@@ -645,11 +697,8 @@ mod tests {
         let target = Target::from_resolved_target_triple("x86_64-pc-windows-gnu").unwrap();
         let interpreter = windows_interpreter("mingw_x86_64_msvcrt_gnu", 14, "", false);
 
-        let config_file = interpreter.pyo3_config_file_with_platform(
-            &target,
-            Some(StableAbi::from_abi3_version(3, 10)),
-            true,
-        );
+        let config_file =
+            interpreter.pyo3_config_file(&target, Some(StableAbi::from_abi3_version(3, 10)), true);
 
         assert!(
             config_file
@@ -664,11 +713,8 @@ mod tests {
         let target = Target::from_resolved_target_triple("x86_64-pc-windows-gnu").unwrap();
         let interpreter = windows_interpreter("mingw_x86_64_msvcrt_gnu", 15, "t", true);
 
-        let config_file = interpreter.pyo3_config_file_with_platform(
-            &target,
-            Some(StableAbi::from_abi3t_version(3, 15)),
-            true,
-        );
+        let config_file =
+            interpreter.pyo3_config_file(&target, Some(StableAbi::from_abi3t_version(3, 15)), true);
 
         assert!(
             config_file
@@ -683,11 +729,8 @@ mod tests {
         let target = Target::from_resolved_target_triple("x86_64-pc-windows-gnu").unwrap();
         let interpreter = windows_interpreter("win_amd64", 14, "", false);
 
-        let config_file = interpreter.pyo3_config_file_with_platform(
-            &target,
-            Some(StableAbi::from_abi3_version(3, 10)),
-            true,
-        );
+        let config_file =
+            interpreter.pyo3_config_file(&target, Some(StableAbi::from_abi3_version(3, 10)), true);
 
         assert!(
             !config_file
@@ -706,11 +749,8 @@ mod tests {
         interpreter.runnable = true;
         interpreter.lib_dir = Some("/path/to/Python.xcframework/ios-arm64-simulator/lib".into());
 
-        let config_file = interpreter.pyo3_config_file_with_platform(
-            &target,
-            Some(StableAbi::from_abi3_version(3, 9)),
-            true,
-        );
+        let config_file =
+            interpreter.pyo3_config_file(&target, Some(StableAbi::from_abi3_version(3, 9)), true);
 
         let lines: Vec<&str> = config_file.lines().collect();
         assert!(
@@ -739,7 +779,7 @@ mod tests {
             interpreter.runnable = true;
             interpreter.lib_dir = Some(lib_dir.into());
 
-            let config_file = interpreter.pyo3_config_file_with_platform(
+            let config_file = interpreter.pyo3_config_file(
                 &target,
                 Some(StableAbi::from_abi3_version(3, 9)),
                 true,
@@ -767,7 +807,7 @@ mod tests {
             interpreter.runnable = true;
             interpreter.lib_dir = Some("/usr/lib".into());
 
-            let config_file = interpreter.pyo3_config_file_with_platform(
+            let config_file = interpreter.pyo3_config_file(
                 &target,
                 Some(StableAbi::from_abi3_version(3, 9)),
                 true,
@@ -789,11 +829,8 @@ mod tests {
         interpreter.runnable = true;
         interpreter.lib_dir = Some("/usr/lib".into());
 
-        let config_file = interpreter.pyo3_config_file_with_platform(
-            &target,
-            Some(StableAbi::from_abi3_version(3, 9)),
-            true,
-        );
+        let config_file =
+            interpreter.pyo3_config_file(&target, Some(StableAbi::from_abi3_version(3, 9)), true);
 
         assert!(
             !config_file.lines().any(|line| line.starts_with("lib_dir=")),
@@ -858,5 +895,101 @@ mod tests {
     fn uv_python_arg_graalpy_omits_gil() {
         let interp = interpreter(InterpreterKind::GraalPy, 11, "", false);
         assert_eq!(interp.as_uv_python_arg(), OsStr::new("graalpy@3.11"));
+    }
+
+    fn target_with_cross(triple: &str, cross_compiling: bool) -> Target {
+        let mut target = Target::from_resolved_target_triple(triple).unwrap();
+        target.set_cross_compiling_for_test(cross_compiling);
+        target
+    }
+
+    fn interp_with_soabi(
+        target: &Target,
+        soabi_platform: &str,
+        runnable: bool,
+    ) -> PythonInterpreter {
+        let mut interpreter = PythonInterpreter::placeholder(3, 15, target);
+        interpreter.soabi_platform = Some(soabi_platform.to_string());
+        interpreter.runnable = runnable;
+        interpreter
+    }
+
+    #[test]
+    fn test_stable_abi_extension_suffix_before_315() {
+        let linux = target_with_cross("x86_64-unknown-linux-gnu", false);
+        let python = interp_with_soabi(&linux, "x86_64-linux-gnu", true);
+        for kind in [StableAbiKind::Abi3, StableAbiKind::Abi3t] {
+            for min_version in [(3, 8), (3, 14)] {
+                assert_eq!(
+                    stable_abi_extension_suffix(&linux, kind, min_version, Some(&python)),
+                    format!(".{kind}.so")
+                );
+            }
+        }
+        let cygwin = target_with_cross("x86_64-pc-cygwin", true);
+        assert_eq!(
+            stable_abi_extension_suffix(&cygwin, StableAbiKind::Abi3, (3, 15), None),
+            ".abi3.dll"
+        );
+    }
+
+    #[test]
+    fn test_stable_abi_extension_suffix_inferred() {
+        let cases = [
+            ("x86_64-unknown-linux-gnu", ".abi3-x86_64-linux-gnu.so"),
+            ("aarch64-unknown-linux-gnu", ".abi3-aarch64-linux-gnu.so"),
+            ("i686-unknown-linux-gnu", ".abi3-i386-linux-gnu.so"),
+            ("x86_64-unknown-linux-musl", ".abi3-x86_64-linux-musl.so"),
+            (
+                "armv7-unknown-linux-gnueabihf",
+                ".abi3-arm-linux-gnueabihf.so",
+            ),
+            ("aarch64-linux-android", ".abi3-aarch64-linux-android.so"),
+            ("x86_64-apple-darwin", ".abi3-darwin.so"),
+            ("aarch64-apple-ios", ".abi3.so"),
+        ];
+        for (triple, expected) in cases {
+            let target = target_with_cross(triple, true);
+            assert_eq!(
+                stable_abi_extension_suffix(&target, StableAbiKind::Abi3, (3, 15), None),
+                expected,
+                "{triple}"
+            );
+        }
+        let linux = target_with_cross("x86_64-unknown-linux-gnu", true);
+        assert_eq!(
+            stable_abi_extension_suffix(&linux, StableAbiKind::Abi3t, (3, 15), None),
+            ".abi3t-x86_64-linux-gnu.so"
+        );
+    }
+
+    #[test]
+    fn test_stable_abi_extension_suffix_from_interpreter() {
+        // Native build: trust the interpreter's SOABI_PLATFORM
+        let native = target_with_cross("x86_64-unknown-linux-gnu", false);
+        let python = interp_with_soabi(&native, "x86_64-custom-linux-gnu", true);
+        assert_eq!(
+            stable_abi_extension_suffix(&native, StableAbiKind::Abi3, (3, 15), Some(&python)),
+            ".abi3-x86_64-custom-linux-gnu.so"
+        );
+
+        // Cross compiling with a target sysconfig (non-runnable): trust it too
+        let cross = target_with_cross("aarch64-unknown-linux-gnu", true);
+        let sysconfig = interp_with_soabi(&cross, "aarch64-custom-linux-gnu", false);
+        assert_eq!(
+            stable_abi_extension_suffix(&cross, StableAbiKind::Abi3, (3, 15), Some(&sysconfig)),
+            ".abi3-aarch64-custom-linux-gnu.so"
+        );
+
+        // Cross compiling with a host interpreter: its platform describes the host, not the target
+        let host = interp_with_soabi(&cross, "darwin", true);
+        assert_eq!(
+            stable_abi_extension_suffix(&cross, StableAbiKind::Abi3, (3, 15), Some(&host)),
+            ".abi3-aarch64-linux-gnu.so"
+        );
+        assert_eq!(
+            stable_abi_extension_suffix(&cross, StableAbiKind::Abi3t, (3, 15), Some(&host)),
+            ".abi3t-aarch64-linux-gnu.so"
+        );
     }
 }

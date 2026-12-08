@@ -14,10 +14,10 @@
 //!         → Convert Candidate → PythonInterpreter
 //! ```
 
-use super::{InterpreterConfig, InterpreterKind, PythonInterpreter};
-use crate::cross_compile::{
+use super::cross_compile::{
     find_build_details, find_sysconfigdata, parse_build_details_json_file, parse_sysconfigdata,
 };
+use super::{InterpreterConfig, InterpreterKind, PythonInterpreter};
 use crate::python_interpreter::abiflags::{default_abiflags, validate_abiflags};
 use crate::{BridgeModel, StableAbiKind, Target};
 use anyhow::{Context, Result, bail, format_err};

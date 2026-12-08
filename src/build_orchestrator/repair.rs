@@ -1,14 +1,15 @@
+use crate::artifact::{BuildArtifact, CargoOutputState};
 #[cfg(feature = "auditwheel")]
 use crate::auditwheel::MacOSRepairer;
 #[cfg(feature = "sbom")]
 use crate::auditwheel::get_sysroot_path;
 use crate::auditwheel::{
-    AuditResult, AuditWheelMode, AuditedArtifact, ElfRepairer, PatchKind, PlatformTag, Policy,
-    WheelRepairer, WindowsRepairer, log_grafted_libs, prepare_grafted_libs,
+    AuditResult, AuditedArtifact, ElfRepairer, PatchKind, WheelRepairer, WindowsRepairer,
+    log_grafted_libs, prepare_grafted_libs,
 };
-use crate::compile::CargoOutputState;
 use crate::module_writer::WheelWriter;
-use crate::{BridgeModel, BuildArtifact, PythonInterpreter, VirtualWriter};
+use crate::target::{AuditWheelMode, PlatformTag};
+use crate::{BridgeModel, PythonInterpreter, VirtualWriter};
 use anyhow::{Context, Result, bail};
 use fs_err as fs;
 use normpath::PathExt;
@@ -16,16 +17,17 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::BuildContext;
+use super::BuildOrchestrator;
 
-impl BuildContext {
+impl BuildOrchestrator<'_> {
     /// Create the appropriate platform-specific wheel repairer.
     fn make_repairer(
         &self,
         platform_tag: &[PlatformTag],
         python_interpreter: Option<&PythonInterpreter>,
     ) -> Option<Box<dyn WheelRepairer>> {
-        if self.project.target.is_linux() {
+        let project = &self.context.project;
+        if project.target.is_linux() {
             let mut musllinux: Vec<_> = platform_tag
                 .iter()
                 .filter(|tag| tag.is_musllinux())
@@ -39,9 +41,9 @@ impl BuildContext {
                 .collect();
             others.sort();
 
-            let allow_linking_libpython = self.project.bridge().is_bin();
+            let allow_linking_libpython = project.bridge().is_bin();
 
-            let effective_tag = if self.project.bridge().is_bin() && !musllinux.is_empty() {
+            let effective_tag = if project.bridge().is_bin() && !musllinux.is_empty() {
                 Some(musllinux[0])
             } else {
                 others.first().or_else(|| musllinux.first()).copied()
@@ -49,22 +51,22 @@ impl BuildContext {
 
             Some(Box::new(ElfRepairer {
                 platform_tag: effective_tag,
-                target: self.project.target.clone(),
-                manifest_path: self.project.manifest_path.clone(),
+                target: project.target.clone(),
+                manifest_path: project.manifest_path.clone(),
                 allow_linking_libpython,
             }))
-        } else if self.project.target.is_macos() {
+        } else if project.target.is_macos() {
             #[cfg(feature = "auditwheel")]
             {
                 Some(Box::new(MacOSRepairer {
-                    target: self.project.target.clone(),
+                    target: project.target.clone(),
                 }))
             }
             #[cfg(not(feature = "auditwheel"))]
             {
                 None
             }
-        } else if self.project.target.is_windows() {
+        } else if project.target.is_windows() {
             let is_pypy = python_interpreter
                 .map(|p| p.interpreter_kind.is_pypy())
                 .unwrap_or(false);
@@ -80,24 +82,24 @@ impl BuildContext {
         platform_tag: &[PlatformTag],
         python_interpreter: Option<&PythonInterpreter>,
     ) -> Result<AuditResult> {
-        if matches!(self.python.auditwheel, AuditWheelMode::Skip) {
-            return Ok(AuditResult::new(Policy::default(), Vec::new()));
+        if matches!(self.context.platform.auditwheel, AuditWheelMode::Skip) {
+            return Ok(AuditResult::empty());
         }
 
         if let Some(python_interpreter) = python_interpreter
             && platform_tag.is_empty()
-            && self.project.target.is_linux()
+            && self.context.project.target.is_linux()
             && !python_interpreter.support_portable_wheels()
         {
             crate::ui::status!(
                 "🐍 Skipping auditwheel because {python_interpreter} does not support manylinux/musllinux wheels"
             );
-            return Ok(AuditResult::new(Policy::default(), Vec::new()));
+            return Ok(AuditResult::empty());
         }
 
         let repairer = match self.make_repairer(platform_tag, python_interpreter) {
             Some(r) => r,
-            None => return Ok(AuditResult::new(Policy::default(), Vec::new())),
+            None => return Ok(AuditResult::empty()),
         };
 
         let ld_paths: Vec<PathBuf> = artifact.linked_paths.iter().map(PathBuf::from).collect();
@@ -106,15 +108,6 @@ impl BuildContext {
 
     /// Patch the audited artifacts to bundle their external shared library
     /// dependencies into the wheel.
-    ///
-    /// Before any in-place patching runs, [`copy_back_cargo_outputs`]
-    /// reflinks/copies a clean copy of every artifact that the upcoming
-    /// [`WheelRepairer::patch`] call will rewrite back to its cargo output
-    /// path and transitions its [`CargoOutputState`] to `Patched`, so
-    /// [`finalize_staged_artifacts`] knows not to overwrite the unpatched
-    /// bytes with the patched ones (see #2969 / #3111). Artifacts that
-    /// will not be patched keep their `Renamed` / `Mirrored` state and
-    /// get the cheap rename-back in finalize as usual.
     pub(crate) fn add_external_libs(
         &self,
         writer: &mut VirtualWriter<WheelWriter>,
@@ -122,11 +115,12 @@ impl BuildContext {
         use_shim: bool,
         python_interpreter: Option<&PythonInterpreter>,
     ) -> Result<()> {
-        let active_interpreter = python_interpreter.or_else(|| self.python.interpreter.first());
-        if self.project.editable {
-            if let Some(repairer) =
-                self.make_repairer(&self.python.platform_tag, active_interpreter)
-            {
+        let project = &self.context.project;
+        let platform = &self.context.platform;
+        let active_interpreter =
+            python_interpreter.or_else(|| self.context.python.interpreter.first());
+        if project.editable {
+            if let Some(repairer) = self.make_repairer(&platform.platform_tag, active_interpreter) {
                 let kind = PatchKind::Editable;
                 let will_patch = repairer.patch_required(audited, &kind);
                 copy_back_cargo_outputs(audited, &will_patch)?;
@@ -155,7 +149,7 @@ impl BuildContext {
             }
         }
 
-        match self.python.auditwheel {
+        match platform.auditwheel {
             AuditWheelMode::Warn => {
                 crate::ui::warning!(
                     "⚠️  Warning: Your library requires copying the above external libraries. \
@@ -174,14 +168,14 @@ impl BuildContext {
         }
 
         let repairer = self
-            .make_repairer(&self.python.platform_tag, active_interpreter)
+            .make_repairer(&platform.platform_tag, active_interpreter)
             .context("No wheel repairer available for this platform")?;
 
         // Put external libs to ${distribution_name}.libs directory
         // See https://github.com/pypa/auditwheel/issues/89
         // Use the distribution name (matching auditwheel's behavior) to avoid
         // conflicts with other packages in the same namespace.
-        let dist_name = self.project.metadata24.get_distribution_escaped();
+        let dist_name = project.metadata24.get_distribution_escaped();
         let libs_dir = repairer.libs_dir(&dist_name);
 
         // Merge arch_requirements from all audited artifacts (universal2 only).
@@ -212,10 +206,10 @@ impl BuildContext {
         // lives in {dist_name}.scripts/ in platlib rather than .data/scripts/.
         // This gives us a predictable relative path to the bundled libs directory.
         let artifact_dir = if use_shim {
-            self.project.metadata24.get_scripts_platlib_dir()
+            project.metadata24.get_scripts_platlib_dir()
         } else {
-            self.project.project_layout.artifact_dir(matches!(
-                self.project.bridge(),
+            project.project_layout.artifact_dir(matches!(
+                project.bridge(),
                 BridgeModel::Cffi | BridgeModel::UniFfi
             ))
         };
@@ -246,7 +240,7 @@ impl BuildContext {
         // for bin bridge wheels (no package __init__.py to patch), and
         // root-level artifacts.
         let depth = artifact_dir.components().count();
-        if !grafted.is_empty() && depth > 0 && !self.project.bridge().is_bin() {
+        if !grafted.is_empty() && depth > 0 && !project.bridge().is_bin() {
             let libs_dir_name = libs_dir.to_string_lossy().into_owned();
             if let Some(patch) = repairer.init_py_patch(&libs_dir_name, depth) {
                 let init_py_path = artifact_dir.join("__init__.py");
@@ -260,22 +254,21 @@ impl BuildContext {
         // packages provided the grafted shared libraries.
         #[cfg(feature = "sbom")]
         {
-            let auditwheel_sbom_enabled = self.artifact.sbom.auditwheel.unwrap_or(true);
+            let auditwheel_sbom_enabled = self.context.artifact.sbom.auditwheel.unwrap_or(true);
             if auditwheel_sbom_enabled {
                 // Obtain the sysroot so whichprovides can strip cross-compilation
                 // prefixes when querying the host package manager.
                 let sysroot =
-                    get_sysroot_path(&self.project.target).unwrap_or_else(|_| PathBuf::from("/"));
+                    get_sysroot_path(&project.target).unwrap_or_else(|_| PathBuf::from("/"));
                 let mut grafted_paths: Vec<PathBuf> = libs_copied.into_iter().collect();
                 grafted_paths.sort();
                 if let Some(sbom_json) = crate::auditwheel::sbom::create_auditwheel_sbom(
-                    &self.project.metadata24.name,
-                    &self.project.metadata24.version.to_string(),
+                    &project.metadata24.name,
+                    &project.metadata24.version.to_string(),
                     &grafted_paths,
                     &sysroot,
                 ) {
-                    let sbom_path = self
-                        .project
+                    let sbom_path = project
                         .metadata24
                         .get_dist_info_dir()
                         .join("sboms/auditwheel.cdx.json");
@@ -287,34 +280,9 @@ impl BuildContext {
         Ok(())
     }
 
-    /// Stage an artifact into a private directory so that:
-    /// 1. `warn_missing_py_init` can safely mmap the file without risk of
-    ///    concurrent modification by cargo / rust-analyzer.
-    /// 2. Auditwheel repair can modify it in-place without altering the
-    ///    original cargo build output (see #2969 / #2680).
-    ///
-    /// On the same filesystem `fs::rename` is atomic and the cargo output
-    /// path becomes empty until [`finalize_staged_artifacts`] renames it
-    /// back. On cross-device the file is reflinked/copied into staging and
-    /// the original is left in place — finalize then just drops the staged
-    /// duplicate, avoiding the second full copy that the previous
-    /// implementation performed.
-    ///
-    /// The post-stage state is recorded on the artifact as a
-    /// [`CargoOutputState`] (`Renamed` / `Mirrored`) so it can be restored
-    /// either by [`finalize_staged_artifacts`] (cheap rename or duplicate
-    /// drop, when no patching happened) or transitioned to `Patched` by
-    /// [`copy_back_cargo_outputs`] (which puts a clean unpatched copy at
-    /// the cargo output path before the repairer rewrites bytes in place
-    /// — see #2969 / #3111).
-    ///
-    /// **Build errors before finalize:** if the build errors after
-    /// `stage_artifact` but before [`finalize_staged_artifacts`] runs, the
-    /// staged artifact stays in `target/maturin/`. The wheel is the
-    /// deliverable so this is not a correctness bug, and on the next
-    /// compile cargo will write a fresh artifact at the cargo output path.
     pub(crate) fn stage_artifact(&self, artifact: &mut BuildArtifact) -> Result<()> {
-        let maturin_build = crate::compile::ensure_target_maturin_dir(&self.project.target_dir)?;
+        let maturin_build =
+            crate::compile::ensure_target_maturin_dir(&self.context.project.target_dir)?;
         let cargo_output = artifact.path.clone();
         let (staged_path, staging) = stage_file(&cargo_output, &maturin_build)?;
         artifact.path = staged_path;

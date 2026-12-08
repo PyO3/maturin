@@ -1,7 +1,33 @@
-use crate::auditwheel::Policy;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use std::str::FromStr;
+
+/// Auditwheel mode
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum AuditWheelMode {
+    /// Audit and repair wheel for manylinux compliance
+    #[default]
+    Repair,
+    /// Check wheel for manylinux compliance, but do not repair
+    Check,
+    /// Audit wheel and warn about external libraries, but do not fail or repair
+    Warn,
+    /// Don't check for manylinux compliance
+    Skip,
+}
+
+impl fmt::Display for AuditWheelMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AuditWheelMode::Repair => write!(f, "repair"),
+            AuditWheelMode::Check => write!(f, "check"),
+            AuditWheelMode::Warn => write!(f, "warn"),
+            AuditWheelMode::Skip => write!(f, "skip"),
+        }
+    }
+}
 
 /// Decides how to handle manylinux and musllinux compliance
 #[derive(Serialize, Debug, Clone, Eq, PartialEq, Copy, Ord, PartialOrd)]
@@ -47,11 +73,20 @@ impl PlatformTag {
         }
     }
 
-    /// manylinux aliases, namely `manylinux1`, `manylinux2010` and `manylinux2014`.
+    /// Legacy manylinux aliases, namely `manylinux1`, `manylinux2010` and `manylinux2014`.
     pub fn aliases(&self) -> Vec<String> {
-        Policy::find_by_tag(self)
-            .map(|policy| policy.aliases.clone())
-            .unwrap_or_default()
+        match *self {
+            Self::Manylinux { major: 2, minor: 5 } => vec!["manylinux1".to_string()],
+            Self::Manylinux {
+                major: 2,
+                minor: 12,
+            } => vec!["manylinux2010".to_string()],
+            Self::Manylinux {
+                major: 2,
+                minor: 17,
+            } => vec!["manylinux2014".to_string()],
+            _ => Vec::new(),
+        }
     }
 
     /// Is this a portable linux platform tag
@@ -171,7 +206,7 @@ impl<'de> Deserialize<'de> for PlatformTag {
 /// Parsed `--compatibility` / `[tool.maturin] compatibility` value.
 ///
 /// `pypi` is not a real platform tag. It is normalized by `BuildContextBuilder`
-/// into a PyPI-validation flag and never stored on `PythonContext.platform_tag`.
+/// into a PyPI-validation flag and never stored on `PlatformContext.platform_tag`.
 ///
 /// Real platform tags are stored as [`CompatibilityTag::Platform`] so new
 /// [`PlatformTag`] variants only need to be added in one place.

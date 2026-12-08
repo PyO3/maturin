@@ -1,29 +1,22 @@
 use std::borrow::Borrow;
 use std::collections::HashMap;
-use std::io;
-use std::io::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
 
 use anyhow::Context as _;
 use anyhow::Result;
 use fs_err as fs;
-use fs_err::File;
-#[cfg(unix)]
-use fs_err::os::unix::fs::OpenOptionsExt as _;
 use tracing::{debug, warn};
 
 use crate::BuildArtifact;
 use crate::BuildContext;
 use crate::ModuleWriter;
+use crate::PathWriter;
 use crate::VirtualWriter;
-use crate::WheelWriter;
-use crate::archive_source::ArchiveSource;
-#[cfg(unix)]
-use crate::module_writer::default_permission;
-use crate::module_writer::file_permission_mode;
-use crate::module_writer::permission_is_executable;
-use crate::module_writer::write_python_part;
+use crate::archive_source::{ArchiveSource, FileSourceData};
+use crate::module_writer::{
+    ModuleWriterInternal, file_permission_mode, permission_is_executable, write_python_part,
+};
 use walkdir::WalkDir;
 
 mod bin_binding;
@@ -33,7 +26,7 @@ mod uniffi_binding;
 
 pub use bin_binding::BinBindingGenerator;
 pub use cffi_binding::CffiBindingGenerator;
-pub use pyo3_binding::Pyo3BindingGenerator;
+pub use pyo3_binding::{Pyo3BindingGenerator, layout_stub_files};
 pub use uniffi_binding::UniFfiBindingGenerator;
 
 use crate::target::Os;
@@ -93,31 +86,40 @@ pub(crate) struct GeneratorOutput {
     additional_files: HashMap<PathBuf, ArchiveSource>,
 }
 
-enum InstallDest<'writer, 'base> {
+enum InstallDest<'writer, 'base, W: ModuleWriterInternal> {
     Editable {
-        writer: &'writer mut VirtualWriter<WheelWriter>,
+        writer: &'writer mut VirtualWriter<W>,
+        fs_writer: PathWriter,
         base_path: &'base Path,
     },
     Archive {
-        writer: &'writer mut VirtualWriter<WheelWriter>,
+        writer: &'writer mut VirtualWriter<W>,
     },
 }
 
-impl<'writer, 'base> InstallDest<'writer, 'base> {
+impl<'writer, 'base, W: ModuleWriterInternal> InstallDest<'writer, 'base, W> {
     fn new(
-        writer: &'writer mut VirtualWriter<WheelWriter>,
+        writer: &'writer mut VirtualWriter<W>,
         editable: bool,
         base_path: Option<&'base Path>,
     ) -> Self {
         match (editable, base_path) {
-            (true, Some(base_path)) => Self::Editable { writer, base_path },
+            (true, Some(base_path)) => Self::Editable {
+                writer,
+                fs_writer: PathWriter::from_path(base_path),
+                base_path,
+            },
             _ => Self::Archive { writer },
         }
     }
 
     fn add_artifact(&mut self, artifact_target: &ArtifactTarget, source: &Path) -> Result<()> {
         match self {
-            Self::Editable { writer, base_path } => match artifact_target {
+            Self::Editable {
+                writer,
+                fs_writer,
+                base_path,
+            } => match artifact_target {
                 ArtifactTarget::Binary(path) => {
                     // Use add_file_force to bypass exclusion checks for the compiled artifact
                     writer.add_file_force(path, source, true)?;
@@ -125,21 +127,26 @@ impl<'writer, 'base> InstallDest<'writer, 'base> {
                 ArtifactTarget::ExtensionModule(path) => {
                     let target = base_path.join(path);
                     debug!("Removing previously built module {}", target.display());
-                    if let Some(parent) = target.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    // Remove existing so file to avoid triggering SIGSEV in running process
+                    // Remove existing so file to avoid triggering SIGSEGV in running process
                     // See https://github.com/PyO3/maturin/issues/758
                     let _ = fs::remove_file(&target);
 
                     debug!("Installing {} from {}", target.display(), source.display());
-                    fs::copy(source, &target).with_context(|| {
-                        format!(
-                            "Failed to copy {} to {}",
-                            source.display(),
-                            target.display(),
+                    fs_writer
+                        .add_entry(
+                            path,
+                            ArchiveSource::File(FileSourceData {
+                                path: source.to_path_buf(),
+                                executable: true,
+                            }),
                         )
-                    })?;
+                        .with_context(|| {
+                            format!(
+                                "Failed to copy {} to {}",
+                                source.display(),
+                                target.display(),
+                            )
+                        })?;
                 }
             },
             Self::Archive { writer } => {
@@ -167,7 +174,11 @@ impl<'writer, 'base> InstallDest<'writer, 'base> {
 
     fn add_generated_file(&mut self, target: PathBuf, source: ArchiveSource) -> Result<()> {
         match self {
-            Self::Editable { writer, base_path } => {
+            Self::Editable {
+                writer,
+                fs_writer,
+                base_path,
+            } => {
                 // `.data/` wheel entries (e.g. shimmed binary scripts) belong in the wheel
                 // archive even in editable mode, never written into the user's source tree.
                 let is_wheel_data_entry = target
@@ -180,26 +191,8 @@ impl<'writer, 'base> InstallDest<'writer, 'base> {
                     writer.add_entry_force(target, source)?;
                     return Ok(());
                 }
-                let target = base_path.join(target);
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                debug!("Generating file {}", target.display());
-                let mut options = File::options();
-                options.write(true).create(true).truncate(true);
-                #[cfg(unix)]
-                {
-                    options.mode(default_permission(source.executable()));
-                }
-
-                let mut file = options.open(&target)?;
-                match source {
-                    ArchiveSource::Generated(source) => file.write_all(&source.data)?,
-                    ArchiveSource::File(source) => {
-                        let mut source = File::options().read(true).open(source.path)?;
-                        io::copy(&mut source, &mut file)?;
-                    }
-                }
+                debug!("Generating file {}", base_path.join(&target).display());
+                fs_writer.add_entry(&target, source)?;
             }
             Self::Archive { writer } => {
                 debug!("Generating archive entry {}", target.display());
@@ -217,17 +210,26 @@ impl<'writer, 'base> InstallDest<'writer, 'base> {
                 import_lib.display()
             )
         })?;
+        let dest = module.join(file_name);
         match self {
-            Self::Editable { base_path, .. } => {
-                let target = base_path.join(module).join(file_name);
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                debug!("Installing import library {}", target.display());
-                fs::copy(import_lib, &target)?;
+            Self::Editable {
+                fs_writer,
+                base_path,
+                ..
+            } => {
+                debug!(
+                    "Installing import library {}",
+                    base_path.join(&dest).display()
+                );
+                fs_writer.add_entry(
+                    &dest,
+                    ArchiveSource::File(FileSourceData {
+                        path: import_lib.to_path_buf(),
+                        executable: false,
+                    }),
+                )?;
             }
             Self::Archive { writer } => {
-                let dest = module.join(file_name);
                 debug!("Adding import library to archive {}", dest.display());
                 writer.add_file_force(dest, import_lib, false)?;
             }
@@ -358,22 +360,29 @@ impl<'writer, 'base> InstallDest<'writer, 'base> {
     }
 
     fn add_out_dir_include(&mut self, target: &Path, source: &Path) -> Result<()> {
+        let mode = file_permission_mode(source)?;
+        let executable = permission_is_executable(mode);
         match self {
-            Self::Editable { base_path, .. } => {
-                let target = base_path.join(target);
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent)?;
-                }
+            Self::Editable {
+                fs_writer,
+                base_path,
+                ..
+            } => {
                 debug!(
                     "Installing OUT_DIR file {} from {}",
-                    target.display(),
+                    base_path.join(target).display(),
                     source.display()
                 );
-                fs::copy(source, &target)?;
+                fs_writer.add_entry(
+                    target,
+                    ArchiveSource::File(FileSourceData {
+                        path: source.to_path_buf(),
+                        executable,
+                    }),
+                )?;
             }
             Self::Archive { writer } => {
-                let mode = file_permission_mode(source)?;
-                writer.add_file(target, source, permission_is_executable(mode))?;
+                writer.add_file(target, source, executable)?;
             }
         }
         Ok(())
@@ -399,14 +408,15 @@ impl<'writer, 'base> InstallDest<'writer, 'base> {
 /// 2. everything else => install to archive/build as normal
 ///
 /// Note: Writing the pth to the archive is handled by [BuildContext], not here
-pub fn generate_binding<A>(
-    writer: &mut VirtualWriter<WheelWriter>,
+pub fn generate_binding<W, A>(
+    writer: &mut VirtualWriter<W>,
     generator: &mut (impl BindingGenerator + ?Sized),
     context: &BuildContext,
     artifacts: &[A],
     out_dirs: &HashMap<String, PathBuf>,
 ) -> Result<()>
 where
+    W: ModuleWriterInternal,
     A: Borrow<BuildArtifact>,
 {
     // 1. Install the python files
@@ -459,11 +469,11 @@ where
             .join(format!("{ext_name}.pyi"));
         if type_stub.exists() {
             if context.artifact.generate_stubs {
-                eprintln!(
+                crate::ui::warning!(
                     "⚠️  Warning: Ignoring the type stub file at {ext_name}.pyi, stubs are automatically generated instead"
                 );
             } else {
-                eprintln!("📖 Found type stub file at {ext_name}.pyi");
+                crate::ui::status!("📖 Found type stub file at {ext_name}.pyi");
                 writer.add_file(module.join("__init__.pyi"), type_stub, false)?;
                 writer.add_empty_file(module.join("py.typed"))?;
             }
@@ -483,14 +493,14 @@ where
                      Make sure the crate has a build script (build.rs)."
                 )
             })?;
-            eprintln!(
+            crate::ui::status!(
                 "📦 Including files matching \"{}\" from OUT_DIR of \"{pkg_name}\"",
                 inc.path
             );
             let matches =
                 crate::module_writer::glob::resolve_out_dir_includes(inc.path, out_dir, inc.to)?;
             if matches.is_empty() {
-                eprintln!(
+                crate::ui::warning!(
                     "⚠️  Warning: No files matched \"{}\" in OUT_DIR ({})",
                     inc.path,
                     out_dir.display()

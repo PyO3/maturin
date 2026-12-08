@@ -189,7 +189,7 @@ fn build_dir_gitignore(dir: &Path, in_git_repo: bool) -> Option<ignore::gitignor
 
 /// Adds the python part of a mixed project to the writer,
 pub fn write_python_part(
-    writer: &mut VirtualWriter<WheelWriter>,
+    writer: &mut impl ModuleWriter,
     project_layout: &ProjectLayout,
     pyproject_toml: Option<&PyProjectToml>,
     target_dir: &Path,
@@ -333,7 +333,7 @@ pub fn write_python_part(
                 .iter()
                 .filter_map(|glob_pattern| glob_pattern.targets(Format::Wheel))
             {
-                eprintln!("📦 Including files matching \"{pattern}\"");
+                crate::ui::status!("📦 Including files matching \"{pattern}\"");
                 let matches = glob::resolve_include_matches(
                     pattern,
                     Format::Wheel,
@@ -357,7 +357,7 @@ pub fn write_python_part(
 ///
 /// See https://peps.python.org/pep-0427/#file-contents
 pub fn add_data(
-    writer: &mut VirtualWriter<WheelWriter>,
+    writer: &mut impl ModuleWriter,
     metadata24: &Metadata24,
     data: Option<&Path>,
 ) -> Result<()> {
@@ -421,21 +421,30 @@ fn add_data_subdir(
 }
 
 /// Creates the .dist-info directory and fills it with all metadata files except RECORD.
-///
-/// If the `MATURIN_PEP517_METADATA_DIR` environment variable is set, copies the
-/// pre-generated metadata files from that directory instead of regenerating them.
-/// The WHEEL file is always regenerated to ensure correct tags. This implements
-/// the PEP 517 requirement that `build_wheel` respects `metadata_directory`.
 pub fn write_dist_info(
     writer: &mut VirtualWriter<impl ModuleWriterInternal>,
     pyproject_dir: &Path,
     metadata24: &Metadata24,
     tags: &[WheelTag],
 ) -> Result<PathBuf> {
+    write_dist_info_with_preexisting(writer, pyproject_dir, metadata24, tags, None)
+}
+
+/// Creates the .dist-info directory and fills it with all metadata files except RECORD.
+///
+/// If `pre_existing_metadata_dir` is `Some`, copies the pre-generated metadata files
+/// from that directory instead of regenerating them (per PEP 517 `metadata_directory`),
+/// while always regenerating `WHEEL` to ensure correct tags.
+pub fn write_dist_info_with_preexisting(
+    writer: &mut VirtualWriter<impl ModuleWriterInternal>,
+    pyproject_dir: &Path,
+    metadata24: &Metadata24,
+    tags: &[WheelTag],
+    pre_existing_metadata_dir: Option<&Path>,
+) -> Result<PathBuf> {
     let dist_info_dir = metadata24.get_dist_info_dir();
 
-    if let Ok(metadata_dir) = std::env::var("MATURIN_PEP517_METADATA_DIR") {
-        let metadata_path = Path::new(&metadata_dir);
+    if let Some(metadata_path) = pre_existing_metadata_dir {
         // Support both forms:
         //   1. Direct .dist-info path (pip's behavior)
         //   2. Parent directory containing the .dist-info subdirectory (per PEP 517 spec)
@@ -451,9 +460,9 @@ pub fn write_dist_info(
                 nested
             } else {
                 bail!(
-                    "MATURIN_PEP517_METADATA_DIR is set to '{}' but no .dist-info directory \
-                     was found (tried both '{}' directly and '{}')",
-                    metadata_dir,
+                    "Pre-existing metadata directory '{}' does not contain a .dist-info directory \
+                     (tried both '{}' directly and '{}')",
+                    metadata_path.display(),
                     metadata_path.display(),
                     metadata_path.join(&dist_info_dir).display(),
                 );
@@ -602,7 +611,7 @@ fn write_dist_info_from_dir(
 
 /// Add a pth file to wheel root for editable installs
 pub fn write_pth(
-    writer: &mut VirtualWriter<WheelWriter>,
+    writer: &mut VirtualWriter<impl ModuleWriterInternal>,
     project_layout: &ProjectLayout,
     metadata24: &Metadata24,
 ) -> Result<()> {
@@ -623,7 +632,7 @@ pub fn write_pth(
             debug!("Adding {} from {}", target, python_path);
             writer.add_bytes_force(target, None, python_path, false)?;
         } else {
-            eprintln!(
+            crate::ui::warning!(
                 "⚠️ source code path contains non-Unicode sequences, editable installs may not work."
             );
         }
@@ -870,6 +879,7 @@ Tag: cp315-abi3t-manylinux_2_17_x86_64
                     ["none".to_string()],
                     ["any".to_string()],
                 )],
+                None,
             )?
         };
 

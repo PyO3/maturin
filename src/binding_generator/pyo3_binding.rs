@@ -19,6 +19,7 @@ use crate::Target;
 use crate::archive_source::ArchiveSource;
 use crate::archive_source::GeneratedSourceData;
 use crate::binding_generator::ArtifactTarget;
+use crate::project_layout::ProjectLayout;
 
 use super::BindingGenerator;
 use super::GeneratorOutput;
@@ -89,6 +90,42 @@ fn ext_suffix(
     }
 }
 
+/// Map raw introspected stub files (keyed relative to the extension package root)
+/// onto their final wheel / output paths according to `project_layout`.
+///
+/// - For mixed Python/Rust projects: a single `__init__.pyi` is inlined as
+///   `<module_dir>/<extension_name>.pyi`; multi-file stubs go under
+///   `<module_dir>/<extension_name>/`.
+/// - For pure Rust projects: stubs are placed directly under `<module_dir>/`.
+pub fn layout_stub_files(
+    project_layout: &ProjectLayout,
+    mut stubs: HashMap<PathBuf, String>,
+) -> HashMap<PathBuf, String> {
+    let module_dir = project_layout.module_dir();
+    let ext_name = &project_layout.extension_name;
+    let mut laid_out = HashMap::with_capacity(stubs.len());
+    if project_layout.python_module.is_some() {
+        if stubs.len() == 1
+            && let Some(init_stub_content) = stubs.remove(Path::new("__init__.pyi"))
+        {
+            laid_out.insert(
+                module_dir.join(format!("{ext_name}.pyi")),
+                init_stub_content,
+            );
+        } else {
+            let output_dir = module_dir.join(ext_name);
+            for (path, stub_content) in stubs {
+                laid_out.insert(output_dir.join(path), stub_content);
+            }
+        }
+    } else {
+        for (path, stub_content) in stubs {
+            laid_out.insert(module_dir.join(path), stub_content);
+        }
+    }
+    laid_out
+}
+
 impl<'a> BindingGenerator for Pyo3BindingGenerator<'a> {
     fn generate_bindings(
         &mut self,
@@ -126,33 +163,14 @@ impl<'a> BindingGenerator for Pyo3BindingGenerator<'a> {
                 .as_deref()
                 .unwrap_or(&artifact.path);
             let module_introspection = introspect_cdylib(introspect_path, ext_name).context("Failed to introspect the built libraries to generate type stubs, have you enabled the \"experimental-inspect\" PyO3 Cargo feature?")?;
-            eprintln!("📖 Type stub extracted from the built binary");
+            crate::ui::status!("📖 Type stub extracted from the built binary");
             Some(module_stub_files(&module_introspection))
         } else {
             None
         };
 
         let mut additional_files = HashMap::new();
-        if context.project.project_layout.python_module.is_some() {
-            if let Some(mut stubs_files) = stubs_files {
-                if stubs_files.len() == 1
-                    && let Some(init_stub_content) = stubs_files.remove(Path::new("__init__.pyi"))
-                {
-                    // Single file, we inline it
-                    add_file(
-                        module.join(format!("{ext_name}.pyi")),
-                        init_stub_content,
-                        &mut additional_files,
-                    );
-                } else {
-                    // Multiple files, we put them in a directory {ext_name} (the name of the module)
-                    let output_dir = module.join(ext_name);
-                    for (path, stub_content) in stubs_files {
-                        add_file(output_dir.join(path), stub_content, &mut additional_files);
-                    }
-                }
-            }
-        } else {
+        if context.project.project_layout.python_module.is_none() {
             add_file(
                 module.join("__init__.py"),
                 format!(
@@ -164,10 +182,14 @@ if hasattr({ext_name}, "__all__"):
                 ),
                 &mut additional_files,
             );
-            if let Some(stubs_files) = stubs_files {
-                for (path, stub_content) in stubs_files {
-                    add_file(module.join(path), stub_content, &mut additional_files);
-                }
+        }
+        if let Some(stubs_files) = stubs_files {
+            for (path, stub_content) in
+                layout_stub_files(&context.project.project_layout, stubs_files)
+            {
+                add_file(path, stub_content, &mut additional_files);
+            }
+            if context.project.project_layout.python_module.is_none() {
                 add_file(
                     module.join("py.typed"),
                     String::new(),

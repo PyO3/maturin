@@ -125,6 +125,27 @@ pub struct CargoOptions {
     pub args: Vec<String>,
 }
 
+/// Summary of `[tool.maturin]` options merged into [`CargoOptions`] from `pyproject.toml`.
+#[derive(Clone, Debug, Default)]
+pub struct MergedPyProjectOptions {
+    /// Names of `[tool.maturin]` keys that were applied from `pyproject.toml` (for status logging).
+    pub applied: Vec<&'static str>,
+    /// Whether `features` came from `pyproject.toml` rather than the CLI.
+    pub features_from_pyproject: bool,
+}
+
+impl MergedPyProjectOptions {
+    /// Record an additional `[tool.maturin]` key applied from `pyproject.toml`.
+    pub fn push(&mut self, key: &'static str) {
+        self.applied.push(key);
+    }
+
+    /// Returns `true` if no options were applied from `pyproject.toml`.
+    pub fn is_empty(&self) -> bool {
+        self.applied.is_empty()
+    }
+}
+
 impl CargoOptions {
     /// Configuration overrides shared by Cargo queries and package file listing.
     pub(crate) fn cargo_config_args(&self) -> impl Iterator<Item = &str> {
@@ -242,12 +263,12 @@ impl CargoOptions {
         &mut self,
         tool_maturin: ToolMaturin,
         editable_install: bool,
-    ) -> Vec<&'static str> {
-        let mut args_from_pyproject = Vec::new();
+    ) -> MergedPyProjectOptions {
+        let mut merged = MergedPyProjectOptions::default();
 
         if self.manifest_path.is_none() && tool_maturin.manifest_path.is_some() {
             self.manifest_path.clone_from(&tool_maturin.manifest_path);
-            args_from_pyproject.push("manifest-path");
+            merged.push("manifest-path");
         }
 
         if self.profile.is_none() {
@@ -262,7 +283,7 @@ impl CargoOptions {
                 };
             if let Some(tool_profile) = tool_profile {
                 self.profile = Some(tool_profile.clone());
-                args_from_pyproject.push(source_variable);
+                merged.push(source_variable);
             }
         }
 
@@ -271,52 +292,53 @@ impl CargoOptions {
         {
             let (plain, _conditional) = FeatureSpec::split(feature_specs);
             self.features = plain;
-            args_from_pyproject.push("features");
+            merged.features_from_pyproject = true;
+            merged.push("features");
         }
 
         if let Some(all_features) = tool_maturin.all_features
             && !self.all_features
         {
             self.all_features = all_features;
-            args_from_pyproject.push("all-features");
+            merged.push("all-features");
         }
 
         if let Some(no_default_features) = tool_maturin.no_default_features
             && !self.no_default_features
         {
             self.no_default_features = no_default_features;
-            args_from_pyproject.push("no-default-features");
+            merged.push("no-default-features");
         }
 
         if let Some(frozen) = tool_maturin.frozen
             && !self.frozen
         {
             self.frozen = frozen;
-            args_from_pyproject.push("frozen");
+            merged.push("frozen");
         }
 
         if let Some(locked) = tool_maturin.locked
             && !self.locked
         {
             self.locked = locked;
-            args_from_pyproject.push("locked");
+            merged.push("locked");
         }
 
         if let Some(config) = tool_maturin.config
             && self.config.is_empty()
         {
             self.config = config;
-            args_from_pyproject.push("config");
+            merged.push("config");
         }
 
         if let Some(unstable_flags) = tool_maturin.unstable_flags
             && self.unstable_flags.is_empty()
         {
             self.unstable_flags = unstable_flags;
-            args_from_pyproject.push("unstable-flags");
+            merged.push("unstable-flags");
         }
 
-        args_from_pyproject
+        merged
     }
 }
 

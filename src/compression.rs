@@ -1,4 +1,5 @@
-use clap::{CommandFactory, ValueEnum};
+use anyhow::{Result, bail};
+use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Default, Debug, Copy, Clone, PartialEq, Eq, ValueEnum)]
@@ -67,22 +68,20 @@ pub struct CompressionOptions {
     pub large_file: bool,
 }
 impl CompressionOptions {
-    /// Validate arguments, exit on error
-    pub fn validate(&self) {
+    /// Validate compression options.
+    pub fn validate(&self) -> Result<()> {
         if let Some(level) = self.compression_level {
             let range = self.compression_method.level_range();
             if !range.contains(&level) {
-                let mut cmd = Self::command();
-                cmd.error(
-                    clap::error::ErrorKind::ArgumentConflict,
-                    format!(
-                        "Invalid level {} for compression method {:?}. Use a level in range {:?}",
-                        level, self.compression_method, range
-                    ),
-                )
-                .exit();
+                bail!(
+                    "Invalid level {} for compression method {:?}. Use a level in range {:?}",
+                    level,
+                    self.compression_method,
+                    range
+                );
             }
         }
+        Ok(())
     }
     /// No compression
     pub fn none() -> Self {
@@ -95,7 +94,13 @@ impl CompressionOptions {
     }
 
     pub(crate) fn get_file_options(&self) -> zip::write::SimpleFileOptions {
-        let method = if cfg!(feature = "faster-tests") {
+        // Under `faster-tests`, skip deflate compression only when the caller left
+        // compression at its default (`Deflated`, no explicit level), so explicit
+        // compression method/level tests still exercise real compression.
+        let method = if cfg!(feature = "faster-tests")
+            && self.compression_method == CompressionMethod::Deflated
+            && self.compression_level.is_none()
+        {
             // Unlike users which can use the develop subcommand, the tests have to go through
             // packing a zip which pip than has to unpack. This makes this 2-3 times faster
             CompressionMethod::Stored

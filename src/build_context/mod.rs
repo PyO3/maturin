@@ -106,6 +106,8 @@ pub struct ArtifactContext {
     pub pgo_command: Option<String>,
     /// Auto generate Python type stubs by introspecting the binary. Requires PyO3 and its "experimental-inspect" feature
     pub generate_stubs: bool,
+    /// Optional pre-generated `.dist-info` directory (PEP 517 `metadata_directory`)
+    pub pre_existing_metadata_dir: Option<PathBuf>,
 }
 
 /// The constraint part of the build context.

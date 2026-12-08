@@ -1154,6 +1154,34 @@ fn add_license_files(
     Ok(())
 }
 
+/// Inspect the crate's declared dependencies (without resolving them) to check
+/// whether any local path dependencies exist.
+///
+/// Used by sdist builders to decide whether `--all-features` is needed so that
+/// optional path dependencies are included in the source distribution.
+pub fn has_path_dependencies(manifest_path: Option<&Path>) -> bool {
+    let checked_manifest = manifest_path.unwrap_or_else(|| Path::new("Cargo.toml"));
+    let cargo_program = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let cargo_metadata_result = cargo_metadata::MetadataCommand::new()
+        .cargo_path(cargo_program)
+        .manifest_path(checked_manifest)
+        .no_deps()
+        .verbose(true)
+        .exec();
+
+    cargo_metadata_result
+        .ok()
+        .and_then(|metadata| {
+            let checked_manifest = fs_err::canonicalize(checked_manifest).ok()?;
+            metadata.packages.into_iter().find(|package| {
+                fs_err::canonicalize(&package.manifest_path).ok().as_ref()
+                    == Some(&checked_manifest)
+            })
+        })
+        .map(|package| package.dependencies.iter().any(|dep| dep.path.is_some()))
+        .unwrap_or(false)
+}
+
 /// Creates a source distribution, packing the root crate and all local dependencies
 ///
 /// The source distribution format is specified in
@@ -1177,16 +1205,12 @@ pub fn source_distribution(
         })?
         .into_path_buf();
 
-    let source_date_epoch: Option<u64> =
-        env::var("SOURCE_DATE_EPOCH")
-            .ok()
-            .and_then(|var| match var.parse() {
-                Err(_) => {
-                    warn!("SOURCE_DATE_EPOCH is malformed, ignoring");
-                    None
-                }
-                Ok(val) => Some(val),
-            });
+    let source_date_epoch: Option<u64> = crate::util::source_date_epoch().and_then(|epoch| {
+        u64::try_from(epoch).ok().or_else(|| {
+            warn!("SOURCE_DATE_EPOCH={epoch} is negative, ignoring for sdist");
+            None
+        })
+    });
 
     let metadata24 = &project.metadata24;
     let writer = SDistWriter::new(&artifact.out, metadata24, source_date_epoch)?;

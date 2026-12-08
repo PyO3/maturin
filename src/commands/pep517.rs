@@ -2,8 +2,7 @@ use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use ignore::overrides::Override;
 use maturin::{
-    BuildContext, BuildOptions, BuildOrchestrator, CargoOptions, OutputOptions, PathWriter,
-    VirtualWriter, write_dist_info,
+    BuildContext, BuildOptions, BuildOrchestrator, PathWriter, VirtualWriter, write_dist_info,
 };
 use std::path::PathBuf;
 use tracing::instrument;
@@ -29,6 +28,9 @@ pub enum Pep517Command {
         /// Build with Profile-Guided Optimization (PGO)
         #[arg(long, env = "MATURIN_PGO", value_parser = clap::builder::FalseyValueParser::new())]
         pgo: bool,
+        /// Optional path to write the result filename to (structured PEP 517 IPC)
+        #[arg(long = "result-file")]
+        result_file: Option<PathBuf>,
     },
     #[command(name = "build-wheel")]
     /// Implementation of build_wheel
@@ -43,6 +45,12 @@ pub enum Pep517Command {
         /// Build editable wheels
         #[arg(long)]
         editable: bool,
+        /// Pre-generated metadata directory from prepare_metadata_for_build_wheel
+        #[arg(long = "metadata-directory", env = "MATURIN_PEP517_METADATA_DIR")]
+        metadata_directory: Option<PathBuf>,
+        /// Optional path to write the built wheel path to (structured PEP 517 IPC)
+        #[arg(long = "result-file")]
+        result_file: Option<PathBuf>,
     },
     /// The implementation of build_sdist
     #[command(name = "write-sdist")]
@@ -53,6 +61,9 @@ pub enum Pep517Command {
         #[arg(short = 'm', long = "manifest-path", value_name = "PATH")]
         /// The path to the Cargo.toml
         manifest_path: Option<PathBuf>,
+        /// Optional path to write the built sdist filename to (structured PEP 517 IPC)
+        #[arg(long = "result-file")]
+        result_file: Option<PathBuf>,
     },
 }
 
@@ -87,12 +98,21 @@ pub fn pep517(subcommand: Pep517Command) -> Result<()> {
         }
     }
 
+    fn emit_result(result: &str, result_file: Option<&std::path::Path>) -> Result<()> {
+        if let Some(path) = result_file {
+            fs_err::write(path, result)?;
+        }
+        println!("{result}");
+        Ok(())
+    }
+
     match subcommand {
         Pep517Command::WriteDistInfo {
             mut build_options,
             metadata_directory,
             strip_opt,
             pgo,
+            result_file,
         } => {
             require_single_interpreter(&mut build_options, "write-dist-info")?;
             let mut context = build_options
@@ -114,13 +134,15 @@ pub fn pep517(subcommand: Pep517Command) -> Result<()> {
                 &orchestrator.tags_from_bridge()?,
             )?;
             writer.finish()?;
-            println!("{}", dist_info_dir.display());
+            emit_result(&dist_info_dir.display().to_string(), result_file.as_deref())?;
         }
         Pep517Command::BuildWheel {
             mut build_options,
             strip_opt,
             pgo,
             editable,
+            metadata_directory,
+            result_file,
         } => {
             require_single_interpreter(&mut build_options, "build-wheel")?;
             let mut build_context = build_options
@@ -128,6 +150,7 @@ pub fn pep517(subcommand: Pep517Command) -> Result<()> {
                 .strip(strip_opt.strip)
                 .editable(editable)
                 .pgo(pgo)
+                .pre_existing_metadata_dir(metadata_directory)
                 .build()?;
             ensure_release_profile(&mut build_context);
 
@@ -149,38 +172,29 @@ pub fn pep517(subcommand: Pep517Command) -> Result<()> {
                     wheels[0].path.display()
                 )
             })?;
-            println!("{wheel_path}");
+            emit_result(wheel_path, result_file.as_deref())?;
         }
         Pep517Command::WriteSDist {
             sdist_directory,
             manifest_path,
+            result_file,
         } => {
-            let build_options = BuildOptions {
-                output: OutputOptions {
-                    out: Some(sdist_directory),
-                    ..Default::default()
-                },
-                cargo: CargoOptions {
-                    manifest_path,
-                    // Enable all features to ensure all optional path dependencies are packaged
-                    // into source distribution
-                    all_features: true,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let build_context = build_options
-                .into_build_context()
-                .strip(Some(false))
-                .editable(false)
-                .sdist_only(true)
-                .build()?;
-
-            let orchestrator = BuildOrchestrator::new(&build_context);
-            let sdist = orchestrator
-                .build_source_distribution()?
-                .context("Failed to build source distribution, pyproject.toml not found")?;
-            println!("{}", sdist.path.file_name().unwrap().to_str().unwrap());
+            let sdist_path = crate::commands::utils::build_sdist_from_manifest(
+                manifest_path,
+                Some(sdist_directory),
+                // Always package optional path dependencies (see `build_sdist_from_manifest`).
+                true,
+            )?;
+            let filename = sdist_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .with_context(|| {
+                    format!(
+                        "sdist filename is not valid UTF-8: {}",
+                        sdist_path.display()
+                    )
+                })?;
+            emit_result(filename, result_file.as_deref())?;
         }
     };
 

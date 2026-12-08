@@ -270,7 +270,7 @@ fn install_wheel(
             );
         }
         if install_backend.stderr_indicates_problem() {
-            eprintln!(
+            crate::ui::warning!(
                 "⚠️ Warning: {} raised a warning running {:?}:\n{}",
                 install_backend.name(),
                 cmd.get_args().collect::<Vec<_>>(),
@@ -279,7 +279,7 @@ fn install_wheel(
         }
     }
     if let Err(err) = configure_as_editable(build_context, python, venv_dir, install_backend) {
-        eprintln!("⚠️ Warning: failed to set package as editable: {err}");
+        crate::ui::warning!("⚠️ Warning: failed to set package as editable: {err}");
     }
     Ok(())
 }
@@ -320,7 +320,7 @@ fn configure_as_editable(
     venv_dir: &Path,
     install_backend: &InstallBackend,
 ) -> Result<()> {
-    eprintln!("✏️ Setting installed package as editable");
+    crate::ui::status!("✏️ Setting installed package as editable");
     install_backend.check_supports_show_files(python)?;
     let mut cmd = install_backend.make_command(python);
     let cmd = cmd
@@ -383,7 +383,7 @@ pub fn develop(develop_options: DevelopOptions, venv_dir: &Path) -> Result<()> {
         compression,
         generate_stubs,
     } = develop_options;
-    compression.validate();
+    compression.validate()?;
 
     // set profile to release if specified; `--release` and `--profile` are mutually exclusive
     if release {
@@ -533,9 +533,10 @@ pub fn develop(develop_options: DevelopOptions, venv_dir: &Path) -> Result<()> {
                 &wheel.path,
                 install_backend,
             )?;
-            eprintln!(
+            crate::ui::status!(
                 "🛠 Installed {}-{}",
-                build_context.project.metadata24.name, build_context.project.metadata24.version
+                build_context.project.metadata24.name,
+                build_context.project.metadata24.version
             );
         }
     }

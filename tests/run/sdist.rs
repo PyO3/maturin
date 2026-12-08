@@ -620,7 +620,8 @@ fn sdist_explicit_license_file_shared_with_path_dependency() {
     };
     let err = format!("{err:#}");
     assert!(
-        err.contains("was already added from"),
+        err.contains("`project.license-files` entry `LICENSE` would be packaged at")
+            && err.contains("with different content"),
         "unexpected error: {err}"
     );
 }

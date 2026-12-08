@@ -272,16 +272,27 @@ pub(super) fn add_pyproject_metadata(
                     let source = pyproject_dir.join(&license_path);
                     // A path dependency in a parent directory moves the sdist root up to
                     // its crate, which may already have put the same file at this path.
-                    // A file with different content still fails in `add_file`.
-                    if let Some(existing) = writer.target_source(&target)
-                        && fs_err::read(existing)? == fs_err::read(&source)?
-                    {
-                        debug!(
-                            "License file `{}` is already in the sdist from `{}`",
+                    // A file with different content is an error: an explicit license
+                    // must never be silently replaced by another crate's file.
+                    if let Some(existing) = writer.target_source(&target) {
+                        if fs_err::read(existing)? == fs_err::read(&source)? {
+                            debug!(
+                                "License file `{}` is already in the sdist from `{}`",
+                                license_path.display(),
+                                existing.display()
+                            );
+                            continue;
+                        }
+                        bail!(
+                            "`project.license-files` entry `{}` would be packaged at `{}` in the \
+                             source distribution, but `{}` was already added at that path with \
+                             different content. This usually happens when a path dependency in a \
+                             parent directory moves the sdist root up to its crate. Make the two \
+                             files identical or rename the license file.",
                             license_path.display(),
+                            target.display(),
                             existing.display()
                         );
-                        continue;
                     }
                     debug!("Including license file `{}`", license_path.display());
                     writer.add_file(target, source, false)?;

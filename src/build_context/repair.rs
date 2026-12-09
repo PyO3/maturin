@@ -412,13 +412,16 @@ fn stage_file(artifact_path: &Path, staging_dir: &Path) -> Result<(PathBuf, Carg
 /// - **Mirrored** ([`stage_file`] was cross-device): the cargo output
 ///   path already holds the unpatched original, so we only flip the
 ///   state — no I/O needed.
-/// - **Renamed** ([`stage_file`] used `fs::rename`): the cargo output
-///   path is empty; reflink/copy the still-clean staged artifact back
-///   to it before the repairer rewrites bytes in place. This is one
-///   reflink (O(1) on apfs/btrfs/xfs/refs, a real copy on ext4) per
-///   patched artifact, scoped only to artifacts that genuinely need
-///   patching — multi-bin projects where some bins are unpatched still
-///   pay only the rename-back for those bins.
+/// - **Renamed** ([`stage_file`] used `fs::rename`): rename the staged
+///   artifact back to the cargo output path first, restoring the
+///   original inode. Cargo hard-links a cdylib's `deps/` copy (and a
+///   binary's hash-suffixed `deps/` copy) to the uplifted artifact, so
+///   any such twin keeps clean bytes automatically, no matter where
+///   cargo keeps its build copy (#3359). Then reflink/copy the restored
+///   original to the staging path — the repairer patches that unlinked
+///   copy in place. This is one rename plus one reflink (O(1) on
+///   apfs/btrfs/xfs/refs, a real copy on ext4) per patched artifact,
+///   scoped only to artifacts that genuinely need patching.
 /// - **NotStaged** / **Patched**: no-op. `NotStaged` shouldn't happen on
 ///   an audited artifact (we always stage before auditing) but we
 ///   degrade gracefully; `Patched` means a previous call already did
@@ -431,27 +434,25 @@ fn copy_back_cargo_outputs(audited: &mut [AuditedArtifact], will_patch: &[bool])
         match &aa.artifact.staging {
             CargoOutputState::Renamed { cargo_output } => {
                 let cargo_output = cargo_output.clone();
-                if cargo_output.exists()
-                    && same_file::is_same_file(&aa.artifact.path, &cargo_output).unwrap_or(false)
-                {
-                    fs::remove_file(&cargo_output).with_context(|| {
-                        format!(
-                            "Failed to unlink hardlinked cargo output {} before restoring it from {}",
-                            cargo_output.display(),
-                            aa.artifact.path.display(),
-                        )
-                    })?;
-                }
-                reflink_or_copy(&aa.artifact.path, &cargo_output).with_context(|| {
+                // Put cargo's original inode back before patching. Hard-linked
+                // twins cargo created (`deps/` copies) stay attached to it.
+                let _ = fs::remove_file(&cargo_output);
+                fs::rename(&aa.artifact.path, &cargo_output).with_context(|| {
                     format!(
-                        "Failed to restore unpatched cargo output {} from staged artifact {}",
+                        "Failed to restore original cargo output {} from staged artifact {}",
+                        cargo_output.display(),
+                        aa.artifact.path.display(),
+                    )
+                })?;
+                reflink_or_copy(&cargo_output, &aa.artifact.path).with_context(|| {
+                    format!(
+                        "Failed to create repair copy of cargo output {} at {}",
                         cargo_output.display(),
                         aa.artifact.path.display(),
                     )
                 })?;
                 tracing::debug!(
-                    "copy_back_cargo_outputs: copied unpatched {} -> {}",
-                    aa.artifact.path.display(),
+                    "copy_back_cargo_outputs: restored cargo output {} and staged a clean copy for patching",
                     cargo_output.display()
                 );
                 aa.artifact.staging = CargoOutputState::Patched;
@@ -663,5 +664,59 @@ mod tests {
             audited[0].artifact.staging,
             CargoOutputState::Patched
         ));
+    }
+
+    fn assert_deps_twin_restored(file_name: &str, deps_name: &str) {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let profile_dir = temp_dir.path().join("target/release");
+        let deps_dir = profile_dir.join("deps");
+        let staging_dir = temp_dir.path().join("target/maturin");
+        fs::create_dir_all(&deps_dir).unwrap();
+        fs::create_dir_all(&staging_dir).unwrap();
+
+        let cargo_output = profile_dir.join(file_name);
+        let deps_output = deps_dir.join(deps_name);
+        fs::write(&cargo_output, b"not empty").unwrap();
+        fs::hard_link(&cargo_output, &deps_output).unwrap();
+
+        let (staged_output, staging) = stage_file(&cargo_output, &staging_dir).unwrap();
+        assert!(same_file::is_same_file(&staged_output, &deps_output).unwrap());
+
+        let mut audited = [AuditedArtifact {
+            artifact: BuildArtifact {
+                path: staged_output.clone(),
+                import_lib_path: None,
+                debuginfo_path: None,
+                linked_paths: Vec::new(),
+                thin_artifacts: Vec::new(),
+                staging,
+            },
+            external_libs: Vec::new(),
+            arch_requirements: HashMap::new(),
+        }];
+
+        copy_back_cargo_outputs(&mut audited, &[true]).unwrap();
+
+        assert_eq!(fs::read(&cargo_output).unwrap(), b"not empty");
+        assert_eq!(fs::read(&deps_output).unwrap(), b"not empty");
+        assert!(same_file::is_same_file(&cargo_output, &deps_output).unwrap());
+        assert!(!same_file::is_same_file(&staged_output, &cargo_output).unwrap());
+        assert!(!same_file::is_same_file(&staged_output, &deps_output).unwrap());
+
+        // The repairer patches the staged copy in place; cargo's output and
+        // its hard-linked twin must keep the original bytes.
+        fs::write(&staged_output, b"patched").unwrap();
+        assert_eq!(fs::read(&cargo_output).unwrap(), b"not empty");
+        assert_eq!(fs::read(&deps_output).unwrap(), b"not empty");
+    }
+
+    #[test]
+    fn copy_back_cargo_outputs_restores_hardlinked_deps_twin() {
+        assert_deps_twin_restored("libdemo.so", "libdemo.so");
+    }
+
+    #[test]
+    fn copy_back_cargo_outputs_restores_hashed_deps_twin_for_binaries() {
+        assert_deps_twin_restored("mybin", "mybin-63f52015c8769f71");
     }
 }

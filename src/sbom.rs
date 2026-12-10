@@ -44,6 +44,9 @@ impl SbomData {
                 ..CyclonedxConfig::empty_config()
             };
             let metadata = context.project.cargo_metadata.as_ref().clone();
+            // Captured before `create_sboms` consumes the metadata; used to
+            // strip the absolute workspace path from generated SBOMs below.
+            let workspace_root = metadata.workspace_root.clone();
             let sboms = SbomGenerator::create_sboms(metadata, &config)
                 .map_err(|e| anyhow!("Failed to generate Rust SBOM: {}", e))?;
 
@@ -59,6 +62,12 @@ impl SbomData {
                 sbom.bom
                     .output_as_json(&mut buf, SpecVersion::V1_5)
                     .map_err(|e| anyhow!("Failed to serialize SBOM: {}", e))?;
+                // cargo-cyclonedx derives `bom-ref`/`ref` ids from Cargo
+                // package IDs, which embed the absolute workspace path
+                // (`path+file:///<workspace>#crate@version`). Strip the
+                // workspace-root prefix so the SBOM — and therefore the
+                // wheel — does not depend on the build directory.
+                let buf = strip_workspace_root_from_sbom(&buf, workspace_root.as_std_path());
                 rust_sboms.push((sbom.package_name, buf));
             }
 
@@ -155,6 +164,69 @@ pub(crate) fn resolve_sbom_include(path: &Path, project_root: &Path) -> Result<P
     Ok(resolved_path)
 }
 
+/// Strip the absolute `workspace_root` prefix from `path+file:///` ids in a
+/// serialized CycloneDX SBOM.
+///
+/// cargo-cyclonedx builds `bom-ref`/`ref` identifiers from Cargo package IDs,
+/// which for workspace members embed the absolute filesystem path, e.g.
+/// `path+file:///home/ci/build/myproj/crates/app#app@1.0.0`. That makes the
+/// SBOM — and the wheel containing it — differ between build directories
+/// and leaks the build machine's path into published wheels.
+///
+/// Replacing `path+file:///<workspace_root>` with `path+file://` plus the
+/// workspace-relative remainder (`.` for the workspace root itself) keeps
+/// sub-paths distinguishable for workspace members while making the output
+/// reproducible from any build directory. The replacement is purely textual
+/// on the serialized JSON so the output is otherwise byte-identical.
+///
+/// A path-component boundary is required after the root (end of the id
+/// segment, `/`, `#` or whitespace), so a root of `/tmp/repro/a` never
+/// matches `/tmp/repro/ab`. Windows roots (`C:\\...`) are matched against
+/// their forward-slash URL form (`C:/...`).
+fn strip_workspace_root_from_sbom(json: &[u8], workspace_root: &Path) -> Vec<u8> {
+    // Skip the empty root component produced by a leading `/` on Unix.
+    let root_str = workspace_root.to_string_lossy().replace('\\', "/");
+    let root_str = root_str.trim_end_matches('/').trim_start_matches('/');
+    if root_str.is_empty() {
+        return json.to_vec();
+    }
+    // `path+file:///<root>` as it appears in the serialized JSON.
+    let needle = format!("path+file:///{root_str}");
+    let needle = needle.as_bytes();
+    if json.windows(needle.len()).all(|w| w != needle) {
+        return json.to_vec();
+    }
+    let mut out = Vec::with_capacity(json.len());
+    let mut i = 0;
+    while i < json.len() {
+        if json[i..].starts_with(needle) {
+            let after = i + needle.len();
+            let boundary_ok = after >= json.len()
+                || matches!(
+                    json[after],
+                    b'/' | b'#' | b' ' | b'"' | b'\\' | b'\t' | b'\n'
+                );
+            if boundary_ok {
+                out.extend_from_slice(b"path+file://");
+                // At the workspace root itself, keep an explicit `.` segment
+                // (mirroring cargo-cyclonedx's relative `file://.` purls);
+                // below the root, drop the leading `/` of the remainder.
+                match json.get(after) {
+                    Some(b'/') => i = after + 1,
+                    _ => {
+                        out.push(b'.');
+                        i = after;
+                    }
+                }
+                continue;
+            }
+        }
+        out.push(json[i]);
+        i += 1;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,5 +285,63 @@ mod tests {
                 .to_string()
                 .contains("Failed to canonicalize")
         );
+    }
+
+    #[test]
+    fn test_strip_workspace_root_from_bom_refs() {
+        let root = Path::new("/tmp/repro/a");
+        let json = br#"{
+  "bom-ref": "path+file:///tmp/repro/a#hello-sbom@0.1.0",
+  "components": [
+    { "bom-ref": "path+file:///tmp/repro/a#hello-sbom@0.1.0 bin-target-0" }
+  ],
+  "ref": "path+file:///tmp/repro/a#hello-sbom@0.1.0"
+}"#;
+        let out = strip_workspace_root_from_sbom(json, root);
+        let expected = br#"{
+  "bom-ref": "path+file://.#hello-sbom@0.1.0",
+  "components": [
+    { "bom-ref": "path+file://.#hello-sbom@0.1.0 bin-target-0" }
+  ],
+  "ref": "path+file://.#hello-sbom@0.1.0"
+}"#;
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn test_strip_workspace_root_keeps_subpath_reproducible() {
+        // Workspace member in a subdirectory: stripping the workspace root
+        // leaves the same relative subpath from any build directory.
+        let root = Path::new("/home/ci/work/myproj");
+        let json = br#"{"bom-ref": "path+file:///home/ci/work/myproj/crates/app#app@1.0.0"}"#;
+        let out = strip_workspace_root_from_sbom(json, root);
+        assert_eq!(out, br#"{"bom-ref": "path+file://crates/app#app@1.0.0"}"#);
+        // Same crate built at a different absolute location yields identical output.
+        let other_root = Path::new("/tmp/other");
+        let other_json = br#"{"bom-ref": "path+file:///tmp/other/crates/app#app@1.0.0"}"#;
+        assert_eq!(strip_workspace_root_from_sbom(other_json, other_root), out);
+    }
+
+    #[test]
+    fn test_strip_workspace_root_noop_without_match() {
+        let root = Path::new("/tmp/repro/a");
+        let json = br#"{"bom-ref": "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.0", "purl": "pkg:cargo/hello-sbom@0.1.0?download_url=file://.#src/main.rs", "bom-ref2": "path+file:///tmp/other#x@1.0"}"#;
+        assert_eq!(strip_workspace_root_from_sbom(json, root), json.to_vec());
+    }
+
+    #[test]
+    fn test_strip_workspace_root_boundary_safe() {
+        // `/tmp/repro/ab` must not be stripped by root `/tmp/repro/a`.
+        let root = Path::new("/tmp/repro/a");
+        let json = br#"{"bom-ref": "path+file:///tmp/repro/ab#x@1.0"}"#;
+        assert_eq!(strip_workspace_root_from_sbom(json, root), json.to_vec());
+    }
+
+    #[test]
+    fn test_strip_workspace_root_windows_style() {
+        let root = Path::new(r"C:\Users\ci\work\proj");
+        let json = br#"{"bom-ref": "path+file:///C:/Users/ci/work/proj#app@1.0.0"}"#;
+        let out = strip_workspace_root_from_sbom(json, root);
+        assert_eq!(out, br#"{"bom-ref": "path+file://.#app@1.0.0"}"#);
     }
 }

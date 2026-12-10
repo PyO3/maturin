@@ -1,7 +1,16 @@
 //! Built Rust artifact descriptors shared between compilation, wheel repair,
 //! and binding generation.
 
+use cargo_metadata::CrateType;
 use std::path::PathBuf;
+
+/// Crate types excluding `bin`, `cdylib`, and `proc-macro`.
+pub(crate) const LIB_CRATE_TYPES: [CrateType; 4] = [
+    CrateType::Lib,
+    CrateType::DyLib,
+    CrateType::RLib,
+    CrateType::StaticLib,
+];
 
 /// A single-architecture thin binary artifact for universal2 builds.
 ///

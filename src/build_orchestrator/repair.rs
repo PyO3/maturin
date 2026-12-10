@@ -547,7 +547,6 @@ fn reflink_with_permissions(from: &Path, to: &Path) -> std::io::Result<()> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::compile::BuildArtifact;
     use std::collections::HashMap;
 
     #[test]

@@ -740,11 +740,6 @@ impl Target {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_cross_compiling_for_test(&mut self, value: bool) {
-        self.cross_compiling = value;
-    }
-
-    #[cfg(test)]
     pub(crate) fn set_cross_compiling(&mut self, cross_compiling: bool) {
         self.cross_compiling = cross_compiling;
     }

@@ -35,23 +35,16 @@ pub fn publish(
         sdist_pyproject_path = None;
     }
 
-    let mut build_context = build
+    let build_context = build
         .into_build_context()
         .strip(Some(!no_strip))
         .editable(false)
         .pyproject_toml_path(sdist_pyproject_path)
         .pgo(pgo)
+        .default_profile("release")
         .build()?;
 
-    // ensure profile always set when publishing
-    // (respect pyproject.toml if set)
-    // don't need to check `debug` here, set above to take precedence if set
-    let profile = build_context
-        .project
-        .cargo_options
-        .profile
-        .get_or_insert_with(|| "release".to_string());
-    if profile == "dev" {
+    if build_context.project.cargo_options.profile.as_deref() == Some("dev") {
         eprintln!("⚠️  Warning: You're publishing debug wheels");
     }
 

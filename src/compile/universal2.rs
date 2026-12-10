@@ -8,7 +8,6 @@ use cargo_metadata::CrateType;
 use fat_macho::FatWriter;
 use fs_err as fs;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 
 /// Build an universal2 wheel for macos which contains both an x86 and an aarch64 binary
 pub(super) fn compile_universal2(

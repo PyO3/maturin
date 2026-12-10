@@ -178,8 +178,7 @@ fn extract_platform_tags_from_wheel_filename(filename: &str) -> Result<Vec<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::build_options::TargetTriple;
-    use crate::target::Target;
+    use crate::target::{Target, TargetTriple};
 
     #[test]
     fn test_platform_tag_validation() {

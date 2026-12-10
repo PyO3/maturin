@@ -899,7 +899,7 @@ mod tests {
 
     fn target_with_cross(triple: &str, cross_compiling: bool) -> Target {
         let mut target = Target::from_resolved_target_triple(triple).unwrap();
-        target.set_cross_compiling_for_test(cross_compiling);
+        target.set_cross_compiling(cross_compiling);
         target
     }
 

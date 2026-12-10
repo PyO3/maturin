@@ -282,7 +282,7 @@ fn python_macosx_target_version(version: (u16, u16)) -> (u16, u16) {
 
 /// Query `rustc` for its default macOS deployment target for the given target triple.
 ///
-/// This is also used by `compile.rs` to set `MACOSX_DEPLOYMENT_TARGET` for
+/// This is also used by `compile::pyo3_env` to set `MACOSX_DEPLOYMENT_TARGET` for
 /// the cargo build, so it has `pub(crate)` visibility.
 pub(crate) fn rustc_macosx_target_version(target: &str) -> (u16, u16) {
     use std::collections::HashMap;

@@ -77,14 +77,13 @@ fn resolve_pyproject_metadata_file(
                 source.display()
             )
         })?;
-        let canonical_allowed_root = dunce::canonicalize(allowed_metadata_root).with_context(
-            || {
+        let canonical_allowed_root =
+            dunce::canonicalize(allowed_metadata_root).with_context(|| {
                 format!(
                     "Failed to resolve allowed metadata root `{}`",
                     allowed_metadata_root.display()
                 )
-            },
-        )?;
+            })?;
         if !canonical_source.starts_with(&canonical_allowed_root) {
             bail!(
                 "`{field}` path `{}` resolves outside allowed metadata root `{}`",

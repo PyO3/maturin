@@ -3,11 +3,11 @@ mod linker;
 mod pyo3_env;
 mod universal2;
 
-pub use crate::artifact::{BuildArtifact, CargoOutputState};
 pub use inspect::warn_missing_py_init;
 
 use crate::BuildContext;
 use crate::PythonInterpreter;
+use crate::artifact::{BuildArtifact, CargoOutputState, LIB_CRATE_TYPES};
 use crate::pgo::PgoPhase;
 #[cfg(feature = "zig")]
 use crate::target::PlatformTag;
@@ -27,14 +27,6 @@ use std::process::{Command, Stdio};
 use std::str;
 use tracing::{debug, trace};
 use universal2::compile_universal2;
-
-/// crate types excluding `bin`, `cdylib` and `proc-macro`
-pub(crate) const LIB_CRATE_TYPES: [CrateType; 4] = [
-    CrateType::Lib,
-    CrateType::DyLib,
-    CrateType::RLib,
-    CrateType::StaticLib,
-];
 
 const MISSING_CDYLIB_HINT: &str =
     "Did you miss crate-type = [\"cdylib\"] in the lib section of your Cargo.toml?";

@@ -413,12 +413,15 @@ impl BridgeModel {
     /// minimum version. Version‑specific fallback builds (e.g. Python 3.10 when
     /// abi3 targets ≥ 3.11) return `false` so that `Py_LIMITED_API` is not
     /// defined and interpreter‑specific linker names are used.
-    pub fn is_stable_abi_for_interpreter<I: InterpreterAbiInfo>(&self, interpreter: &I) -> bool {
+    pub fn is_stable_abi_for_interpreter<I: InterpreterAbiInfo + ?Sized>(
+        &self,
+        interpreter: &I,
+    ) -> bool {
         self.stable_abi_for_interpreter(interpreter).is_some()
     }
 
     /// Return the stable ABI kind this bridge can use for a specific interpreter.
-    pub fn stable_abi_for_interpreter<I: InterpreterAbiInfo>(
+    pub fn stable_abi_for_interpreter<I: InterpreterAbiInfo + ?Sized>(
         &self,
         interpreter: &I,
     ) -> Option<StableAbi> {
@@ -428,7 +431,8 @@ impl BridgeModel {
                     .version
                     .min_version()
                     .is_none_or(|(major, minor)| {
-                        (interpreter.major() as u8, interpreter.minor() as u8) >= (major, minor)
+                        (interpreter.major(), interpreter.minor())
+                            >= (usize::from(major), usize::from(minor))
                     })
         })
     }

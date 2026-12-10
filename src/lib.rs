@@ -19,8 +19,8 @@
 //! - sbom: Generates a CycloneDX software bill of materials for the built wheel.
 //!
 //! - auditwheel: Enables dependency auditing and wheel repair for macOS (install-name/rpath
-//!   rewriting) and Windows (PE import patching and DLL bundling); Linux auditing and
-//!   patchelf-based repair work without it. Includes pure-Rust ad-hoc code signing for macOS
+//!   rewriting); Linux auditing/patchelf repair and Windows PE import patching/DLL bundling
+//!   work without it. Includes pure-Rust ad-hoc code signing for macOS
 //!   wheels when cross-compiling from a non-macOS host (native builds use Apple's codesign).
 //!
 //! - scaffolding: Enables the `maturin new`/`init`/`generate-ci` project scaffolding commands.

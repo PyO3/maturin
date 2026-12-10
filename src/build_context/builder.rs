@@ -27,7 +27,8 @@ impl BuildOptions {
     /// Start building a [`BuildContext`] from these options.
     ///
     /// Returns a [`BuildContextBuilder`] with fluent setters for build-mode
-    /// flags (`strip`, `editable`, `sdist_only`, `pyproject_toml_path`, `pgo`)
+    /// flags (`strip`, `editable`, `sdist_only`, `pyproject_toml_path`, `pgo`,
+    /// `pre_existing_metadata_dir`, `default_profile`)
     /// before calling [`.build()`](BuildContextBuilder::build).
     pub fn into_build_context(self) -> BuildContextBuilder {
         BuildContextBuilder::new(self)
@@ -618,14 +619,6 @@ fn resolve_platform_tags(
     })
 }
 
-/// Crate types excluding `bin`, `cdylib`, and `proc-macro`.
-pub(crate) const LIB_CRATE_TYPES: [CrateType; 4] = [
-    CrateType::Lib,
-    CrateType::DyLib,
-    CrateType::RLib,
-    CrateType::StaticLib,
-];
-
 /// Filter cargo targets based on bridge model and optional `[tool.maturin] targets` configuration.
 fn filter_cargo_targets(
     cargo_metadata: &cargo_metadata::Metadata,
@@ -667,7 +660,7 @@ fn filter_cargo_targets(
             target
                 .crate_types
                 .iter()
-                .any(|crate_type| LIB_CRATE_TYPES.contains(crate_type))
+                .any(|crate_type| crate::artifact::LIB_CRATE_TYPES.contains(crate_type))
         });
         if let Some(target) = lib_target {
             targets.push(target.clone());

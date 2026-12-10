@@ -142,7 +142,7 @@ impl AuditResult {
 /// upcoming `patch` call will modify in place. The build pipeline uses
 /// that prediction to keep a clean, unpatched copy at every artifact's
 /// cargo output path (see `copy_back_cargo_outputs` in
-/// `build_context/repair.rs` and #2969 / #3111).
+/// `build_orchestrator/repair.rs` and #2969 / #3111).
 #[derive(Debug)]
 pub enum PatchKind<'a> {
     /// Wheel-build patching after `prepare_grafted_libs` has staged the

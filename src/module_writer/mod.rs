@@ -192,13 +192,6 @@ pub fn write_python_part(
         .ancestors()
         .any(|dir| dir.join(".git").exists());
     for package_root in &python_packages {
-        let mut builder = WalkBuilder::new(package_root);
-        builder
-            .hidden(false)
-            .parents(false)
-            .git_global(false)
-            .git_exclude(false)
-            .filter_entry(skip_build_dirs(target_dir, &python_packages));
         let mut ignore_dirs = Vec::new();
         if let Ok(rel) = package_root.strip_prefix(&project_layout.project_root) {
             let mut cur = project_layout.project_root.clone();
@@ -211,21 +204,62 @@ pub fn write_python_part(
                     }
                 }
             }
-        } else {
-            ignore_dirs.push(project_layout.project_root.clone());
         }
+        // Build per-directory `Gitignore` matchers anchored at each ancestor dir
+        // between `project_root` and `package_root.parent()` so anchored patterns
+        // like `pkg/sub` in `project_root/.gitignore` resolve relative to `project_root`
+        // rather than `package_root` (unlike `WalkBuilder::add_ignore`).
+        let mut ancestor_ignores = Vec::new();
         for dir in ignore_dirs {
-            let ignore_file = dir.join(".ignore");
-            if ignore_file.is_file() {
-                builder.add_ignore(&ignore_file);
-            }
+            let mut gb = ignore::gitignore::GitignoreBuilder::new(&dir);
+            let mut added = false;
             if in_git_repo {
                 let gitignore = dir.join(".gitignore");
                 if gitignore.is_file() {
-                    builder.add_ignore(&gitignore);
+                    if let Some(err) = gb.add(&gitignore) {
+                        debug!("Ignoring error in {}: {err}", gitignore.display());
+                    }
+                    added = true;
+                }
+            }
+            let ignore_file = dir.join(".ignore");
+            if ignore_file.is_file() {
+                if let Some(err) = gb.add(&ignore_file) {
+                    debug!("Ignoring error in {}: {err}", ignore_file.display());
+                }
+                added = true;
+            }
+            if added {
+                match gb.build() {
+                    Ok(gi) => ancestor_ignores.push(gi),
+                    Err(err) => debug!(
+                        "Failed to build ignore matcher for {}: {err}",
+                        dir.display()
+                    ),
                 }
             }
         }
+        let skip_build = skip_build_dirs(target_dir, &python_packages);
+        let mut builder = WalkBuilder::new(package_root);
+        builder
+            .hidden(false)
+            .parents(false)
+            .git_global(false)
+            .git_exclude(false)
+            .filter_entry(move |entry| {
+                if !skip_build(entry) {
+                    return false;
+                }
+                let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+                for gi in ancestor_ignores.iter().rev() {
+                    match gi.matched_path_or_any_parents(entry.path(), is_dir) {
+                        ignore::Match::Ignore(_) => return false,
+                        ignore::Match::Whitelist(_) => return true,
+                        ignore::Match::None => {}
+                    }
+                }
+                true
+            });
         for entry in builder.build() {
             let absolute = entry?.into_path();
             if absolute.is_dir() {
@@ -829,6 +863,76 @@ Tag: cp315-abi3t-manylinux_2_17_x86_64
         assert!(wheel.by_name(&record_name).is_ok());
 
         tmp_dir.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_write_python_part_respects_project_gitignore_not_ancestor() -> Result<()> {
+        use super::{ProjectLayout, write_python_part};
+        use ignore::overrides::Override;
+        use pep440_rs::Version;
+        use tempfile::TempDir;
+        use zip::ZipArchive;
+        use zip::write::SimpleFileOptions;
+
+        let outer = TempDir::new()?;
+        // Simulate a monorepo `.git` + `.gitignore` ignoring `vendor/` above `project_root`.
+        fs::create_dir_all(outer.path().join(".git"))?;
+        fs::write(outer.path().join(".gitignore"), "vendor/\n")?;
+
+        let project_root = outer.path().join("vendor").join("my-pkg");
+        let pkg_dir = project_root.join("my_pkg");
+        let generated_dir = pkg_dir.join("my_pkg");
+        fs::create_dir_all(&generated_dir)?;
+        // Anchored pattern relative to `project_root` (mirrors cffi-mixed / uniffi-mixed).
+        fs::write(project_root.join(".gitignore"), "my_pkg/my_pkg\n")?;
+        fs::write(pkg_dir.join("__init__.py"), "# kept\n")?;
+        fs::write(
+            generated_dir.join("math.py"),
+            "# ignored generated binding\n",
+        )?;
+
+        let layout = ProjectLayout {
+            python_module: Some(pkg_dir),
+            python_packages: Vec::new(),
+            rust_module: std::path::PathBuf::from("my_pkg"),
+            extension_name: "my_pkg".to_string(),
+            data: None,
+            project_root: project_root.clone(),
+            python_dir: project_root.clone(),
+        };
+        let metadata = Metadata24::new("my-pkg".to_string(), Version::new([0, 1, 0]));
+        let wheel_dir = outer.path().join("dist");
+        fs::create_dir_all(&wheel_dir)?;
+        let target_dir = project_root.join("target");
+
+        let wheel_writer = WheelWriter::new(
+            "py3-none-any",
+            &wheel_dir,
+            &metadata,
+            SimpleFileOptions::default(),
+        )?;
+        let mut writer = VirtualWriter::new(wheel_writer, Override::empty());
+        write_python_part(&mut writer, &layout, None, &target_dir)?;
+        let wheel_path = writer.finish(
+            &metadata,
+            &project_root,
+            &[WheelTag::new(
+                ["py3".to_string()],
+                ["none".to_string()],
+                ["any".to_string()],
+            )],
+        )?;
+
+        let mut wheel = ZipArchive::new(fs::File::open(&wheel_path)?)?;
+        assert!(
+            wheel.by_name("my_pkg/__init__.py").is_ok(),
+            "ancestor `.gitignore` above project_root must not exclude Python sources"
+        );
+        assert!(
+            wheel.by_name("my_pkg/my_pkg/math.py").is_err(),
+            "anchored `my_pkg/my_pkg` in project_root/.gitignore must exclude generated dir"
+        );
         Ok(())
     }
 }

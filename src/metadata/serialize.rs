@@ -35,6 +35,16 @@ impl Metadata24 {
         add_vec("Requires-External", &self.requires_external);
         add_vec("Provides-Extra", &self.provides_extra);
 
+        if let Some(names) = &self.import_names {
+            if names.is_empty() {
+                // A single empty header declares a distribution with no import names.
+                add_vec("Import-Name", &[String::new()]);
+            } else {
+                add_vec("Import-Name", names);
+            }
+        }
+        add_vec("Import-Namespace", &self.import_namespaces);
+
         let license_files: Vec<String> = self
             .license_files
             .iter()

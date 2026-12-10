@@ -9,6 +9,30 @@ use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use tracing::debug;
 
+/// Return the dotted name without its optional PEP 794 privacy marker.
+fn import_name(entry: &str) -> Result<&str> {
+    static IDENTIFIER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\A[_\p{XID_Start}]\p{XID_Continue}*\z").unwrap()
+    });
+    let name = match entry.split_once(';') {
+        Some((name, marker)) if marker.trim_start() == "private" => name.trim_end(),
+        Some(_) => bail!("invalid privacy marker in import name '{entry}'"),
+        None => entry,
+    };
+    for part in name.split('.') {
+        const KEYWORDS: &[&str] = &[
+            "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class",
+            "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global",
+            "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise",
+            "return", "try", "while", "with", "yield",
+        ];
+        if !IDENTIFIER.is_match(part) || KEYWORDS.contains(&part) {
+            bail!("'{part}' is not a valid Python import name in '{entry}'");
+        }
+    }
+    Ok(name)
+}
+
 /// Guess a Description-Content-Type based on the file extension,
 /// defaulting to plaintext if extension is unknown or empty.
 ///
@@ -138,6 +162,7 @@ impl Metadata24 {
             self.merge_readme(pyproject_dir, allowed_metadata_root, project)?;
             self.merge_license(pyproject_dir, allowed_metadata_root, project)?;
             self.merge_people(project);
+            self.merge_import_names(project, &dynamic)?;
 
             if let Some(description) = &project.description {
                 self.summary = Some(single_line_summary(description));
@@ -163,6 +188,41 @@ impl Metadata24 {
         }
 
         self.normalize_license_paths(pyproject_dir)?;
+        Ok(())
+    }
+
+    fn merge_import_names(
+        &mut self,
+        project: &pyproject_toml::Project,
+        dynamic: &HashSet<&str>,
+    ) -> Result<()> {
+        if dynamic.contains("import-names") || dynamic.contains("import-namespaces") {
+            bail!("maturin does not infer dynamic import names or namespaces");
+        }
+        let names = project.import_names.as_deref();
+        let namespaces = project.import_namespaces.as_deref();
+        if namespaces == Some(&[]) {
+            bail!("project.import-namespaces must not be empty");
+        }
+        let mut exclusive = HashSet::new();
+        for entry in names.unwrap_or_default() {
+            exclusive.insert(import_name(entry)?);
+        }
+        for entry in namespaces.unwrap_or_default() {
+            let name = import_name(entry)?;
+            if exclusive.contains(name) {
+                bail!("'{name}' occurs in both project.import-names and project.import-namespaces");
+            }
+        }
+
+        self.metadata_version = if names.is_some() || namespaces.is_some() {
+            "2.5"
+        } else {
+            "2.4"
+        }
+        .into();
+        self.import_names.clone_from(&project.import_names);
+        self.import_namespaces = namespaces.unwrap_or_default().to_vec();
         Ok(())
     }
 

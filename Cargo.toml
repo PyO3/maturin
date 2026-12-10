@@ -73,7 +73,8 @@ rustc_version = "0.4.0"
 semver = "1.0.22"
 target-lexicon = "0.13.3"
 indexmap = "2.2.3"
-pyproject-toml = { version = "0.13.5", features = ["pep639-glob"] }
+# Draft dependency until the PEP 794 fields in PyO3/pyproject-toml-rs#57 are released.
+pyproject-toml = { version = "0.13.7", git = "https://github.com/PyO3/pyproject-toml-rs", rev = "eaea4549fcab84abfbf874076ae18a5aa38f82d0", features = ["pep639-glob"] }
 pyo3-introspection = "0.30"
 python-pkginfo = "0.7.0"
 textwrap = "0.16.1"

@@ -2353,8 +2353,7 @@ dependencies = [
 [[package]]
 name = "pyproject-toml"
 version = "0.13.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6d755483ad14b49e76713b52285235461a5b4f73f17612353e11a5de36a5fd2"
+source = "git+https://github.com/PyO3/pyproject-toml-rs?rev=eaea4549fcab84abfbf874076ae18a5aa38f82d0#eaea4549fcab84abfbf874076ae18a5aa38f82d0"
 dependencies = [
  "glob",
  "indexmap",

@@ -10,6 +10,56 @@ use indoc::indoc;
 use pretty_assertions::assert_eq;
 use tempfile::TempDir;
 
+#[test]
+fn test_import_name_metadata() {
+    let merge = |fields: &str| -> Result<Metadata24> {
+        let pyproject: PyProjectToml = toml::from_str(&format!(
+            "[build-system]\nrequires = ['maturin']\n[project]\nname = 'demo'\ndynamic = ['version']\n{fields}"
+        ))?;
+        let mut metadata = Metadata24::new("demo".into(), Version::from_str("1.0")?);
+        metadata.merge_pyproject_toml(".", &pyproject)?;
+        Ok(metadata)
+    };
+
+    let missing = merge("").unwrap();
+    assert_eq!(missing.metadata_version, "2.4");
+    assert!(!missing.to_file_contents().unwrap().contains("Import-Name"));
+
+    let empty = merge("import-names = []").unwrap();
+    assert_eq!(empty.metadata_version, "2.5");
+    assert!(
+        empty
+            .to_file_contents()
+            .unwrap()
+            .contains("Import-Name: \n")
+    );
+
+    let declared = merge(
+        r#"import-names = ["acme.widgets", "_工具 ; private"]
+import-namespaces = ["acme"]"#,
+    )
+    .unwrap();
+    let fields = declared.to_file_contents().unwrap();
+    assert!(fields.contains("Metadata-Version: 2.5\n"));
+    assert!(fields.contains("Import-Name: acme.widgets\nImport-Name: _工具 ; private\n"));
+    assert!(fields.contains("Import-Namespace: acme\n"));
+
+    let shared = merge("import-namespaces = ['acme']").unwrap();
+    assert_eq!(shared.metadata_version, "2.5");
+    assert!(!shared.to_file_contents().unwrap().contains("Import-Name:"));
+
+    for invalid in [
+        "import-namespaces = []",
+        "import-names = ['']",
+        "import-names = ['acme ; private']\nimport-namespaces = ['acme']",
+        "import-names = ['a..b']",
+        "import-names = ['for']",
+        "import-namespaces = ['acme ; maybe']",
+    ] {
+        assert!(merge(invalid).is_err(), "{invalid}");
+    }
+}
+
 fn assert_metadata_from_cargo_toml(readme: &str, cargo_toml: &str, expected: Expect) -> Metadata24 {
     let crate_dir = tempfile::tempdir().unwrap();
     let crate_path = crate_dir.path();

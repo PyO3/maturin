@@ -680,19 +680,28 @@ fn from_metadata_message(
         Some(message.platform.to_lowercase().replace(['-', '.'], "_"))
     };
 
-    // The pointer width reported by the interpreter describes the host it runs on.
-    // When cross compiling (e.g. a host Python used with cross sysconfigdata for
-    // armv7, or for wasm32-unknown-emscripten), use the target's pointer width
-    // instead, otherwise PyO3 rejects the 32-bit target as mismatching a 64-bit
-    // interpreter.
+    // The pointer width reported by the interpreter describes the host it runs
+    // on, so it is only meaningful for native builds. There, a mismatch (e.g. a
+    // 32-bit Python with a 64-bit Rust target) can never produce a loadable
+    // extension, so skip the interpreter like the Windows arch check above.
+    // When cross compiling (a host Python with cross sysconfigdata for armv7,
+    // or for wasm32-unknown-emscripten) the host width is irrelevant. Either
+    // way the stored width is the target's, which is what the generated PyO3
+    // config describes.
     let is_cross = target.cross_compiling() || target.target_triple() != target.host_triple();
-    let pointer_width = message.pointer_width.map(|width| {
-        if is_cross {
-            target.pointer_width()
-        } else {
-            width
-        }
-    });
+    if !is_cross
+        && let Some(width) = message.pointer_width
+        && width != target.pointer_width()
+    {
+        eprintln!(
+            "👽 '{}' is a {width}-bit interpreter, while the Rust target '{triple}' is {target_width}-bit. Skipping.",
+            executable.display(),
+            triple = target.target_triple(),
+            target_width = target.pointer_width(),
+        );
+        return Ok(None);
+    }
+    let pointer_width = message.pointer_width.map(|_| target.pointer_width());
 
     debug!(
         "Found {} interpreter at {}",
@@ -1282,7 +1291,7 @@ mod tests {
     }
 
     #[test]
-    fn test_discovery_pointer_width_uses_target_when_cross_compiling() {
+    fn test_discovery_pointer_width_follows_target() {
         let message = |platform: &str, system: &str| InterpreterMetadataMessage {
             major: 3,
             minor: 13,
@@ -1317,21 +1326,34 @@ mod tests {
             assert_eq!(interpreter.config.pointer_width, Some(32), "{triple}");
         }
 
-        // Native builds keep the interpreter's own pointer width so PyO3 can
-        // catch a genuine mismatch.
+        // Native builds trust the interpreter's width, so a genuine mismatch
+        // (e.g. a 32-bit Python for a 64-bit host target) skips the interpreter
+        // instead of failing later inside pyo3's build script.
         let mut target = Target::from_target_triple(None).unwrap();
         target.set_cross_compiling(false);
         let host_system = match std::env::consts::OS {
             "macos" => "darwin",
             os => os,
         };
-        let mut msg = message("linux-x86_64", host_system);
-        msg.pointer_width = Some(32);
+        let other_width = if target.pointer_width() == 64 { 32 } else { 64 };
+        let mut mismatched = message("linux-x86_64", host_system);
+        mismatched.pointer_width = Some(other_width);
+        assert!(
+            from_metadata_message("python3.13", &target, &BridgeModel::Bin(None), mismatched)
+                .unwrap()
+                .is_none()
+        );
+
+        let mut matching = message("linux-x86_64", host_system);
+        matching.pointer_width = Some(target.pointer_width());
         let interpreter =
-            from_metadata_message("python3.13", &target, &BridgeModel::Bin(None), msg)
+            from_metadata_message("python3.13", &target, &BridgeModel::Bin(None), matching)
                 .unwrap()
                 .unwrap();
-        assert_eq!(interpreter.config.pointer_width, Some(32));
+        assert_eq!(
+            interpreter.config.pointer_width,
+            Some(target.pointer_width())
+        );
     }
 
     #[test]

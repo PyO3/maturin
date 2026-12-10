@@ -499,9 +499,11 @@ suppress_build_script_link_lines=false"#,
             )
             .unwrap();
         }
-        if let Some(pointer_width) = self.pointer_width {
-            write!(content, "\npointer_width={pointer_width}").unwrap();
-        }
+        // Always describe the *target*: `self.pointer_width` may have been
+        // measured by a host interpreter (`struct.calcsize("P")`), which says
+        // nothing about a cross-compilation target. Native mismatches are
+        // rejected during interpreter discovery instead.
+        write!(content, "\npointer_width={}", target.pointer_width()).unwrap();
         if let Ok(lib_dir) = std::env::var("PYO3_CROSS_LIB_DIR") {
             write!(content, "\nlib_dir={}", lib_dir).unwrap();
         }
@@ -1076,6 +1078,36 @@ mod tests {
             suppress_build_script_link_lines=false
             pointer_width=64"#]];
         expected.assert_eq(&config_file);
+    }
+
+    #[test]
+    fn test_pyo3_config_file_pointer_width_follows_target() {
+        // A config carrying a host-measured width (64-bit host Python) or none
+        // at all must still describe the 32-bit cross target.
+        for (triple, host_width) in [
+            ("armv7-unknown-linux-gnueabihf", Some(64)),
+            ("wasm32-unknown-emscripten", Some(64)),
+            ("i686-unknown-linux-gnu", None),
+        ] {
+            let target = Target::from_resolved_target_triple(triple).unwrap();
+            let config = InterpreterConfig {
+                major: 3,
+                minor: 13,
+                interpreter_kind: InterpreterKind::CPython,
+                abiflags: String::new(),
+                ext_suffix: ".cpython-313-x86_64-linux-gnu.so".to_string(),
+                pointer_width: host_width,
+                gil_disabled: false,
+            };
+            for use_target_abi in [false, true] {
+                let config_file = config.pyo3_config_file(&target, None, use_target_abi);
+                let widths: Vec<_> = config_file
+                    .lines()
+                    .filter(|line| line.starts_with("pointer_width="))
+                    .collect();
+                assert_eq!(widths, ["pointer_width=32"], "{triple}: {config_file}");
+            }
+        }
     }
 
     #[test]

@@ -430,13 +430,24 @@ fn resolve_target(
     target_triple: Option<TargetTriple>,
     first_interpreter: Option<&PathBuf>,
 ) -> Result<(Target, bool)> {
+    resolve_target_with_archflags(
+        target_triple,
+        first_interpreter,
+        env::var("ARCHFLAGS").ok().as_deref(),
+    )
+}
+
+fn resolve_target_with_archflags(
+    target_triple: Option<TargetTriple>,
+    first_interpreter: Option<&PathBuf>,
+    arch_flags: Option<&str>,
+) -> Result<(Target, bool)> {
     let mut target_triple = target_triple;
     let mut universal2 = target_triple == Some(TargetTriple::Universal2);
 
-    // Also try to determine universal2 from ARCHFLAGS environment variable on macOS hosts
-    if cfg!(target_os = "macos")
-        && target_triple.is_none()
-        && let Ok(arch_flags) = env::var("ARCHFLAGS")
+    // Also try to determine universal2 from ARCHFLAGS environment variable
+    if target_triple.is_none()
+        && let Some(arch_flags) = arch_flags
     {
         let arches: HashSet<&str> = arch_flags
             .split("-arch")
@@ -782,5 +793,23 @@ mod tests {
         let config = BuildContextBuilder::resolve_sbom_config(&build_options, Some(&pyproject));
 
         assert_eq!(config.include, Some(Vec::new()));
+    }
+
+    #[test]
+    fn resolve_target_honors_archflags_for_cross_compile_on_all_hosts() {
+        let (target, universal2) =
+            resolve_target_with_archflags(None, None, Some("-arch x86_64 -arch arm64")).unwrap();
+        assert!(universal2);
+        assert_eq!(target.target_triple(), "aarch64-apple-darwin");
+
+        let (target, universal2) =
+            resolve_target_with_archflags(None, None, Some("-arch x86_64")).unwrap();
+        assert!(!universal2);
+        assert_eq!(target.target_triple(), "x86_64-apple-darwin");
+
+        let (target, universal2) =
+            resolve_target_with_archflags(None, None, Some("-arch arm64")).unwrap();
+        assert!(!universal2);
+        assert_eq!(target.target_triple(), "aarch64-apple-darwin");
     }
 }

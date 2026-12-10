@@ -73,6 +73,7 @@ pub(super) fn configure_platform_linker_args(
         {
             configure_android_pyo3_linker_args(
                 cargo_rustc,
+                target.cross_compiling(),
                 bridge_model,
                 interpreter,
                 user_pyo3_config_file(),
@@ -224,6 +225,7 @@ fn configure_apple_pyo3_linker_args(
 /// See https://github.com/PyO3/maturin/issues/3376
 pub(super) fn configure_android_pyo3_linker_args(
     cargo_rustc: &mut cargo_options::Rustc,
+    cross_compiling: bool,
     bridge_model: &BridgeModel,
     interpreter: &PythonInterpreter,
     user_pyo3_config_file: bool,
@@ -236,7 +238,12 @@ pub(super) fn configure_android_pyo3_linker_args(
         || bridge_model
             .stable_abi_for_interpreter(interpreter)
             .is_none()
-        || !should_generate_pyo3_config(bridge_model, interpreter, user_pyo3_config_file)
+        || !should_generate_pyo3_config(
+            cross_compiling,
+            bridge_model,
+            interpreter,
+            user_pyo3_config_file,
+        )
     {
         return;
     }

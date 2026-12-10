@@ -107,6 +107,20 @@ impl InterpreterKind {
     pub fn is_graalpy(&self) -> bool {
         matches!(self, InterpreterKind::GraalPy)
     }
+
+    /// Returns the `sys.implementation.name` string for this interpreter kind
+    /// (`"cpython"`, `"pypy"`, or `"graalpy"`).
+    ///
+    /// Note that [`fmt::Display`] formats [`InterpreterKind::GraalPy`] as
+    /// `"GraalVM"` for `PYO3_CONFIG_FILE`, whereas Python's
+    /// `sys.implementation.name` is `"graalpy"`.
+    pub fn implementation_name(&self) -> &'static str {
+        match self {
+            InterpreterKind::CPython => "cpython",
+            InterpreterKind::PyPy => "pypy",
+            InterpreterKind::GraalPy => "graalpy",
+        }
+    }
 }
 
 impl fmt::Display for InterpreterKind {
@@ -269,7 +283,8 @@ impl PythonInterpreter {
         let mut content = self
             .abi
             .pyo3_config_file(target, stable_abi, use_target_abi);
-        if target.is_windows()
+        if !target.cross_compiling()
+            && target.is_windows()
             && !target.is_msvc()
             && self.interpreter_kind == InterpreterKind::CPython
             && self
@@ -290,9 +305,10 @@ impl PythonInterpreter {
         // maturin writes a config file (e.g. for stable ABI builds) pyo3 no
         // longer queries the interpreter, so pass along the target LIBDIR as
         // the search path, unless the user has supplied one explicitly via
-        // `PYO3_CROSS_LIB_DIR`. Discovery only sets `lib_dir` when it is valid
-        // for the target (see `discovery::target_lib_dir`).
-        if self.interpreter_kind == InterpreterKind::CPython
+        // `PYO3_CROSS_LIB_DIR`. Keep the target guard here as well because
+        // `lib_dir` and `pyo3_config_file` are public API.
+        if discovery::target_needs_lib_dir(target)
+            && self.interpreter_kind == InterpreterKind::CPython
             && std::env::var_os("PYO3_CROSS_LIB_DIR").is_none()
             && let Some(lib_dir) = self.lib_dir.as_deref()
         {
@@ -314,11 +330,7 @@ impl PythonInterpreter {
         {
             return executable.as_os_str().into();
         }
-        let implementation = match self.interpreter_kind {
-            InterpreterKind::CPython => "cpython",
-            InterpreterKind::PyPy => "pypy",
-            InterpreterKind::GraalPy => "graalpy",
-        };
+        let implementation = self.interpreter_kind.implementation_name();
         let mut request = format!(
             "{implementation}@{major}.{minor}{abiflags}",
             major = self.major,
@@ -450,7 +462,7 @@ impl PythonInterpreter {
 
     /// Construct a `PythonInterpreter` from a sysconfig and target
     pub fn from_config(abi: TargetPythonAbi) -> Self {
-        let implementation_name = abi.interpreter_kind.to_string().to_ascii_lowercase();
+        let implementation_name = abi.interpreter_kind.implementation_name().to_string();
         PythonInterpreter {
             abi,
             implementation_name,
@@ -715,7 +727,7 @@ mod tests {
 
     #[test]
     fn pyo3_config_file_windows_mingw_abi3_lib_name() {
-        let target = Target::from_resolved_target_triple("x86_64-pc-windows-gnu").unwrap();
+        let target = target_with_cross("x86_64-pc-windows-gnu", false);
         let interpreter = windows_interpreter("mingw_x86_64_msvcrt_gnu", 14, "", false);
 
         let config_file =
@@ -731,7 +743,7 @@ mod tests {
 
     #[test]
     fn pyo3_config_file_windows_mingw_abi3t_lib_name() {
-        let target = Target::from_resolved_target_triple("x86_64-pc-windows-gnu").unwrap();
+        let target = target_with_cross("x86_64-pc-windows-gnu", false);
         let interpreter = windows_interpreter("mingw_x86_64_msvcrt_gnu", 15, "t", true);
 
         let config_file =
@@ -746,8 +758,24 @@ mod tests {
     }
 
     #[test]
+    fn pyo3_config_file_windows_mingw_ignored_when_cross_compiling() {
+        let target = target_with_cross("aarch64-pc-windows-gnullvm", true);
+        let interpreter = windows_interpreter("mingw_x86_64_msvcrt_gnu", 14, "", false);
+
+        let config_file =
+            interpreter.pyo3_config_file(&target, Some(StableAbi::from_abi3_version(3, 10)), true);
+
+        assert!(
+            !config_file
+                .lines()
+                .any(|line| line == "lib_name=libpython3"),
+            "cross-compiling Windows GNU unexpectedly used host MinGW probe.platform:\n{config_file}"
+        );
+    }
+
+    #[test]
     fn pyo3_config_file_windows_non_mingw_control() {
-        let target = Target::from_resolved_target_triple("x86_64-pc-windows-gnu").unwrap();
+        let target = target_with_cross("x86_64-pc-windows-gnu", false);
         let interpreter = windows_interpreter("win_amd64", 14, "", false);
 
         let config_file =
@@ -759,6 +787,61 @@ mod tests {
                 .any(|line| line.starts_with("lib_name=")),
             "non-MinGW Windows config unexpectedly selected a library name:\n{config_file}"
         );
+    }
+
+    #[test]
+    fn pyo3_config_file_lib_dir_guarded_by_target() {
+        let mut interp = interpreter(InterpreterKind::CPython, 13, "", false);
+        interp.lib_dir = Some("/host/lib".into());
+
+        // Non-libpython target (Linux) and cross-compiling Android must not emit lib_dir.
+        let linux = target_with_cross("x86_64-unknown-linux-gnu", false);
+        let linux_cfg =
+            interp.pyo3_config_file(&linux, Some(StableAbi::from_abi3_version(3, 9)), true);
+        assert!(
+            !linux_cfg.lines().any(|line| line.starts_with("lib_dir=")),
+            "Linux config unexpectedly emitted lib_dir:\n{linux_cfg}"
+        );
+
+        let cross_android = target_with_cross("aarch64-linux-android", true);
+        let cross_android_cfg = interp.pyo3_config_file(
+            &cross_android,
+            Some(StableAbi::from_abi3_version(3, 9)),
+            true,
+        );
+        assert!(
+            !cross_android_cfg
+                .lines()
+                .any(|line| line.starts_with("lib_dir=")),
+            "cross Android config unexpectedly emitted lib_dir:\n{cross_android_cfg}"
+        );
+
+        // Native Android does link libpython from LIBDIR.
+        let native_android = target_with_cross("aarch64-linux-android", false);
+        let native_android_cfg = interp.pyo3_config_file(
+            &native_android,
+            Some(StableAbi::from_abi3_version(3, 9)),
+            true,
+        );
+        assert!(
+            native_android_cfg
+                .lines()
+                .any(|line| line == "lib_dir=/host/lib"),
+            "native Android config did not emit lib_dir:\n{native_android_cfg}"
+        );
+    }
+
+    #[test]
+    fn from_config_graalpy_sets_graalpy_implementation_name() {
+        assert_eq!(InterpreterKind::GraalPy.to_string(), "GraalVM");
+        assert_eq!(InterpreterKind::GraalPy.implementation_name(), "graalpy");
+
+        let target = target_with_cross("x86_64-unknown-linux-gnu", true);
+        let abi = TargetPythonAbi::lookup_one(&target, InterpreterKind::GraalPy, (3, 11), "")
+            .expect("bundled GraalPy 3.11 sysconfig");
+        let interp = PythonInterpreter::from_config(abi);
+        assert_eq!(interp.implementation_name, "graalpy");
+        assert_eq!(interp.interpreter_kind, InterpreterKind::GraalPy);
     }
 
     #[test]

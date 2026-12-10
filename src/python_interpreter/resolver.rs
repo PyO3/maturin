@@ -231,7 +231,24 @@ impl<'a> InterpreterResolver<'a> {
     ///
     /// Returns the resolved interpreters and, for cross-compilation, the host
     /// Python path that should be used to set `PYO3_PYTHON`.
+    #[allow(dead_code)]
     pub fn resolve(&self) -> Result<(Vec<PythonInterpreter>, Option<PathBuf>)> {
+        self.resolve_with_bridge_upgrade(|_| Ok(self.bridge.clone()))
+    }
+
+    /// Resolve interpreters while upgrading the bridge's stable ABI selection
+    /// against the discovered candidates before cross-compile version-specific
+    /// sysconfig replacement runs.
+    ///
+    /// Crates enabling both `abi3` and `abi3t` (or conditional stable-ABI
+    /// features) start with a conservative pre-upgrade bridge; computing the
+    /// upgraded bridge before `handle_abi3_cross` ensures that interpreters
+    /// falling outside the selected stable ABI are replaced with target
+    /// sysconfigs and interpreters matching the upgraded `abi3t` ABI are kept.
+    pub fn resolve_with_bridge_upgrade(
+        &self,
+        upgrade_bridge: impl Fn(&[PythonInterpreter]) -> Result<BridgeModel>,
+    ) -> Result<(Vec<PythonInterpreter>, Option<PathBuf>)> {
         match self.bridge {
             BridgeModel::Cffi => self.resolve_single("cffi").map(|i| (vec![i], None)),
             BridgeModel::Bin(None) | BridgeModel::UniFfi => {
@@ -248,7 +265,9 @@ impl<'a> InterpreterResolver<'a> {
                     self.resolve_single(bridge_name).map(|i| (vec![i], None))
                 }
             }
-            BridgeModel::PyO3(pyo3) | BridgeModel::Bin(Some(pyo3)) => self.resolve_pyo3(pyo3),
+            BridgeModel::PyO3(pyo3) | BridgeModel::Bin(Some(pyo3)) => {
+                self.resolve_pyo3(pyo3, &upgrade_bridge)
+            }
         }
     }
 
@@ -260,7 +279,11 @@ impl<'a> InterpreterResolver<'a> {
     /// 3. Set `PYO3_PYTHON` if cross-compiling with a host interpreter
     /// 4. Filter for abi3 (if applicable)
     /// 5. Finalize: apply fallback policies, validate result
-    fn resolve_pyo3(&self, pyo3: &PyO3) -> Result<(Vec<PythonInterpreter>, Option<PathBuf>)> {
+    fn resolve_pyo3(
+        &self,
+        pyo3: &PyO3,
+        upgrade_bridge: &impl Fn(&[PythonInterpreter]) -> Result<BridgeModel>,
+    ) -> Result<(Vec<PythonInterpreter>, Option<PathBuf>)> {
         // Step 1: PYO3_CONFIG_FILE is an explicit override that trumps everything
         if let Some(config_file) = env::var_os("PYO3_CONFIG_FILE") {
             let config = TargetPythonAbi::from_pyo3_config(config_file.as_ref(), self.target)
@@ -296,7 +319,7 @@ impl<'a> InterpreterResolver<'a> {
             } else {
                 self.filter_for_abi3(candidates)
             };
-            self.finalize_abi3(filtered, major, minor)?
+            self.finalize_abi3(filtered, major, minor, upgrade_bridge)?
         } else {
             Self::print_found_candidates(&candidates);
             Self::candidates_to_interpreters(candidates)
@@ -352,7 +375,7 @@ impl<'a> InterpreterResolver<'a> {
             let config = parse_build_details_json_file(&build_details_path)?;
             let host_python = self.find_host_python()?;
             let soabi = TargetPythonAbi::soabi_from_ext_suffix(&config.ext_suffix);
-            let implementation_name = config.interpreter_kind.to_string().to_ascii_lowercase();
+            let implementation_name = config.interpreter_kind.implementation_name().to_string();
             let interp = PythonInterpreter {
                 abi: config,
                 implementation_name,
@@ -658,10 +681,15 @@ impl<'a> InterpreterResolver<'a> {
         candidates: Vec<Candidate>,
         major: u8,
         minor: u8,
+        upgrade_bridge: &impl Fn(&[PythonInterpreter]) -> Result<BridgeModel>,
     ) -> Result<Vec<PythonInterpreter>> {
-        // Handle abi3 cross-compilation (PyPy → sysconfig)
+        let candidate_interps: Vec<PythonInterpreter> =
+            candidates.iter().map(|c| c.interpreter.clone()).collect();
+        let effective_bridge = upgrade_bridge(&candidate_interps)?;
+
+        // Handle abi3 cross-compilation (non-stable-ABI interpreters → sysconfig)
         let candidates = if self.target.cross_compiling() {
-            self.handle_abi3_cross(candidates)?
+            self.handle_abi3_cross(&effective_bridge, candidates)?
         } else {
             candidates
         };
@@ -672,15 +700,14 @@ impl<'a> InterpreterResolver<'a> {
         }
 
         if !candidates.is_empty() {
-            // Check if any candidate meets the abi3 minimum version.
+            // Check if any candidate meets the stable ABI minimum version.
             // If none do and the user didn't explicitly request interpreters,
             // fall back to a placeholder so the build can proceed without a
             // compatible interpreter on PATH (e.g. manylinux containers where
             // the system Python is older than the abi3 minimum).
-            let has_compatible = candidates.iter().any(|c| {
-                c.interpreter.has_stable_api(StableAbiKind::Abi3)
-                    && (c.interpreter.major as u8, c.interpreter.minor as u8) >= (major, minor)
-            });
+            let has_compatible = candidates
+                .iter()
+                .any(|c| effective_bridge.is_stable_abi_for_interpreter(&c.interpreter));
             if has_compatible || !self.user_interpreters.is_empty() {
                 Self::print_found_candidates(&candidates);
                 Ok(Self::candidates_to_interpreters(candidates))
@@ -706,15 +733,18 @@ impl<'a> InterpreterResolver<'a> {
 
     /// Handle abi3 cross-compilation: replace any host-probed interpreter that
     /// will build a version-specific wheel (PyPy, GraalPy, free-threaded CPython,
-    /// or CPython older than the abi3 minimum) with its target sysconfig entry so
-    /// host `ext_suffix`/`soabi`/`probe` never leak into cross-compiled wheels.
-    fn handle_abi3_cross(&self, candidates: Vec<Candidate>) -> Result<Vec<Candidate>> {
+    /// or CPython older than the selected stable ABI minimum) with its target
+    /// sysconfig entry so host `ext_suffix`/`soabi`/`probe` never leak into
+    /// cross-compiled wheels.
+    fn handle_abi3_cross(
+        &self,
+        effective_bridge: &BridgeModel,
+        candidates: Vec<Candidate>,
+    ) -> Result<Vec<Candidate>> {
         let mut interps = Vec::with_capacity(candidates.len());
         for candidate in candidates {
             if candidate.source != CandidateSource::Executable
-                || self
-                    .bridge
-                    .is_stable_abi_for_interpreter(&candidate.interpreter)
+                || effective_bridge.is_stable_abi_for_interpreter(&candidate.interpreter)
             {
                 interps.push(candidate);
                 continue;
@@ -724,12 +754,32 @@ impl<'a> InterpreterResolver<'a> {
             if interp.interpreter_kind.is_pypy() && !self.user_requested_pypy() {
                 continue;
             }
-            match TargetPythonAbi::lookup_one(
-                self.target,
-                interp.interpreter_kind,
-                (interp.major, interp.minor),
-                &interp.abiflags,
-            ) {
+            let target_abi = if interp.interpreter_kind.is_graalpy()
+                && let Some(abi_tag) = super::abiflags::calculate_abi_tag(&interp.ext_suffix)
+                && abi_tag.starts_with("graalpy")
+                && let Some(ext_suffix) = super::config::synthesize_ext_suffix(
+                    self.target,
+                    interp.interpreter_kind,
+                    (interp.major, interp.minor),
+                    &abi_tag,
+                ) {
+                Some(TargetPythonAbi {
+                    major: interp.major,
+                    minor: interp.minor,
+                    interpreter_kind: interp.interpreter_kind,
+                    abiflags: String::new(),
+                    ext_suffix,
+                    gil_disabled: false,
+                })
+            } else {
+                TargetPythonAbi::lookup_one(
+                    self.target,
+                    interp.interpreter_kind,
+                    (interp.major, interp.minor),
+                    &interp.abiflags,
+                )
+            };
+            match target_abi {
                 Some(sysconfig) => {
                     debug!(
                         "Resolved cross-compile version-specific {} {}.{}{} from bundled sysconfig",
@@ -942,7 +992,7 @@ impl<'a> InterpreterResolver<'a> {
                 ext_suffix: ext_suffix.to_string(),
                 gil_disabled,
             },
-            implementation_name: interpreter_kind.to_string().to_ascii_lowercase(),
+            implementation_name: interpreter_kind.implementation_name().to_string(),
             soabi: soabi.cloned(),
             soabi_platform,
             lib_dir: None,
@@ -1204,5 +1254,222 @@ mod tests {
 
         // unsupported names return None (not error)
         assert!(InterpreterSpec::try_parse_filename("jython3.9").is_none());
+    }
+
+    fn pyo3_bridge(stable_abi: Option<crate::StableAbi>) -> BridgeModel {
+        BridgeModel::PyO3(PyO3 {
+            crate_name: crate::PyO3Crate::PyO3,
+            version: semver::Version::new(0, 29, 0),
+            stable_abi,
+            metadata: None,
+        })
+    }
+
+    fn probed_candidate(
+        kind: InterpreterKind,
+        major: usize,
+        minor: usize,
+        abiflags: &str,
+        ext_suffix: &str,
+        executable: &str,
+    ) -> Candidate {
+        Candidate {
+            interpreter: PythonInterpreter {
+                abi: TargetPythonAbi {
+                    major,
+                    minor,
+                    interpreter_kind: kind,
+                    abiflags: abiflags.to_string(),
+                    ext_suffix: ext_suffix.to_string(),
+                    gil_disabled: abiflags.contains('t'),
+                },
+                implementation_name: kind.implementation_name().to_string(),
+                soabi: TargetPythonAbi::soabi_from_ext_suffix(ext_suffix),
+                soabi_platform: None,
+                lib_dir: None,
+                probe: Some(super::super::InterpreterProbe {
+                    executable: PathBuf::from(executable),
+                    platform: Some("macosx_14_0_arm64".to_string()),
+                }),
+            },
+            source: CandidateSource::Executable,
+        }
+    }
+
+    #[test]
+    fn test_finalize_abi3_combined_abi3_and_abi3t_replaces_pre_315_with_target_sysconfig() {
+        // Direction 1: combined `abi3-py38` + `abi3t-py315` cross-compiling to
+        // Linux with host 3.14 and 3.15. After upgrade selects `abi3t(3, 15)`,
+        // 3.14 becomes version-specific and must be replaced with target Linux
+        // sysconfig (no host probe or darwin ext_suffix).
+        let mut target = Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
+        target.set_cross_compiling(true);
+        let pre_upgrade = pyo3_bridge(Some(crate::StableAbi::from_abi3_version(3, 8)));
+        let user_interps = [PathBuf::from("python3.14"), PathBuf::from("python3.15")];
+        let resolver =
+            InterpreterResolver::new(&target, &pre_upgrade, None, &user_interps, false, false);
+
+        let candidates = vec![
+            probed_candidate(
+                InterpreterKind::CPython,
+                3,
+                14,
+                "",
+                ".cpython-314-darwin.so",
+                "/host/bin/python3.14",
+            ),
+            probed_candidate(
+                InterpreterKind::CPython,
+                3,
+                15,
+                "",
+                ".cpython-315-x86_64-linux-gnu.so",
+                "/host/bin/python3.15",
+            ),
+        ];
+
+        let resolved = resolver
+            .finalize_abi3(candidates, 3, 8, &|interps| {
+                if interps
+                    .iter()
+                    .any(|i| i.has_abi3t() && (i.major, i.minor) >= (3, 15))
+                {
+                    Ok(pyo3_bridge(Some(crate::StableAbi::from_abi3t_version(
+                        3, 15,
+                    ))))
+                } else {
+                    Ok(pre_upgrade.clone())
+                }
+            })
+            .unwrap();
+
+        assert_eq!(resolved.len(), 2);
+        let py314 = &resolved[0];
+        assert_eq!((py314.major, py314.minor), (3, 14));
+        assert!(
+            !py314.runnable(),
+            "version-specific 3.14 must not retain host probe after abi3t upgrade"
+        );
+        assert_eq!(py314.ext_suffix, ".cpython-314-x86_64-linux-gnu.so");
+
+        let py315 = &resolved[1];
+        assert_eq!((py315.major, py315.minor), (3, 15));
+        assert!(py315.runnable());
+    }
+
+    #[test]
+    fn test_finalize_abi3_combined_abi3_and_abi3t_keeps_315t_on_android() {
+        // Direction 2: combined `abi3-py38` + `abi3t-py315` cross-compiling to
+        // Android (not in `TargetPythonAbi::lookup_one`) with `-i /host/python3.15t`
+        // must not spuriously bail before upgrading to `abi3t(3, 15)`.
+        let mut target = Target::from_resolved_target_triple("aarch64-linux-android").unwrap();
+        target.set_cross_compiling(true);
+        let pre_upgrade = pyo3_bridge(Some(crate::StableAbi::from_abi3_version(3, 8)));
+        let user_interps = [PathBuf::from("/host/bin/python3.15t")];
+        let resolver =
+            InterpreterResolver::new(&target, &pre_upgrade, None, &user_interps, false, false);
+
+        let candidates = vec![probed_candidate(
+            InterpreterKind::CPython,
+            3,
+            15,
+            "t",
+            ".cpython-315t-darwin.so",
+            "/host/bin/python3.15t",
+        )];
+
+        let resolved = resolver
+            .finalize_abi3(candidates, 3, 8, &|interps| {
+                if interps
+                    .iter()
+                    .any(|i| i.has_abi3t() && (i.major, i.minor) >= (3, 15))
+                {
+                    Ok(pyo3_bridge(Some(crate::StableAbi::from_abi3t_version(
+                        3, 15,
+                    ))))
+                } else {
+                    Ok(pre_upgrade.clone())
+                }
+            })
+            .unwrap();
+
+        assert_eq!(resolved.len(), 1);
+        assert_eq!((resolved[0].major, resolved[0].minor), (3, 15));
+        assert!(resolved[0].gil_disabled);
+    }
+
+    #[test]
+    fn test_handle_abi3_cross_preserves_probed_graalpy_abi_tag() {
+        let mut target = Target::from_resolved_target_triple("aarch64-unknown-linux-gnu").unwrap();
+        target.set_cross_compiling(true);
+        let bridge = pyo3_bridge(Some(crate::StableAbi::from_abi3_version(3, 8)));
+        let user_interps = [
+            PathBuf::from("/host/bin/graalpy3.11"),
+            PathBuf::from("/host/bin/graalpy3.14"),
+        ];
+        let resolver =
+            InterpreterResolver::new(&target, &bridge, None, &user_interps, false, false);
+
+        let candidates = vec![
+            probed_candidate(
+                InterpreterKind::GraalPy,
+                3,
+                11,
+                "",
+                ".graalpy241-311-native-x86_64-darwin.so",
+                "/host/bin/graalpy3.11",
+            ),
+            probed_candidate(
+                InterpreterKind::GraalPy,
+                3,
+                14,
+                "",
+                ".graalpy260-314-native-x86_64-darwin.so",
+                "/host/bin/graalpy3.14",
+            ),
+        ];
+
+        let converted = resolver.handle_abi3_cross(&bridge, candidates).unwrap();
+        assert_eq!(converted.len(), 2);
+
+        // GraalPy 24.1 on Python 3.11 keeps `241` instead of hardcoded `242`.
+        assert_eq!(converted[0].source, CandidateSource::Sysconfig);
+        assert!(!converted[0].interpreter.runnable());
+        assert_eq!(converted[0].interpreter.implementation_name, "graalpy");
+        assert_eq!(
+            converted[0].interpreter.ext_suffix,
+            ".graalpy241-311-native-aarch64-linux.so"
+        );
+
+        // GraalPy on Python 3.14 (absent from hardcoded table) succeeds via probed tag.
+        assert_eq!(converted[1].source, CandidateSource::Sysconfig);
+        assert!(!converted[1].interpreter.runnable());
+        assert_eq!(converted[1].interpreter.implementation_name, "graalpy");
+        assert_eq!(
+            converted[1].interpreter.ext_suffix,
+            ".graalpy260-314-native-aarch64-linux.so"
+        );
+    }
+
+    #[test]
+    fn test_interpreter_from_sysconfigdata_graalpy_implementation_name() {
+        let target = Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
+        let bridge = BridgeModel::Bin(None);
+        let resolver = InterpreterResolver::new(&target, &bridge, None, &[], false, false);
+        let data = std::collections::HashMap::from([
+            ("version_major".to_string(), "3".to_string()),
+            ("version_minor".to_string(), "11".to_string()),
+            (
+                "EXT_SUFFIX".to_string(),
+                ".graalpy241-311-native-x86_64-linux.so".to_string(),
+            ),
+            (
+                "SOABI".to_string(),
+                "graalpy241-311-native-x86_64-linux".to_string(),
+            ),
+        ]);
+        let interp = resolver.interpreter_from_sysconfigdata(&data).unwrap();
+        assert_eq!(interp.interpreter_kind, InterpreterKind::GraalPy);
+        assert_eq!(interp.implementation_name, "graalpy");
     }
 }

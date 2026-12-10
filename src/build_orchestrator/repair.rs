@@ -9,7 +9,7 @@ use crate::auditwheel::{
 };
 use crate::module_writer::WheelWriter;
 use crate::target::{AuditWheelMode, PlatformTag};
-use crate::{BridgeModel, PythonInterpreter, VirtualWriter};
+use crate::{BridgeModel, PythonInterpreter, Target, VirtualWriter};
 use anyhow::{Context, Result, bail};
 use fs_err as fs;
 use normpath::PathExt;
@@ -86,11 +86,12 @@ impl BuildOrchestrator<'_> {
             return Ok(AuditResult::empty());
         }
 
-        if let Some(python_interpreter) = python_interpreter
-            && platform_tag.is_empty()
-            && self.context.project.target.is_linux()
-            && !python_interpreter.support_portable_wheels()
-        {
+        if should_skip_auditwheel_for_non_portable_interpreter(
+            &self.context.project.target,
+            platform_tag,
+            python_interpreter,
+        ) {
+            let python_interpreter = python_interpreter.expect("checked above");
             crate::ui::status!(
                 "🐍 Skipping auditwheel because {python_interpreter} does not support manylinux/musllinux wheels"
             );
@@ -542,6 +543,91 @@ fn reflink_with_permissions(from: &Path, to: &Path) -> std::io::Result<()> {
 #[cfg(not(target_os = "linux"))]
 fn reflink_with_permissions(from: &Path, to: &Path) -> std::io::Result<()> {
     reflink_copy::reflink(from, to)
+}
+
+/// Returns whether auditwheel should be skipped because a native Linux
+/// interpreter reports no manylinux/musllinux wheel support.
+///
+/// Never runs when cross-compiling: the probed interpreter belongs to the host
+/// machine, so its `pip debug` tags reflect the host OS rather than the Linux
+/// build target.
+fn should_skip_auditwheel_for_non_portable_interpreter(
+    target: &Target,
+    platform_tag: &[PlatformTag],
+    python_interpreter: Option<&PythonInterpreter>,
+) -> bool {
+    should_skip_auditwheel_for_non_portable_interpreter_with(
+        target,
+        platform_tag,
+        python_interpreter,
+        PythonInterpreter::support_portable_wheels,
+    )
+}
+
+fn should_skip_auditwheel_for_non_portable_interpreter_with(
+    target: &Target,
+    platform_tag: &[PlatformTag],
+    python_interpreter: Option<&PythonInterpreter>,
+    supports_portable: impl FnOnce(&PythonInterpreter) -> bool,
+) -> bool {
+    let Some(python_interpreter) = python_interpreter else {
+        return false;
+    };
+    platform_tag.is_empty()
+        && target.is_linux()
+        && !target.cross_compiling()
+        && !supports_portable(python_interpreter)
+}
+
+#[cfg(test)]
+mod auditwheel_cross_tests {
+    use super::*;
+
+    #[test]
+    fn auditwheel_does_not_probe_host_interpreter_when_cross_compiling_to_linux() {
+        let mut cross_linux =
+            Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
+        cross_linux.set_cross_compiling(true);
+        let mut host_interp = PythonInterpreter::placeholder(3, 12, &cross_linux);
+        host_interp.probe = Some(crate::python_interpreter::InterpreterProbe {
+            executable: PathBuf::from("/usr/bin/python3"),
+            platform: Some("macosx_11_0_arm64".to_string()),
+        });
+
+        let mut probed = false;
+        let skipped = should_skip_auditwheel_for_non_portable_interpreter_with(
+            &cross_linux,
+            &[],
+            Some(&host_interp),
+            |_| {
+                probed = true;
+                false
+            },
+        );
+        assert!(
+            !skipped,
+            "cross-compiling to Linux must not skip auditwheel"
+        );
+        assert!(
+            !probed,
+            "cross-compiling to Linux must not invoke support_portable_wheels() on the host probe"
+        );
+
+        let mut native_linux =
+            Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
+        native_linux.set_cross_compiling(false);
+        let skipped_native = should_skip_auditwheel_for_non_portable_interpreter_with(
+            &native_linux,
+            &[],
+            Some(&host_interp),
+            |_| {
+                probed = true;
+                false
+            },
+        );
+        assert!(skipped_native);
+        assert!(probed);
+    }
 }
 
 #[cfg(all(test, unix))]

@@ -35,6 +35,7 @@ pub(super) fn user_pyo3_config_file() -> bool {
 /// `user_pyo3_config_file` is passed in rather than read from the environment
 /// so callers (and tests) control it explicitly.
 pub(super) fn should_generate_pyo3_config(
+    cross_compiling: bool,
     bridge_model: &BridgeModel,
     interpreter: &PythonInterpreter,
     user_pyo3_config_file: bool,
@@ -44,7 +45,7 @@ pub(super) fn should_generate_pyo3_config(
         .is_some()
         && pyo3_version(bridge_model) >= PYO3_TARGET_ABI_PARAMETER_VERSION;
     bridge_model.is_pyo3()
-        && (force_target_abi || !interpreter.runnable())
+        && (force_target_abi || cross_compiling || !interpreter.runnable())
         && !user_pyo3_config_file
 }
 
@@ -106,7 +107,12 @@ pub(super) fn configure_pyo3_env(
             build_command.env("PYTHON_SYS_EXECUTABLE", host_python);
         }
 
-        if should_generate_pyo3_config(bridge_model, interpreter, user_pyo3_config_file()) {
+        if should_generate_pyo3_config(
+            target.cross_compiling(),
+            bridge_model,
+            interpreter,
+            user_pyo3_config_file(),
+        ) {
             let pyo3_config = interpreter.pyo3_config_file(target, stable_abi, use_target_abi);
             let maturin_target_dir = ensure_target_maturin_dir(&context.project.target_dir)?;
             let config_file = maturin_target_dir.join(format!(

@@ -205,6 +205,7 @@ impl BuildContextBuilder {
             &metadata24,
             &cargo_metadata,
             &crate_deps,
+            pyproject_for_stable_abi,
         )?;
 
         // Select the stable ABI after interpreter resolution. This allows
@@ -369,6 +370,7 @@ impl BuildContextBuilder {
     }
 
     /// Resolve Python interpreters for the build.
+    #[allow(clippy::too_many_arguments)]
     fn resolve_interpreters(
         build_options: &BuildOptions,
         sdist_only: bool,
@@ -377,6 +379,7 @@ impl BuildContextBuilder {
         metadata24: &Metadata24,
         cargo_metadata: &cargo_metadata::Metadata,
         crate_deps: &CrateDependencies,
+        pyproject_for_stable_abi: Option<&PyProjectToml>,
     ) -> Result<(Vec<PythonInterpreter>, Option<PathBuf>)> {
         let has_import_lib_support = has_windows_import_lib_support(cargo_metadata, crate_deps)?;
         if sdist_only {
@@ -393,7 +396,14 @@ impl BuildContextBuilder {
             build_options.python.find_interpreter,
             has_import_lib_support,
         );
-        resolver.resolve()
+        resolver.resolve_with_bridge_upgrade(|interpreters| {
+            upgrade_bridge_stable_abi(
+                bridge.clone(),
+                crate_deps,
+                pyproject_for_stable_abi,
+                interpreters,
+            )
+        })
     }
 
     /// Resolve strip, debuginfo, and auditwheel mode from CLI + pyproject.toml.

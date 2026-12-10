@@ -696,6 +696,7 @@ mod tests {
     /// Returns the Android `cargo rustc` args with `PYO3_CONFIG_FILE` passed in
     /// explicitly, so results don't depend on the test process environment.
     fn android_linker_args(
+        cross_compiling: bool,
         bridge: &BridgeModel,
         interpreter: &PythonInterpreter,
         user_pyo3_config_file: bool,
@@ -703,6 +704,7 @@ mod tests {
         let mut cargo_rustc = cargo_options::Rustc::default();
         configure_android_pyo3_linker_args(
             &mut cargo_rustc,
+            cross_compiling,
             bridge,
             interpreter,
             user_pyo3_config_file,
@@ -724,8 +726,22 @@ mod tests {
         // Cross-compilation (runnable = false) generates PYO3_CONFIG_FILE with
         // `lib_name=python3` even on PyO3 < 0.29.
         let args = android_linker_args(
+            true,
             &pyo3_bridge(Some(StableAbi::from_abi3_version(3, 9))),
             &android_interpreter(false),
+            false,
+        );
+        assert_eq!(args, ANDROID_NO_AS_NEEDED_LIBPYTHON3);
+    }
+
+    #[test]
+    fn android_pyo3_abi3_cross_with_host_probe_old_pyo3_sets_no_as_needed_libpython() {
+        // Cross-compiling abi3 without PYO3_CROSS_LIB_DIR keeps a runnable host
+        // probe; PyO3 < 0.29 must still emit PYO3_CONFIG_FILE and link libpython3.
+        let args = android_linker_args(
+            true,
+            &pyo3_bridge(Some(StableAbi::from_abi3_version(3, 9))),
+            &android_interpreter(true),
             false,
         );
         assert_eq!(args, ANDROID_NO_AS_NEEDED_LIBPYTHON3);
@@ -737,6 +753,7 @@ mod tests {
         // the interpreter is runnable, and `force_target_abi` writes
         // `PYO3_CONFIG_FILE` with `lib_name=python3`.
         let args = android_linker_args(
+            false,
             &pyo3_bridge_with_version(
                 semver::Version::new(0, 29, 2),
                 Some(StableAbi::from_abi3_version(3, 9)),
@@ -752,6 +769,7 @@ mod tests {
         // Non-abi3 links version-specific `libpython3.X.so`, which exports
         // symbols directly and is kept under `--as-needed`.
         let args = android_linker_args(
+            true,
             &pyo3_bridge_with_version(semver::Version::new(0, 29, 2), None),
             &android_interpreter(false),
             false,
@@ -764,6 +782,7 @@ mod tests {
         // Native build with PyO3 < 0.29 does not generate `PYO3_CONFIG_FILE`,
         // so PyO3 probes the live interpreter and links `libpython3.X.so`.
         let args = android_linker_args(
+            false,
             &pyo3_bridge(Some(StableAbi::from_abi3_version(3, 9))),
             &android_interpreter(true),
             false,
@@ -776,6 +795,7 @@ mod tests {
         // A user-supplied `PYO3_CONFIG_FILE` decides `lib_name` itself, so
         // maturin must not add its own libpython link.
         let args = android_linker_args(
+            true,
             &pyo3_bridge(Some(StableAbi::from_abi3_version(3, 9))),
             &android_interpreter(false),
             true,
@@ -784,10 +804,41 @@ mod tests {
     }
 
     #[test]
+    fn should_generate_pyo3_config_for_cross_compile_with_host_probe_and_old_pyo3() {
+        use super::pyo3_env::should_generate_pyo3_config;
+
+        let bridge = pyo3_bridge(Some(StableAbi::from_abi3_version(3, 9)));
+        let host_probed = android_interpreter(true);
+
+        // Cross-compiling from a 64-bit host to a 32-bit target (or Android)
+        // with PyO3 < 0.29 must still emit PYO3_CONFIG_FILE so PyO3 receives the
+        // target pointer_width and lib_name instead of live-probing the host.
+        assert!(should_generate_pyo3_config(
+            true,
+            &bridge,
+            &host_probed,
+            false
+        ));
+        assert!(!should_generate_pyo3_config(
+            true,
+            &bridge,
+            &host_probed,
+            true
+        ));
+        assert!(!should_generate_pyo3_config(
+            false,
+            &bridge,
+            &host_probed,
+            false
+        ));
+    }
+
+    #[test]
     fn android_pyo3_abi3_pypy_omits_no_as_needed() {
         let mut interp = android_interpreter(false);
         interp.abi.interpreter_kind = InterpreterKind::PyPy;
         let args = android_linker_args(
+            true,
             &pyo3_bridge(Some(StableAbi::from_abi3_version(3, 9))),
             &interp,
             false,

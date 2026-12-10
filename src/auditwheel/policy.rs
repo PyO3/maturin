@@ -48,8 +48,9 @@ pub struct Policy {
 impl Default for Policy {
     fn default() -> Self {
         // Construct the unconstrained "linux" fallback policy directly without
-        // forcing Lazy deserialization of `manylinux-policy.json` on macOS,
-        // Windows, or `--auditwheel=skip`.
+        // forcing Lazy deserialization of `manylinux-policy.json` (used for
+        // non-portable Linux tags; macOS, Windows, and `--auditwheel=skip`
+        // leave `AuditResult::policy` as `None`).
         Self {
             name: "linux".to_string(),
             aliases: Vec::new(),

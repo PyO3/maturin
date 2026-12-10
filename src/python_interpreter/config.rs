@@ -76,7 +76,7 @@ pub(crate) fn python_target_env(
 ///
 /// Shared by [`TargetPythonAbi::lookup_one`] and [`TargetPythonAbi::from_pyo3_config`]
 /// so both paths stay consistent across all OS/interpreter combinations.
-fn synthesize_ext_suffix(
+pub(super) fn synthesize_ext_suffix(
     target: &Target,
     interpreter_kind: InterpreterKind,
     python_version: (usize, usize),
@@ -190,6 +190,51 @@ pub struct TargetPythonAbi {
 }
 
 impl TargetPythonAbi {
+    /// Synthesize `EXT_SUFFIX` for `target` from a probed interpreter's ABI metadata.
+    ///
+    /// Preserves a probed GraalPy ABI tag (extracted from `probed_ext_suffix`) when
+    /// available instead of falling back to the hardcoded GraalPy version table.
+    pub(super) fn synthesize_target_ext_suffix(
+        target: &Target,
+        python_impl: InterpreterKind,
+        python_version: (usize, usize),
+        abiflags: &str,
+        probed_ext_suffix: &str,
+    ) -> Option<String> {
+        let (major, minor) = python_version;
+        let normalized_abiflags = match python_impl {
+            InterpreterKind::CPython => {
+                if python_version < (3, 8)
+                    && matches!(
+                        target.target_os(),
+                        Os::Linux | Os::Macos | Os::Windows | Os::FreeBsd
+                    )
+                {
+                    format!("{}m", abiflags.trim_end_matches('m'))
+                } else {
+                    abiflags.to_string()
+                }
+            }
+            InterpreterKind::PyPy | InterpreterKind::GraalPy => String::new(),
+        };
+        let abi_tag = match python_impl {
+            InterpreterKind::CPython => format!("{major}{minor}{normalized_abiflags}"),
+            InterpreterKind::PyPy => pypy_abi_tag(minor).to_string(),
+            InterpreterKind::GraalPy => {
+                if let Some(probed_tag) = super::abiflags::calculate_abi_tag(probed_ext_suffix)
+                    && probed_tag.starts_with("graalpy")
+                {
+                    probed_tag
+                } else {
+                    let (graalpy_major, graalpy_minor) =
+                        graalpy_version_for_python_version(major, minor)?;
+                    format!("graalpy{graalpy_major}{graalpy_minor}_{major}{minor}_native")
+                }
+            }
+        };
+        synthesize_ext_suffix(target, python_impl, python_version, &abi_tag)
+    }
+
     /// Derive SOABI from an extension suffix.
     ///
     /// For example, `.cpython-314-x86_64-linux-gnu.so` becomes

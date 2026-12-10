@@ -259,7 +259,8 @@ fn has_stable_abi<I: InterpreterAbiInfo>(
                     .version
                     .min_version()
                     .is_none_or(|(major, minor)| {
-                        (interpreter.major() as u8, interpreter.minor() as u8) >= (major, minor)
+                        (interpreter.major(), interpreter.minor())
+                            >= (usize::from(major), usize::from(minor))
                     })
         })
     });

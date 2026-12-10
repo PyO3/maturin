@@ -11,7 +11,8 @@ use crate::install_backend::{
 use crate::python_interpreter::detect_arch_from_python;
 use crate::target::AuditWheelMode;
 use crate::{
-    BuildContext, BuildOptions, BuildOrchestrator, OutputOptions, PlatformOptions, PythonOptions,
+    BridgeModel, BuildContext, BuildOptions, BuildOrchestrator, OutputOptions, PlatformOptions,
+    PythonOptions,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use cargo_options::heading;
@@ -453,24 +454,12 @@ pub fn develop(develop_options: DevelopOptions, venv_dir: &Path) -> Result<()> {
     let install_backend = if skip_install {
         None
     } else {
-        let checked_interpreter;
-        let interp = if let Some(interp) = build_context.python.interpreter.first() {
-            interp
-        } else {
-            checked_interpreter = PythonInterpreter::check_executable(
-                &python,
-                &build_context.project.target,
-                build_context.project.bridge(),
-            )?
-            .ok_or_else(|| {
-                anyhow!("Expected `python` to be a python interpreter inside a virtualenv ಠ_ಠ")
-            })?;
-            &checked_interpreter
-        };
-        let interpreter_executable = interp
-            .executable()
-            .with_context(|| format!("Cannot install into a virtualenv with {interp}"))?
-            .to_path_buf();
+        let interpreter_executable = resolve_install_interpreter_executable(
+            &build_context.python.interpreter,
+            &python,
+            &build_context.project.target,
+            build_context.project.bridge(),
+        )?;
 
         let uv_info = match uv_discovery(uv, is_uv_venv(venv_dir), is_pixi_venv(venv_dir)) {
             UvDiscovery::RequiredGlobal => {
@@ -544,6 +533,46 @@ pub fn develop(develop_options: DevelopOptions, venv_dir: &Path) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Resolve the runnable Python executable used to install dependencies and
+/// wheels into the active virtualenv.
+///
+/// When `PYO3_CONFIG_FILE` is set, the build context's resolved interpreter is
+/// non-runnable (`probe: None`), so fall back to probing the virtualenv's
+/// `python` executable directly.
+fn resolve_install_interpreter_executable(
+    interpreters: &[PythonInterpreter],
+    venv_python: &Path,
+    target: &Target,
+    bridge: &BridgeModel,
+) -> Result<PathBuf> {
+    resolve_install_interpreter_executable_with(
+        interpreters,
+        venv_python,
+        target,
+        bridge,
+        |python, target, bridge| PythonInterpreter::check_executable(python, target, bridge),
+    )
+}
+
+fn resolve_install_interpreter_executable_with(
+    interpreters: &[PythonInterpreter],
+    venv_python: &Path,
+    target: &Target,
+    bridge: &BridgeModel,
+    probe: impl FnOnce(&Path, &Target, &BridgeModel) -> Result<Option<PythonInterpreter>>,
+) -> Result<PathBuf> {
+    if let Some(executable) = interpreters.first().and_then(|interp| interp.executable()) {
+        return Ok(executable.to_path_buf());
+    }
+    let checked = probe(venv_python, target, bridge)?.ok_or_else(|| {
+        anyhow!("Expected `python` to be a python interpreter inside a virtualenv ಠ_ಠ")
+    })?;
+    checked
+        .executable()
+        .with_context(|| format!("Cannot install into a virtualenv with {checked}"))
+        .map(Path::to_path_buf)
 }
 
 #[cfg(test)]
@@ -684,5 +713,65 @@ Files:\r
             parse_direct_url_path(example_with_direct_url_windows).unwrap(),
             Some(expected_path)
         );
+    }
+
+    #[test]
+    fn test_resolve_install_interpreter_executable_falls_back_for_non_runnable_config() {
+        use super::resolve_install_interpreter_executable_with;
+        use crate::{
+            BridgeModel, InterpreterKind, InterpreterProbe, PythonInterpreter, Target,
+            TargetPythonAbi,
+        };
+
+        let target = Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
+        let bridge = BridgeModel::Bin(None);
+
+        // Simulate PYO3_CONFIG_FILE: build context has a non-runnable interpreter (probe: None).
+        let from_config = PythonInterpreter::from_config(
+            TargetPythonAbi::lookup_one(&target, InterpreterKind::CPython, (3, 12), "").unwrap(),
+        );
+        assert!(!from_config.runnable());
+
+        let venv_python = PathBuf::from("/tmp/venv/bin/python");
+        let mut probed_path = None;
+        let resolved = resolve_install_interpreter_executable_with(
+            &[from_config],
+            &venv_python,
+            &target,
+            &bridge,
+            |python, _, _| {
+                probed_path = Some(python.to_path_buf());
+                let mut interp = PythonInterpreter::from_config(
+                    TargetPythonAbi::lookup_one(&target, InterpreterKind::CPython, (3, 12), "")
+                        .unwrap(),
+                );
+                interp.probe = Some(InterpreterProbe {
+                    executable: python.to_path_buf(),
+                    platform: None,
+                });
+                Ok(Some(interp))
+            },
+        )
+        .unwrap();
+        assert_eq!(probed_path.as_deref(), Some(venv_python.as_path()));
+        assert_eq!(resolved, venv_python);
+
+        // When build context already has a runnable interpreter, use it directly without probing.
+        let mut runnable = PythonInterpreter::from_config(
+            TargetPythonAbi::lookup_one(&target, InterpreterKind::CPython, (3, 12), "").unwrap(),
+        );
+        runnable.probe = Some(InterpreterProbe {
+            executable: PathBuf::from("/custom/venv/bin/python3"),
+            platform: None,
+        });
+        let resolved_direct = resolve_install_interpreter_executable_with(
+            &[runnable],
+            &venv_python,
+            &target,
+            &bridge,
+            |_, _, _| panic!("should not probe when build context interpreter is runnable"),
+        )
+        .unwrap();
+        assert_eq!(resolved_direct, PathBuf::from("/custom/venv/bin/python3"));
     }
 }

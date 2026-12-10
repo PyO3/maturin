@@ -319,8 +319,9 @@ impl PythonInterpreter {
                     // pypy 3.11 7.3 => numpy-1.20.1-pp311-pypy311_pp73-manylinux2014_x86_64.whl
                     let interpreter =
                         format!("pp{major}{minor}", major = self.major, minor = self.minor);
-                    let abi = abiflags::calculate_abi_tag(&self.ext_suffix)
-                        .expect("PyPy's syconfig didn't define a valid `EXT_SUFFIX` ಠ_ಠ");
+                    let abi = abiflags::calculate_abi_tag(&self.ext_suffix).ok_or_else(|| {
+                        anyhow::anyhow!("PyPy's sysconfig didn't define a valid `EXT_SUFFIX` ಠ_ಠ")
+                    })?;
                     WheelTag::new([interpreter], [abi], platform)
                 }
                 InterpreterKind::GraalPy => {
@@ -331,8 +332,11 @@ impl PythonInterpreter {
                         major = self.major,
                         minor = self.minor
                     );
-                    let abi = abiflags::calculate_abi_tag(&self.ext_suffix)
-                        .expect("GraalPy's syconfig didn't define a valid `EXT_SUFFIX` ಠ_ಠ");
+                    let abi = abiflags::calculate_abi_tag(&self.ext_suffix).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "GraalPy's sysconfig didn't define a valid `EXT_SUFFIX` ಠ_ಠ"
+                        )
+                    })?;
                     WheelTag::new([interpreter], [abi], platform)
                 }
             }

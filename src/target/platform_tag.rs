@@ -77,16 +77,19 @@ pub fn get_platform_tag(
         }
         // macOS
         (Os::Macos, Arch::X86_64) | (Os::Macos, Arch::Aarch64) => {
+            let env_deploy = env::var("MACOSX_DEPLOYMENT_TARGET").ok();
             let ((x86_64_major, x86_64_minor), (arm64_major, arm64_minor)) =
-                macosx_deployment_target(
-                    env::var("MACOSX_DEPLOYMENT_TARGET").ok().as_deref(),
-                    universal2,
-                )?;
+                macosx_deployment_target(env_deploy.as_deref(), universal2)?;
             let x86_64_tag = if let Some(deployment_target) = pyproject_toml
                 .and_then(|x| x.target_config("x86_64-apple-darwin"))
                 .and_then(|config| config.macos_deployment_target.as_ref())
             {
-                deployment_target.replace('.', "_")
+                let parsed = parse_apple_deployment_target(
+                    deployment_target,
+                    "macos-deployment-target is invalid",
+                )?;
+                let (major, minor) = python_macosx_target_version(parsed);
+                format!("{major}_{minor}")
             } else {
                 format!("{x86_64_major}_{x86_64_minor}")
             };
@@ -94,7 +97,12 @@ pub fn get_platform_tag(
                 .and_then(|x| x.target_config("aarch64-apple-darwin"))
                 .and_then(|config| config.macos_deployment_target.as_ref())
             {
-                deployment_target.replace('.', "_")
+                let parsed = parse_apple_deployment_target(
+                    deployment_target,
+                    "macos-deployment-target is invalid",
+                )?;
+                let (major, minor) = python_macosx_target_version(parsed);
+                format!("{major}_{minor}")
             } else {
                 format!("{arm64_major}_{arm64_minor}")
             };
@@ -203,6 +211,22 @@ pub fn get_platform_tag(
     Ok(BTreeSet::from([tag]))
 }
 
+/// Parse an Apple deployment target string like `"14.2"` or `"14.2.1"`.
+fn parse_apple_deployment_target(deploy_target: &str, err_ctx: &str) -> Result<(u16, u16)> {
+    let mut parts = deploy_target.trim().split('.');
+    let major: u16 = parts
+        .next()
+        .context(err_ctx.to_string())?
+        .parse()
+        .context(err_ctx.to_string())?;
+    let minor: u16 = parts
+        .next()
+        .context(err_ctx.to_string())?
+        .parse()
+        .context(err_ctx.to_string())?;
+    Ok((major, minor))
+}
+
 /// Get the default macOS deployment target version
 fn macosx_deployment_target(
     deploy_target: Option<&str>,
@@ -218,12 +242,8 @@ fn macosx_deployment_target(
     let mut x86_64_ver = x86_64_default;
     let mut arm64_ver = arm64_default;
     if let Some(deploy_target) = deploy_target {
-        let err_ctx = "MACOSX_DEPLOYMENT_TARGET is invalid";
-        let mut parts = deploy_target.split('.');
-        let major = parts.next().context(err_ctx)?;
-        let major: u16 = major.parse().context(err_ctx)?;
-        let minor = parts.next().context(err_ctx)?;
-        let minor: u16 = minor.parse().context(err_ctx)?;
+        let (major, minor) =
+            parse_apple_deployment_target(deploy_target, "MACOSX_DEPLOYMENT_TARGET is invalid")?;
         if (major, minor) > x86_64_default {
             x86_64_ver = (major, minor);
         }
@@ -240,13 +260,7 @@ fn macosx_deployment_target(
 /// Get the iOS deployment target version
 fn iphoneos_deployment_target(deploy_target: Option<&str>) -> Result<(u16, u16)> {
     let (major, minor) = if let Some(deploy_target) = deploy_target {
-        let err_ctx = "IPHONEOS_DEPLOYMENT_TARGET is invalid";
-        let mut parts = deploy_target.split('.');
-        let major = parts.next().context(err_ctx)?;
-        let major: u16 = major.parse().context(err_ctx)?;
-        let minor = parts.next().context(err_ctx)?;
-        let minor: u16 = minor.parse().context(err_ctx)?;
-        (major, minor)
+        parse_apple_deployment_target(deploy_target, "IPHONEOS_DEPLOYMENT_TARGET is invalid")?
     } else {
         (13, 0)
     };
@@ -270,39 +284,56 @@ fn python_macosx_target_version(version: (u16, u16)) -> (u16, u16) {
 /// This is also used by `compile.rs` to set `MACOSX_DEPLOYMENT_TARGET` for
 /// the cargo build, so it has `pub(crate)` visibility.
 pub(crate) fn rustc_macosx_target_version(target: &str) -> (u16, u16) {
+    use std::collections::HashMap;
+    use std::ffi::OsString;
     use std::process::{Command, Stdio};
+    use std::sync::{Mutex, OnceLock};
     use target_lexicon::OperatingSystem;
 
-    // On rustc 1.71.0+ we can use `rustc --print deployment-target`
-    if let Ok(output) = Command::new("rustc")
-        .stderr(Stdio::piped())
-        .stdout(Stdio::piped())
-        .env_remove("MACOSX_DEPLOYMENT_TARGET")
-        .args(["--target", target])
-        .args(["--print", "deployment-target"])
-        .output()
-        && output.status.success()
+    type CacheKey = (String, Option<OsString>, Option<OsString>, Option<OsString>);
+    static CACHE: OnceLock<Mutex<HashMap<CacheKey, (u16, u16)>>> = OnceLock::new();
+    let rustc_env = env::var_os("RUSTC").filter(|v| !v.is_empty());
+    let key = (
+        target.to_string(),
+        rustc_env.clone(),
+        env::var_os("RUSTUP_TOOLCHAIN"),
+        env::var_os("PATH"),
+    );
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(&cached) = guard.get(&key)
     {
-        let target_version = std::str::from_utf8(&output.stdout)
-            .unwrap()
-            .split('=')
-            .next_back()
-            .and_then(|v| v.trim().split_once('.'));
-        if let Some((major, minor)) = target_version {
-            let major: u16 = major.parse().unwrap();
-            let minor: u16 = minor.parse().unwrap();
-            return (major, minor);
-        }
+        return cached;
     }
 
+    let rustc_bin = rustc_env.unwrap_or_else(|| OsString::from("rustc"));
     let fallback_version = if target == "aarch64-apple-darwin" {
         (11, 0)
     } else {
         (10, 7)
     };
 
-    let rustc_target_version = || -> Result<(u16, u16)> {
-        let cmd = Command::new("rustc")
+    let probed = (|| -> Option<(u16, u16)> {
+        // On rustc 1.71.0+ we can use `rustc --print deployment-target`
+        if let Ok(output) = Command::new(&rustc_bin)
+            .stderr(Stdio::piped())
+            .stdout(Stdio::piped())
+            .env_remove("MACOSX_DEPLOYMENT_TARGET")
+            .args(["--target", target])
+            .args(["--print", "deployment-target"])
+            .output()
+            && output.status.success()
+            && let Ok(stdout) = std::str::from_utf8(&output.stdout)
+            && let Some((major, minor)) = stdout
+                .split('=')
+                .next_back()
+                .and_then(|v| v.trim().split_once('.'))
+            && let (Ok(major), Ok(minor)) = (major.parse::<u16>(), minor.parse::<u16>())
+        {
+            return Some((major, minor));
+        }
+
+        let cmd = Command::new(&rustc_bin)
             .arg("-Z")
             .arg("unstable-options")
             .arg("--print")
@@ -312,28 +343,28 @@ pub(crate) fn rustc_macosx_target_version(target: &str) -> (u16, u16) {
             .env("RUSTC_BOOTSTRAP", "1")
             .env_remove("MACOSX_DEPLOYMENT_TARGET")
             .output()
-            .context("Failed to run rustc to get the target spec")?;
-        let stdout = String::from_utf8(cmd.stdout).context("rustc output is not valid utf-8")?;
-        let spec: serde_json::Value =
-            serde_json::from_str(&stdout).context("rustc output is not valid json")?;
-        let llvm_target = spec
-            .as_object()
-            .context("rustc output is not a json object")?
-            .get("llvm-target")
-            .context("rustc output does not contain llvm-target")?
-            .as_str()
-            .context("llvm-target is not a string")?;
-        let triple = llvm_target.parse::<target_lexicon::Triple>();
-        let (major, minor) = match triple.map(|t| t.operating_system) {
-            Ok(
-                OperatingSystem::MacOSX(Some(deployment_target))
-                | OperatingSystem::Darwin(Some(deployment_target)),
-            ) => (deployment_target.major, u16::from(deployment_target.minor)),
-            _ => fallback_version,
-        };
-        Ok((major, minor))
-    };
-    rustc_target_version().unwrap_or(fallback_version)
+            .ok()?;
+        let stdout = String::from_utf8(cmd.stdout).ok()?;
+        let spec: serde_json::Value = serde_json::from_str(&stdout).ok()?;
+        let llvm_target = spec.as_object()?.get("llvm-target")?.as_str()?;
+        let triple = llvm_target.parse::<target_lexicon::Triple>().ok()?;
+        match triple.operating_system {
+            OperatingSystem::MacOSX(Some(deployment_target))
+            | OperatingSystem::Darwin(Some(deployment_target)) => {
+                Some((deployment_target.major, u16::from(deployment_target.minor)))
+            }
+            _ => None,
+        }
+    })();
+
+    if let Some(resolved) = probed {
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(key, resolved);
+        }
+        resolved
+    } else {
+        fallback_version
+    }
 }
 
 /// Resolve the platform tag for `wasm32-unknown-emscripten`.
@@ -386,7 +417,8 @@ fn emscripten_platform_tag() -> Result<String> {
 }
 
 fn pep783_emscripten_platform_tag(version: &str) -> String {
-    format!("pyemscripten_{version}_wasm32")
+    let normalized = version.replace(['.', '-'], "_");
+    format!("pyemscripten_{normalized}_wasm32")
 }
 
 /// Resolve the platform tag for `wasm32-wasip1` / `wasm32-wasip2`.
@@ -471,6 +503,13 @@ fn emcc_version() -> Result<String> {
         .arg("-dumpversion")
         .output()
         .context("Failed to run emcc to get the version")?;
+    if !emcc.status.success() {
+        bail!(
+            "emcc -dumpversion failed with {}: {}",
+            emcc.status,
+            String::from_utf8_lossy(&emcc.stderr).trim()
+        );
+    }
     let ver = String::from_utf8(emcc.stdout)?;
     let mut trimmed = ver.trim();
     trimmed = trimmed.strip_suffix("-git").unwrap_or(trimmed);
@@ -489,6 +528,13 @@ fn clang_target_triple() -> Result<String> {
         .arg("-dumpmachine")
         .output()
         .context("Failed to run clang to get the target triple")?;
+    if !output.status.success() {
+        bail!(
+            "clang -dumpmachine failed with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
     let target_triple = String::from_utf8(output.stdout)?;
     Ok(target_triple.trim().to_string())
 }

@@ -248,7 +248,7 @@ pub struct SbomConfig {
 /// ]
 /// ```
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub enum FeatureSpec {
     /// A plain feature name, always enabled
@@ -755,6 +755,19 @@ impl PyProjectToml {
                 packaging tools such as pip will not use maturin to build this project."
         );
         false
+    }
+
+    /// Returns true if version information is specified correctly or no project table is present.
+    pub fn has_valid_version_info(&self) -> bool {
+        let Some(project) = &self.project else {
+            return true;
+        };
+        let has_static_version = project.version.is_some();
+        let has_dynamic_version = project
+            .dynamic
+            .as_ref()
+            .is_some_and(|d| d.iter().any(|s| s == "version"));
+        has_static_version != has_dynamic_version
     }
 
     /// Having a pyproject.toml project table with neither `version` nor `dynamic = ['version']`

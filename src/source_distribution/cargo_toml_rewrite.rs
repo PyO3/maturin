@@ -43,19 +43,38 @@ pub(super) fn rewrite_cargo_toml(
                 document.remove("workspace");
             }
         } else {
-            // Build a set of relative directory paths (from workspace root) for
-            // all known path dependencies. Workspace `members` entries are
-            // directory paths, not crate names, so we must compare against the
-            // actual directory of each dependency rather than its name.
+            // Build a set of normalized relative directory paths (from this workspace
+            // manifest's directory) for all known path dependencies in this workspace.
+            // Use `relative_path` so out-of-tree workspace members (e.g. `../sibling`)
+            // and symlink-mismatched paths are matched accurately.
+            let manifest_dir = manifest_path.parent().unwrap_or_else(|| Path::new(""));
+            let norm_manifest_dir = normalize_path(manifest_dir);
+            let canon_manifest_dir = dunce::canonicalize(manifest_dir).ok();
             let relative_dep_dirs: HashSet<String> = known_path_deps
                 .values()
                 .filter_map(|path_dep| {
-                    let manifest_rel = path_dep
-                        .manifest_path
-                        .strip_prefix(&path_dep.workspace_root)
-                        .ok()?;
-                    // Strip the trailing `Cargo.toml` to get the directory
-                    manifest_rel.parent().and_then(|p| p.to_slash()).map(|s| {
+                    let dep_workspace_matches = normalize_path(&path_dep.workspace_root)
+                        == norm_manifest_dir
+                        || canon_manifest_dir.as_ref().is_some_and(|cm| {
+                            dunce::canonicalize(&path_dep.workspace_root)
+                                .map(|cw| cw == *cm)
+                                .unwrap_or(false)
+                        });
+                    if !dep_workspace_matches {
+                        return None;
+                    }
+                    let dep_dir = path_dep.manifest_path.parent()?;
+                    let rel =
+                        if let Ok(r) = normalize_path(dep_dir).strip_prefix(&norm_manifest_dir) {
+                            r.to_path_buf()
+                        } else if let (Some(cm), Ok(cd)) =
+                            (canon_manifest_dir.as_ref(), dunce::canonicalize(dep_dir))
+                        {
+                            relative_path(cm, &cd)
+                        } else {
+                            relative_path(&norm_manifest_dir, dep_dir)
+                        };
+                    rel.to_slash().map(|s| {
                         if s.is_empty() {
                             ".".into()
                         } else {
@@ -69,10 +88,21 @@ pub(super) fn rewrite_cargo_toml(
             for member in members {
                 if let toml_edit::Value::String(s) = member {
                     let member_path = s.value();
+                    let norm_member = normalize_path(Path::new(member_path));
+                    let norm_member_str = norm_member
+                        .to_slash()
+                        .map(|s| {
+                            if s.is_empty() {
+                                ".".to_string()
+                            } else {
+                                s.into_owned()
+                            }
+                        })
+                        .unwrap_or_else(|| member_path.to_string());
                     // See https://github.com/rust-lang/cargo/blob/0de91c89e6479016d0ed8719fdc2947044335b36/src/cargo/util/restricted_names.rs#L119-L122
                     let is_glob_pattern = member_path.contains(['*', '?', '[', ']']);
                     if is_glob_pattern {
-                        let pattern = glob::Pattern::new(member_path).with_context(|| {
+                        let pattern = glob::Pattern::new(&norm_member_str).with_context(|| {
                             format!(
                                 "Invalid `workspace.members` glob pattern: {} in {}",
                                 member_path,
@@ -82,7 +112,7 @@ pub(super) fn rewrite_cargo_toml(
                         if relative_dep_dirs.iter().any(|dir| pattern.matches(dir)) {
                             new_members.push(member_path);
                         }
-                    } else if relative_dep_dirs.contains(member_path) {
+                    } else if relative_dep_dirs.contains(&norm_member_str) {
                         new_members.push(member_path);
                     }
                 }
@@ -481,6 +511,22 @@ enum DepSource {
     Registry(String),
 }
 
+fn normalize_cfg_expr(expr: &str) -> String {
+    let mut out = String::with_capacity(expr.len());
+    let mut in_quotes = false;
+    for ch in expr.chars() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            out.push(ch);
+        } else if !in_quotes && ch.is_ascii_whitespace() {
+            continue;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Finds a resolved dependency by name in the package metadata.
 fn find_resolved_dep(
     resolved: &cargo_metadata::Package,
@@ -488,23 +534,26 @@ fn find_resolved_dep(
     target: Option<&str>,
     kind: DependencyKind,
 ) -> Option<ResolvedDep> {
+    let canonical_target = target.map(normalize_cfg_expr);
+
     resolved.dependencies.iter().find_map(|d| {
-        let matches_name = d.rename.as_deref() == Some(name) || d.name == name;
-        if !matches_name {
+        let dep_key = d.rename.as_deref().unwrap_or(&d.name);
+        if dep_key != name {
             return None;
         }
         if d.kind != kind {
             return None;
         }
-        if let Some(target_str) = target
-            && d.target.as_ref().map(|t| t.to_string()).as_deref() != Some(target_str)
-        {
-            return None;
+        match (&canonical_target, &d.target) {
+            (None, None) => {}
+            (Some(expected), Some(actual))
+                if normalize_cfg_expr(&actual.to_string()) == *expected => {}
+            _ => return None,
         }
 
         let package = d.rename.as_ref().map(|_| d.name.clone());
         let source = if let Some(dep_path) = d.path.as_ref() {
-            let manifest_dir = resolved.manifest_path.parent().unwrap();
+            let manifest_dir = resolved.manifest_path.parent()?;
             DepSource::Path(relative_path(
                 manifest_dir.as_std_path(),
                 dep_path.as_std_path(),
@@ -592,7 +641,11 @@ fn merge_registry_workspace_dependency(
         table.remove("optional");
     }
     if !dep.default_features {
+        table.remove("default_features");
         table.insert("default-features", toml_edit::value(false));
+    } else {
+        table.remove("default-features");
+        table.remove("default_features");
     }
     if !dep.features.is_empty() {
         let mut arr = toml_edit::Array::new();
@@ -615,7 +668,8 @@ fn resolved_dep_to_toml(
     dep: &ResolvedDep,
     workspace_dependency: Option<&toml_edit::Item>,
 ) -> toml_edit::Item {
-    if matches!(dep.source, DepSource::CratesIo)
+    if (matches!(dep.source, DepSource::CratesIo)
+        || (matches!(dep.source, DepSource::Registry(_)) && workspace_dependency.is_none()))
         && dep.default_features
         && !dep.optional
         && dep.features.is_empty()
@@ -631,7 +685,12 @@ fn resolved_dep_to_toml(
         }
         DepSource::Path(path) => {
             let path_str = path.to_slash().unwrap_or_else(|| path.to_string_lossy());
-            table.insert("path", path_str.as_ref().into());
+            let path_val = if path_str.is_empty() {
+                "."
+            } else {
+                path_str.as_ref()
+            };
+            table.insert("path", path_val.into());
             if dep.req != "*" {
                 table.insert("version", dep.req.as_str().into());
             }
@@ -652,9 +711,10 @@ fn resolved_dep_to_toml(
             }
         }
         DepSource::Registry(_registry_index) => {
-            return workspace_dependency
-                .map(|item| merge_registry_workspace_dependency(item, dep))
-                .unwrap_or_else(|| toml_edit::value(dep.req.as_str()));
+            if let Some(item) = workspace_dependency {
+                return merge_registry_workspace_dependency(item, dep);
+            }
+            table.insert("version", dep.req.as_str().into());
         }
     }
 
@@ -695,15 +755,24 @@ pub(super) fn rewrite_cargo_toml_targets(
         manifest_path.display()
     );
 
-    let manifest_dir = manifest_path.parent().unwrap();
+    // Prefer `package_metadata.manifest_path.parent()` since it comes from the same
+    // `cargo metadata` invocation as `target.src_path` (avoiding symlink/prefix mismatch).
+    let metadata_manifest_dir = package_metadata
+        .manifest_path
+        .parent()
+        .map(|p| p.as_std_path());
+    let caller_manifest_dir = manifest_path.parent();
 
     let normalize = |path: &Path| -> PathBuf {
-        let path = if path.is_absolute() {
-            path.strip_prefix(manifest_dir).unwrap_or(path)
+        let stripped = if path.is_absolute() {
+            metadata_manifest_dir
+                .and_then(|dir| path.strip_prefix(dir).ok())
+                .or_else(|| caller_manifest_dir.and_then(|dir| path.strip_prefix(dir).ok()))
+                .unwrap_or(path)
         } else {
             path
         };
-        normalize_path(path)
+        normalize_path(stripped)
     };
 
     let target_src_path =

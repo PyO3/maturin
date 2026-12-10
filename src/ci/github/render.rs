@@ -134,7 +134,7 @@ fn workflow_header() -> String {
             if index == 0 {
                 env!("CARGO_PKG_NAME").to_string()
             } else {
-                arg
+                arg.replace(['\r', '\n'], " ")
             }
         })
         .collect::<Vec<String>>()
@@ -212,19 +212,21 @@ fn emit_platform_job(
         targets,
     );
 
-    if context.is_abi3 {
-        emit_free_threaded_setup(&mut y, platform, context.min_python_minor);
+    if context.is_abi3 && !matches!(platform, Platform::Emscripten | Platform::Android) {
+        let ft_version = free_threaded_python_version(context.min_python_minor);
+        emit_free_threaded_setup(&mut y, platform, &ft_version);
+        let ft_suffix = format!(" -i python{ft_version}");
         emit_build_step(
             &mut y,
             "Build free-threaded wheels",
             &maturin_args,
             &extra_args_suffix,
-            " -i python3.14t",
+            &ft_suffix,
             targets,
         );
     }
 
-    emit_upload_wheels_step(&mut y, platform);
+    emit_upload_wheels_step(&mut y, platform, has_duplicate_targets(targets));
 
     if context.resolved.pytest {
         let chdir = pytest_chdir_prefix(context.cli);
@@ -238,10 +240,26 @@ fn emit_platform_job(
     }
 }
 
+fn has_duplicate_targets(targets: &[ResolvedTarget]) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    targets.iter().any(|t| !seen.insert(t.target.as_str()))
+}
+
 fn emit_target_matrix(y: &mut Yaml, targets: &[ResolvedTarget]) {
     if targets.is_empty() {
         return;
     }
+
+    let duplicate_targets = has_duplicate_targets(targets);
+    let mut target_totals: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::new();
+    if duplicate_targets {
+        for target in targets {
+            *target_totals.entry(target.target.as_str()).or_insert(0) += 1;
+        }
+    }
+    let mut target_indices: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::new();
 
     y.line("strategy:")
         .indent()
@@ -250,10 +268,24 @@ fn emit_target_matrix(y: &mut Yaml, targets: &[ResolvedTarget]) {
         .line("platform:")
         .indent();
     for target in targets {
-        y.line(format!("- runner: {}", target.runner)).indent();
-        y.line(format!("target: {}", target.target));
+        y.list_field("runner", &target.runner).indent();
+        y.field("target", &target.target);
+        if duplicate_targets {
+            let total = target_totals
+                .get(target.target.as_str())
+                .copied()
+                .unwrap_or(1);
+            let artifact_name = if total > 1 {
+                let idx = target_indices.entry(target.target.as_str()).or_insert(0);
+                *idx += 1;
+                format!("{}-{idx}", target.target)
+            } else {
+                target.target.clone()
+            };
+            y.field("artifact_name", &artifact_name);
+        }
         if let Some(python_arch) = &target.python_arch {
-            y.line(format!("python_arch: {python_arch}"));
+            y.field("python_arch", python_arch);
         }
         emit_varying_matrix_fields(y, targets, target);
         y.dedent();
@@ -341,16 +373,17 @@ fn emit_python_setup(y: &mut Yaml, platform: Platform, min_python_minor: Option<
     y.dedent_by(2);
 }
 
-fn emit_free_threaded_setup(y: &mut Yaml, platform: Platform, min_python_minor: Option<u8>) {
+fn free_threaded_python_version(min_python_minor: Option<u8>) -> String {
+    match min_python_minor {
+        Some(minor) if minor > 14 => format!("3.{minor}t"),
+        _ => "3.14t".to_string(),
+    }
+}
+
+fn emit_free_threaded_setup(y: &mut Yaml, platform: Platform, python_version: &str) {
     if !matches!(platform, Platform::Windows | Platform::Macos) {
         return;
     }
-
-    let python_version = if matches!(min_python_minor, Some(minor) if minor > 14) {
-        format!("3.{}t", min_python_minor.unwrap())
-    } else {
-        "3.14t".to_string()
-    };
 
     y.line("- uses: actions/setup-python@v6")
         .indent()
@@ -419,15 +452,35 @@ fn pytest_chdir_prefix(cli: &GenerateCI) -> String {
     cli.manifest_path
         .as_ref()
         .and_then(|manifest_path| {
-            (manifest_path != Path::new("Cargo.toml"))
-                .then(|| manifest_path.parent().unwrap().display().to_string())
+            if manifest_path == Path::new("Cargo.toml") {
+                return None;
+            }
+            let parent = manifest_path.parent()?;
+            if parent.as_os_str().is_empty() || parent == Path::new(".") {
+                return None;
+            }
+            Some(parent.display().to_string())
         })
-        .map(|parent| format!("cd {parent} && "))
+        .map(|parent| {
+            let safe = parent
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '-'));
+            if safe {
+                format!("cd {parent} && ")
+            } else {
+                format!("cd '{}' && ", parent.replace('\'', "'\\''"))
+            }
+        })
         .unwrap_or_default()
 }
 
-fn emit_upload_wheels_step(y: &mut Yaml, platform: Platform) {
-    let artifact_name = format!("wheels-{platform}-{}", gha_expr("matrix.platform.target"));
+fn emit_upload_wheels_step(y: &mut Yaml, platform: Platform, duplicate_targets: bool) {
+    let suffix_expr = if duplicate_targets {
+        "matrix.platform.artifact_name"
+    } else {
+        "matrix.platform.target"
+    };
+    let artifact_name = format!("wheels-{platform}-{}", gha_expr(suffix_expr));
 
     y.line("- name: Upload wheels")
         .indent()
@@ -457,7 +510,7 @@ fn emit_sdist_job(conf: &mut String, cli: &GenerateCI) {
         .line("with:")
         .indent()
         .line("command: sdist")
-        .line(format!("args: --out dist{manifest_args}"))
+        .field("args", &format!("--out dist{manifest_args}"))
         .dedent_by(2)
         .line("- name: Upload sdist")
         .indent()
@@ -483,7 +536,7 @@ fn emit_release_job(conf: &mut String, resolved: &ResolvedCIConfig, needs: &[Str
     y.line(format!("needs: [{}]", needs.join(", ")));
 
     if let Some(environment) = &resolved.publishing_environment {
-        y.line(format!("environment: {environment}"));
+        y.field("environment", environment);
     }
 
     emit_release_permissions(&mut y, resolved);
@@ -491,13 +544,18 @@ fn emit_release_job(conf: &mut String, resolved: &ResolvedCIConfig, needs: &[Str
 }
 
 fn emit_release_permissions(y: &mut Yaml, resolved: &ResolvedCIConfig) {
+    let needs_id_token = resolved.trusted_publishing || !resolved.skip_attestation;
+    let needs_attestations = !resolved.skip_attestation;
+    if !needs_id_token && !needs_attestations {
+        return;
+    }
     y.line("permissions:");
     y.indent();
-    y.line("# Use to sign the release artifacts");
-    y.line("id-token: write");
-    y.line("# Used to upload release artifacts");
-    y.line("contents: write");
-    if !resolved.skip_attestation {
+    if needs_id_token {
+        y.line("# Used to sign the release artifacts and/or publish via OIDC");
+        y.line("id-token: write");
+    }
+    if needs_attestations {
         y.line("# Used to generate artifact attestation");
         y.line("attestations: write");
     }
@@ -689,7 +747,9 @@ fn emit_musllinux_pytest(y: &mut Yaml, project_name: &str, chdir: &str) {
         "  pip install {project_name} --no-index --no-deps --find-links dist --force-reinstall"
     ));
     y.line(format!("  pip install {project_name} pytest"));
-    y.line(format!("  {chdir}pytest"));
+    // Escape any single quotes in `chdir` for the outer `sh -c '...'` string.
+    let chdir_in_sh_c = chdir.replace('\'', "'\\''");
+    y.line(format!("  {chdir_in_sh_c}pytest"));
     y.line("'")
         .dedent_by(2)
         .line("- name: pytest")
@@ -787,9 +847,10 @@ fn emit_build_step(
         .line("with:")
         .indent();
     y.line(format!("target: {}", gha_expr(MATRIX_TARGET)));
-    y.line(format!(
-        "args: --release --out dist{maturin_args}{extra_args_suffix}{extra_suffix}"
-    ));
+    y.field(
+        "args",
+        &format!("--release --out dist{maturin_args}{extra_suffix}{extra_args_suffix}"),
+    );
     y.line(format!(
         "sccache: {}",
         gha_expr("!startsWith(github.ref, 'refs/tags/')")
@@ -810,7 +871,7 @@ fn emit_maturin_action_field(
 ) {
     if let Some(uniform_value) = uniform_field(targets, accessor) {
         if let Some(value) = uniform_value {
-            y.line(format!("{field_name}: {value}"));
+            y.field(field_name, &value);
         }
     } else {
         y.line(format!(
@@ -829,12 +890,12 @@ fn emit_varying_matrix_fields(
         if uniform_field(all_targets, accessor).is_none()
             && let Some(value) = accessor(target)
         {
-            y.line(format!("{matrix_key}: {value}"));
+            y.field(matrix_key, value);
         }
     }
     if uniform_field(all_targets, |target| target.extra_args.as_deref()).is_none()
         && let Some(value) = &target.extra_args
     {
-        y.line(format!("extra_args: {value}"));
+        y.field("extra_args", value);
     }
 }

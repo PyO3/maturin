@@ -10,7 +10,7 @@ use fs_err as fs;
 use ignore::WalkBuilder;
 use indexmap::IndexMap;
 use normpath::PathExt as _;
-use tracing::{debug, trace};
+use tracing::debug;
 
 use crate::Metadata24;
 use crate::PyProjectToml;
@@ -153,6 +153,40 @@ fn has_cachedir_tag(dir: &Path) -> bool {
         .is_ok_and(|()| signature == CACHEDIR_TAG_SIGNATURE)
 }
 
+fn build_dir_gitignore(dir: &Path, in_git_repo: bool) -> Option<ignore::gitignore::Gitignore> {
+    let mut gb = ignore::gitignore::GitignoreBuilder::new(dir);
+    let mut added = false;
+    if in_git_repo {
+        let gitignore = dir.join(".gitignore");
+        if gitignore.is_file() {
+            if let Some(err) = gb.add(&gitignore) {
+                debug!("Ignoring error in {}: {err}", gitignore.display());
+            }
+            added = true;
+        }
+    }
+    let ignore_file = dir.join(".ignore");
+    if ignore_file.is_file() {
+        if let Some(err) = gb.add(&ignore_file) {
+            debug!("Ignoring error in {}: {err}", ignore_file.display());
+        }
+        added = true;
+    }
+    if !added {
+        return None;
+    }
+    match gb.build() {
+        Ok(gi) => Some(gi),
+        Err(err) => {
+            debug!(
+                "Failed to build ignore matcher for {}: {err}",
+                dir.display()
+            );
+            None
+        }
+    }
+}
+
 /// Adds the python part of a mixed project to the writer,
 pub fn write_python_part(
     writer: &mut VirtualWriter<WheelWriter>,
@@ -172,42 +206,114 @@ pub fn write_python_part(
         }
         python_packages.push(package_path);
     }
-
-    for absolute in WalkBuilder::new(&project_layout.project_root)
-        .hidden(false)
-        .parents(false)
-        .git_global(false)
-        .git_exclude(false)
-        .filter_entry(skip_build_dirs(target_dir, &python_packages))
-        .build()
-    {
-        let absolute = match absolute {
-            Ok(entry) => entry.into_path(),
-            Err(err) => {
-                // Skip errors for paths that don't need to be included, e.g. for directories
-                // that we don't have permissions for.
-                if let ignore::Error::WithPath { path, .. } = &err
-                    && !python_packages.iter().any(|pkg| path.starts_with(pkg))
-                {
-                    // Log priority logging, we're only looking at the directory at all due to
-                    // a particularity in how we're doing path traversal.
-                    trace!(
-                        "Skipping inaccessible path {} due to read error: {err}",
-                        path.display()
-                    );
-                    continue;
-                }
-                return Err(err.into());
-            }
-        };
-        if !python_packages
+    // Deduplicate nested packages (e.g. `["pkg", "pkg/sub"]`) so files in
+    // subdirectories are never visited twice.
+    let all_packages = python_packages.clone();
+    python_packages.retain(|pkg| {
+        !all_packages
             .iter()
-            .any(|path| absolute.starts_with(path))
-        {
-            continue;
+            .any(|other| other != pkg && pkg.starts_with(other))
+    });
+
+    // Walk each Python package directory directly rather than walking all of `project_root`.
+    // This supports `python-source` directories located outside `project_root` (e.g. `../python`)
+    // and avoids scanning unrelated project trees (such as `node_modules` or sibling crates).
+    // Keep `.parents(false)` so ancestor ignore files above `project_root` (e.g. a monorepo
+    // `.gitignore` ignoring `vendor/`) cannot silently exclude this project's Python sources;
+    // instead, apply ignore files only from `project_root` down to `package_root.parent()`.
+    let in_git_repo = project_layout
+        .project_root
+        .ancestors()
+        .any(|dir| dir.join(".git").exists() || dir.join(".jj").exists());
+    for package_root in &python_packages {
+        let mut ignore_dirs = Vec::new();
+        if let Ok(rel) = package_root.strip_prefix(&project_layout.project_root) {
+            let mut cur = project_layout.project_root.clone();
+            if rel.components().next().is_some() {
+                ignore_dirs.push(cur.clone());
+                if let Some(parent_rel) = rel.parent() {
+                    for comp in parent_rel.components() {
+                        cur.push(comp);
+                        ignore_dirs.push(cur.clone());
+                    }
+                }
+            }
         }
-        let relative = absolute.strip_prefix(python_dir).unwrap();
-        if !absolute.is_dir() {
+        // Build per-directory `Gitignore` matchers anchored at each ancestor dir
+        // between `project_root` and `package_root.parent()` so anchored patterns
+        // like `pkg/sub` in `project_root/.gitignore` resolve relative to `project_root`
+        // rather than `package_root` (unlike `WalkBuilder::add_ignore`).
+        let ancestor_ignores: Vec<_> = ignore_dirs
+            .iter()
+            .filter_map(|dir| build_dir_gitignore(dir, in_git_repo))
+            .collect();
+        let pkg_root_owned = package_root.clone();
+        let child_ignore_cache: std::sync::Mutex<
+            std::collections::HashMap<PathBuf, Option<ignore::gitignore::Gitignore>>,
+        > = std::sync::Mutex::new(std::collections::HashMap::new());
+        let skip_build = skip_build_dirs(target_dir, &python_packages);
+        let mut builder = WalkBuilder::new(package_root);
+        builder
+            .hidden(false)
+            .parents(false)
+            .git_global(false)
+            .git_exclude(false)
+            .filter_entry(move |entry| {
+                if !skip_build(entry) {
+                    return false;
+                }
+                if ancestor_ignores.is_empty() {
+                    return true;
+                }
+                let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+                let ancestor_ignored = ancestor_ignores.iter().rev().find_map(|gi| {
+                    match gi.matched_path_or_any_parents(entry.path(), is_dir) {
+                        ignore::Match::Ignore(_) => Some(true),
+                        ignore::Match::Whitelist(_) => Some(false),
+                        ignore::Match::None => None,
+                    }
+                });
+                if ancestor_ignored != Some(true) {
+                    return true;
+                }
+                // Before honoring an ancestor ignore rule, check whether any `.gitignore`
+                // / `.ignore` inside `package_root` overrides it with a `!negation` rule
+                // (preserving git's child-before-parent precedence).
+                let mut cache = child_ignore_cache.lock().unwrap();
+                let mut dir = entry.path().parent();
+                while let Some(d) = dir {
+                    if !d.starts_with(&pkg_root_owned) {
+                        break;
+                    }
+                    let matcher = cache
+                        .entry(d.to_path_buf())
+                        .or_insert_with(|| build_dir_gitignore(d, in_git_repo));
+                    if let Some(gi) = matcher {
+                        match gi.matched_path_or_any_parents(entry.path(), is_dir) {
+                            ignore::Match::Whitelist(_) => return true,
+                            ignore::Match::Ignore(_) => return false,
+                            ignore::Match::None => {}
+                        }
+                    }
+                    if d == pkg_root_owned {
+                        break;
+                    }
+                    dir = d.parent();
+                }
+                false
+            });
+        for entry in builder.build() {
+            let absolute = entry?.into_path();
+            if absolute.is_dir() {
+                continue;
+            }
+            let relative = absolute.strip_prefix(python_dir).with_context(|| {
+                format!(
+                    "Python source file {} is not under python dir {}",
+                    absolute.display(),
+                    python_dir.display()
+                )
+            })?;
             if is_develop_build_artifact(relative, &project_layout.extension_name) {
                 debug!("Ignoring develop build artifact {}", relative.display());
                 continue;
@@ -215,7 +321,7 @@ pub fn write_python_part(
             let mode = file_permission_mode(&absolute)?;
             writer
                 .add_file(relative, &absolute, permission_is_executable(mode))
-                .context(format!("Failed to add file from {}", absolute.display()))?;
+                .with_context(|| format!("Failed to add file from {}", absolute.display()))?;
         }
     }
 
@@ -288,6 +394,7 @@ fn add_data_subdir(
 ) -> Result<()> {
     for file in WalkBuilder::new(subdir_path)
         .standard_filters(false)
+        .follow_links(true)
         .build()
     {
         let file = file?;
@@ -300,29 +407,11 @@ fn add_data_subdir(
         })?;
         let relative = metadata24.get_data_dir().join(relative_path);
 
-        if file.path_is_symlink() {
-            // Copy the actual file contents, not the link, so that you can create a
-            // data directory by joining different data sources
-            let link_target = fs::read_link(file.path())?;
-            let source = if link_target.is_absolute() {
-                link_target
-            } else {
-                file.path()
-                    .parent()
-                    .with_context(|| {
-                        format!(
-                            "Data symlink {} has no parent directory",
-                            file.path().display()
-                        )
-                    })?
-                    .join(link_target)
-            };
-            let mode = file_permission_mode(&source)?;
-            writer.add_file(relative, source, permission_is_executable(mode))?;
-        } else if file.path().is_file() {
+        let file_type = file.file_type();
+        if file_type.is_some_and(|ft| ft.is_file()) {
             let mode = file_permission_mode(file.path())?;
             writer.add_file(relative, file.path(), permission_is_executable(mode))?;
-        } else if file.path().is_dir() {
+        } else if file_type.is_some_and(|ft| ft.is_dir()) {
             // Intentionally ignored
         } else {
             bail!("Can't handle data dir entry {}", file.path().display());
@@ -377,32 +466,51 @@ pub fn write_dist_info(
         return write_dist_info_from_dir(writer, &dist_info_dir, &pre_existing, tags);
     }
 
-    writer.add_bytes(
+    // Structural wheel metadata files must never be dropped by user `exclude` globs.
+    writer.add_bytes_force(
         dist_info_dir.join("METADATA"),
         None,
         metadata24.to_file_contents()?.as_bytes(),
         false,
     )?;
 
-    writer.add_bytes(
+    writer.add_bytes_force(
         dist_info_dir.join("WHEEL"),
         None,
         wheel_file(tags)?.as_bytes(),
         false,
     )?;
 
-    let mut entry_points = String::new();
+    let mut merged_entry_points: IndexMap<&str, IndexMap<&str, &str>> = IndexMap::new();
     if !metadata24.scripts.is_empty() {
-        entry_points.push_str(&entry_points_txt("console_scripts", &metadata24.scripts));
+        let group = merged_entry_points.entry("console_scripts").or_default();
+        for (k, v) in &metadata24.scripts {
+            group.insert(k.as_str(), v.as_str());
+        }
     }
     if !metadata24.gui_scripts.is_empty() {
-        entry_points.push_str(&entry_points_txt("gui_scripts", &metadata24.gui_scripts));
+        let group = merged_entry_points.entry("gui_scripts").or_default();
+        for (k, v) in &metadata24.gui_scripts {
+            group.insert(k.as_str(), v.as_str());
+        }
     }
     for (entry_type, scripts) in &metadata24.entry_points {
-        entry_points.push_str(&entry_points_txt(entry_type, scripts));
+        if scripts.is_empty() {
+            continue;
+        }
+        let group = merged_entry_points.entry(entry_type.as_str()).or_default();
+        for (k, v) in scripts {
+            group.insert(k.as_str(), v.as_str());
+        }
+    }
+    let mut entry_points = String::new();
+    for (entry_type, scripts) in &merged_entry_points {
+        if !scripts.is_empty() {
+            entry_points.push_str(&entry_points_txt(entry_type, scripts));
+        }
     }
     if !entry_points.is_empty() {
-        writer.add_bytes(
+        writer.add_bytes_force(
             dist_info_dir.join("entry_points.txt"),
             None,
             entry_points.as_bytes(),
@@ -434,7 +542,7 @@ pub fn write_dist_info(
                 .get(path)
                 .cloned()
                 .unwrap_or_else(|| pyproject_dir.join(path));
-            writer.add_file(license_files_dir.join(path), source, false)?;
+            writer.add_file_force(license_files_dir.join(path), source, false)?;
         }
     }
 
@@ -450,7 +558,7 @@ fn write_dist_info_from_dir(
     tags: &[WheelTag],
 ) -> Result<PathBuf> {
     // Always regenerate WHEEL to ensure correct tags for the built wheel
-    writer.add_bytes(
+    writer.add_bytes_force(
         dist_info_dir.join("WHEEL"),
         None,
         wheel_file(tags)?.as_bytes(),
@@ -481,11 +589,11 @@ fn write_dist_info_from_dir(
                             source_dir.display()
                         )
                     })?;
-                    writer.add_file(dist_info_dir.join(rel), sub_entry.path(), false)?;
+                    writer.add_file_force(dist_info_dir.join(rel), sub_entry.path(), false)?;
                 }
             }
         } else {
-            writer.add_file(dist_info_dir.join(&file_name), &entry_path, false)?;
+            writer.add_file_force(dist_info_dir.join(&file_name), &entry_path, false)?;
         }
     }
 
@@ -513,7 +621,7 @@ pub fn write_pth(
             let name = metadata24.get_distribution_escaped();
             let target = format!("{name}.pth");
             debug!("Adding {} from {}", target, python_path);
-            writer.add_bytes(target, None, python_path, false)?;
+            writer.add_bytes_force(target, None, python_path, false)?;
         } else {
             eprintln!(
                 "⚠️ source code path contains non-Unicode sequences, editable installs may not work."
@@ -541,7 +649,17 @@ pub fn write_pth(
 /// Debug info files (`.pdb`, `.dwp`, or files inside `.dSYM` bundles) are also excluded
 /// when their name matches the extension name, since they are re-added from the fresh
 /// build output when appropriate.
-fn is_develop_build_artifact(relative_path: &Path, extension_name: &str) -> bool {
+fn matches_extension_stem(name: &str, extension_name: &str) -> bool {
+    let check = |stem: &str| {
+        stem == extension_name
+            || stem
+                .strip_prefix(extension_name)
+                .is_some_and(|rest| rest.starts_with('.') || rest.starts_with("_d."))
+    };
+    check(name) || name.strip_prefix("lib").is_some_and(check)
+}
+
+pub(crate) fn is_develop_build_artifact(relative_path: &Path, extension_name: &str) -> bool {
     let Some(file_name) = relative_path.file_name() else {
         return false;
     };
@@ -555,19 +673,18 @@ fn is_develop_build_artifact(relative_path: &Path, extension_name: &str) -> bool
         .map(|c| c.as_os_str().to_string_lossy())
         .find(|c| c.ends_with(".dSYM"));
     if let Some(bundle) = dsym_bundle {
-        let bundle = bundle.trim_end_matches(".dSYM");
-        return bundle.starts_with(extension_name)
-            || bundle.starts_with(&format!("lib{extension_name}"));
+        let bundle = bundle.strip_suffix(".dSYM").unwrap_or(&bundle);
+        return matches_extension_stem(bundle, extension_name);
     }
 
     let is_native_ext = file_name.ends_with(".so")
         || file_name.ends_with(".pyd")
         || file_name.ends_with(".dll")
         || file_name.ends_with(".dylib");
+    let is_import_lib = file_name.ends_with(".dll.lib") || file_name.ends_with(".dll.a");
     let is_debuginfo = file_name.ends_with(".pdb") || file_name.ends_with(".dwp");
-    let name_matches = file_name.starts_with(extension_name)
-        || file_name.starts_with(&format!("lib{extension_name}"));
-    (is_native_ext || is_debuginfo) && name_matches
+    (is_native_ext || is_import_lib || is_debuginfo)
+        && matches_extension_stem(&file_name, extension_name)
 }
 
 fn wheel_file(tags: &[WheelTag]) -> Result<String> {
@@ -590,14 +707,14 @@ Root-Is-Purelib: false
 }
 
 /// https://packaging.python.org/specifications/entry-points/
-fn entry_points_txt(
+fn entry_points_txt<K: AsRef<str>, V: AsRef<str>>(
     entry_type: &str,
-    entrypoints: &IndexMap<String, String, impl std::hash::BuildHasher>,
+    entrypoints: &IndexMap<K, V, impl std::hash::BuildHasher>,
 ) -> String {
     entrypoints
         .iter()
         .fold(format!("[{entry_type}]\n"), |text, (k, v)| {
-            text + k + "=" + v + "\n"
+            text + k.as_ref() + "=" + v.as_ref() + "\n"
         })
 }
 
@@ -637,27 +754,18 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     use anyhow::Result;
-    #[cfg(unix)]
     use fs_err as fs;
-    #[cfg(unix)]
     use ignore::overrides::Override;
-    #[cfg(unix)]
     use pep440_rs::Version;
-    #[cfg(unix)]
     use tempfile::TempDir;
-    #[cfg(unix)]
     use zip::ZipArchive;
-    #[cfg(unix)]
     use zip::write::SimpleFileOptions;
 
-    #[cfg(unix)]
     use super::VirtualWriter;
-    #[cfg(unix)]
     use super::WheelWriter;
     #[cfg(unix)]
     use super::add_data;
     use super::wheel_file;
-    #[cfg(unix)]
     use crate::Metadata24;
     use crate::WheelTag;
 
@@ -788,6 +896,88 @@ Tag: cp315-abi3t-manylinux_2_17_x86_64
         assert!(wheel.by_name(&record_name).is_ok());
 
         tmp_dir.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_write_python_part_respects_project_gitignore_not_ancestor() -> Result<()> {
+        use super::{ProjectLayout, write_python_part};
+
+        let outer = TempDir::new()?;
+        // Simulate a monorepo `.git` + `.gitignore` ignoring `vendor/` above `project_root`.
+        fs::create_dir_all(outer.path().join(".git"))?;
+        fs::write(outer.path().join(".gitignore"), "vendor/\n")?;
+
+        let project_root = outer.path().join("vendor").join("my-pkg");
+        let pkg_dir = project_root.join("my_pkg");
+        let generated_dir = pkg_dir.join("my_pkg");
+        fs::create_dir_all(&generated_dir)?;
+        // Anchored pattern relative to `project_root` (mirrors cffi-mixed / uniffi-mixed).
+        fs::write(
+            project_root.join(".gitignore"),
+            "my_pkg/my_pkg\n*.generated.py\n",
+        )?;
+        fs::write(pkg_dir.join(".gitignore"), "!keep.generated.py\n")?;
+        fs::write(pkg_dir.join("__init__.py"), "# kept\n")?;
+        fs::write(
+            pkg_dir.join("keep.generated.py"),
+            "# whitelisted by child\n",
+        )?;
+        fs::write(pkg_dir.join("drop.generated.py"), "# ignored by project\n")?;
+        fs::write(
+            generated_dir.join("math.py"),
+            "# ignored generated binding\n",
+        )?;
+
+        let layout = ProjectLayout {
+            python_module: Some(pkg_dir),
+            python_packages: Vec::new(),
+            rust_module: std::path::PathBuf::from("my_pkg"),
+            extension_name: "my_pkg".to_string(),
+            data: None,
+            project_root: project_root.clone(),
+            python_dir: project_root.clone(),
+        };
+        let metadata = Metadata24::new("my-pkg".to_string(), Version::new([0, 1, 0]));
+        let wheel_dir = outer.path().join("dist");
+        fs::create_dir_all(&wheel_dir)?;
+        let target_dir = project_root.join("target");
+
+        let wheel_writer = WheelWriter::new(
+            "py3-none-any",
+            &wheel_dir,
+            &metadata,
+            SimpleFileOptions::default(),
+        )?;
+        let mut writer = VirtualWriter::new(wheel_writer, Override::empty());
+        write_python_part(&mut writer, &layout, None, &target_dir)?;
+        let wheel_path = writer.finish(
+            &metadata,
+            &project_root,
+            &[WheelTag::new(
+                ["py3".to_string()],
+                ["none".to_string()],
+                ["any".to_string()],
+            )],
+        )?;
+
+        let mut wheel = ZipArchive::new(fs::File::open(&wheel_path)?)?;
+        assert!(
+            wheel.by_name("my_pkg/__init__.py").is_ok(),
+            "ancestor `.gitignore` above project_root must not exclude Python sources"
+        );
+        assert!(
+            wheel.by_name("my_pkg/my_pkg/math.py").is_err(),
+            "anchored `my_pkg/my_pkg` in project_root/.gitignore must exclude generated dir"
+        );
+        assert!(
+            wheel.by_name("my_pkg/keep.generated.py").is_ok(),
+            "child `.gitignore` negation `!keep.generated.py` must override project_root/.gitignore"
+        );
+        assert!(
+            wheel.by_name("my_pkg/drop.generated.py").is_err(),
+            "`*.generated.py` in project_root/.gitignore must exclude non-negated files"
+        );
         Ok(())
     }
 }

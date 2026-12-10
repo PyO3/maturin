@@ -3,7 +3,6 @@ use crate::pyproject_toml::Format;
 use crate::{ModuleWriter, PyProjectToml, SDistWriter, VirtualWriter};
 use anyhow::{Context, Result, bail};
 use ignore::WalkBuilder;
-use normpath::PathExt as _;
 use path_slash::PathExt as _;
 use pyproject_toml::check_pep639_glob;
 use std::collections::HashSet;
@@ -22,7 +21,7 @@ fn parent_relative_metadata_path(field: &str, path: &Path) -> Result<bool> {
         .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
     {
         bail!(
-            "`project.{field}.file` path `{}` must be relative to pyproject.toml",
+            "`{field}` path `{}` must be relative to pyproject.toml",
             path.display()
         );
     }
@@ -65,8 +64,18 @@ pub(super) fn add_pyproject_metadata_files(
     let Some(project) = pyproject.project.as_ref() else {
         return Ok(rewrites);
     };
-    let allowed_metadata_root = allowed_metadata_root.normalize()?.into_path_buf();
-    let project_root = ctx.project_root.normalize()?.into_path_buf();
+    let allowed_metadata_root = dunce::canonicalize(allowed_metadata_root).with_context(|| {
+        format!(
+            "Failed to resolve allowed metadata root `{}`",
+            allowed_metadata_root.display()
+        )
+    })?;
+    let project_root = dunce::canonicalize(&ctx.project_root).with_context(|| {
+        format!(
+            "Failed to resolve sdist project root `{}`",
+            ctx.project_root.display()
+        )
+    })?;
 
     for (field, field_name, path) in project_metadata_paths(project) {
         let mut source = ctx.pyproject_dir.join(path);
@@ -78,14 +87,21 @@ pub(super) fn add_pyproject_metadata_files(
                     path.display()
                 );
             }
-            source = source.normalize()?.into_path_buf();
-            if !source.starts_with(allowed_metadata_root.as_path()) {
+            let canonical_source = dunce::canonicalize(&source).with_context(|| {
+                format!(
+                    "Failed to resolve `{field_name}` path `{}` (expected at `{}`)",
+                    path.display(),
+                    source.display()
+                )
+            })?;
+            if !canonical_source.starts_with(&allowed_metadata_root) {
                 bail!(
                     "`{field_name}` path `{}` resolves outside allowed metadata root `{}`",
                     path.display(),
                     allowed_metadata_root.display()
                 );
             }
+            source = canonical_source;
             target_relative = source
                 .strip_prefix(&project_root)
                 .with_context(|| {
@@ -156,7 +172,13 @@ pub(super) fn add_pyproject_toml(
                 .strip_prefix(&ctx.pyproject_dir)
                 .or_else(|_| python_dir.strip_prefix(&ctx.project_root))
                 .ok()
-                .map(|p| p.to_path_buf())
+                .map(|p| {
+                    if p.as_os_str().is_empty() {
+                        PathBuf::from(".")
+                    } else {
+                        p.to_path_buf()
+                    }
+                })
         } else {
             None
         };
@@ -294,7 +316,12 @@ pub(super) fn add_python_sources(
             .build()
         {
             let source = entry?.into_path();
-            if is_compiled_artifact(&source) {
+            if is_compiled_artifact(&source)
+                || crate::module_writer::is_develop_build_artifact(
+                    &source,
+                    &project.project_layout.extension_name,
+                )
+            {
                 debug!("Ignoring {}", source.display());
                 continue;
             }
@@ -351,10 +378,7 @@ pub(super) fn add_pyproject_metadata(
                 if !license_path.is_file() {
                     continue;
                 }
-                let license_path = license_path
-                    .strip_prefix(pyproject_dir)
-                    .expect("matched path starts with glob root")
-                    .to_path_buf();
+                let license_path = super::strip_prefix_with_fallback(&license_path, pyproject_dir)?;
                 if seen.insert(license_path.clone()) {
                     let target = root_dir.join(&license_path);
                     let source = pyproject_dir.join(&license_path);

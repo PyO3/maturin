@@ -278,7 +278,7 @@ fn install_wheel(
             );
         }
     }
-    if let Err(err) = configure_as_editable(build_context, python, install_backend) {
+    if let Err(err) = configure_as_editable(build_context, python, venv_dir, install_backend) {
         eprintln!("⚠️ Warning: failed to set package as editable: {err}");
     }
     Ok(())
@@ -317,12 +317,15 @@ fn detect_pip_in_use_leftover(stderr: &str) -> Option<&str> {
 fn configure_as_editable(
     build_context: &BuildContext,
     python: &Path,
+    venv_dir: &Path,
     install_backend: &InstallBackend,
 ) -> Result<()> {
-    println!("✏️ Setting installed package as editable");
+    eprintln!("✏️ Setting installed package as editable");
     install_backend.check_supports_show_files(python)?;
     let mut cmd = install_backend.make_command(python);
-    let cmd = cmd.args(["show", "--files", &build_context.project.metadata24.name]);
+    let cmd = cmd
+        .args(["show", "--files", &build_context.project.metadata24.name])
+        .env("VIRTUAL_ENV", venv_dir);
     debug!("running {:?}", cmd);
     let output = cmd.output()?;
     ensure!(output.status.success(), "failed to list package files");
@@ -333,9 +336,14 @@ fn configure_as_editable(
             .pyproject_toml_path
             .parent()
             .ok_or_else(|| anyhow!("failed to get project directory"))?;
-        let uri = Url::from_file_path(project_dir)
+        let canonical_dir =
+            fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+        let uri = Url::from_file_path(&canonical_dir)
             .map_err(|_| anyhow!("failed to convert project directory to file URL"))?;
-        let content = format!("{{\"dir_info\": {{\"editable\": true}}, \"url\": \"{uri}\"}}");
+        let content = serde_json::to_string(&serde_json::json!({
+            "dir_info": { "editable": true },
+            "url": uri.as_str(),
+        }))?;
         fs::write(direct_url_path, content)?;
     }
     Ok(())
@@ -381,14 +389,9 @@ pub fn develop(develop_options: DevelopOptions, venv_dir: &Path) -> Result<()> {
     if release {
         cargo_options.profile = Some("release".to_string());
     }
-    // PGO-optimizing a debug build makes no sense, so `--pgo` implies the
-    // release profile unless another profile was requested explicitly
-    if pgo && cargo_options.profile.is_none() {
-        cargo_options.profile = Some("release".to_string());
-    }
 
     let mut target_triple = cargo_options.target.clone();
-    let target = Target::from_target_triple(cargo_options.target.as_ref())?;
+    let mut target = Target::from_target_triple(cargo_options.target.as_ref())?;
     let python = target.get_venv_python(venv_dir);
 
     // check python platform and architecture
@@ -396,6 +399,7 @@ pub fn develop(develop_options: DevelopOptions, venv_dir: &Path) -> Result<()> {
         && let Some(detected_target) = detect_arch_from_python(&python, &target)
     {
         target_triple = Some(detected_target);
+        target = Target::from_target_triple(target_triple.as_ref())?;
     }
 
     // Store wheel in a unique location so we don't get name clashes with parallel runs
@@ -435,11 +439,12 @@ pub fn develop(develop_options: DevelopOptions, venv_dir: &Path) -> Result<()> {
         .build()?;
 
     // Ensure that version information is present, https://github.com/PyO3/maturin/issues/2416
+    // (`warn_invalid_version_info` already printed the warning during `build_context` construction.)
     if build_context
         .project
         .pyproject_toml
         .as_ref()
-        .is_some_and(|p| !p.warn_invalid_version_info())
+        .is_some_and(|p| !p.has_valid_version_info())
     {
         bail!(
             "Cannot build without valid version information. \
@@ -447,71 +452,86 @@ pub fn develop(develop_options: DevelopOptions, venv_dir: &Path) -> Result<()> {
         );
     }
 
-    let interpreter =
-        PythonInterpreter::check_executable(&python, &target, build_context.project.bridge())?
+    let install_backend = if skip_install {
+        None
+    } else {
+        let interpreter_executable = if let Some(interp) = build_context.python.interpreter.first()
+        {
+            interp.executable.clone()
+        } else {
+            PythonInterpreter::check_executable(
+                &python,
+                &build_context.project.target,
+                build_context.project.bridge(),
+            )?
             .ok_or_else(|| {
                 anyhow!("Expected `python` to be a python interpreter inside a virtualenv ಠ_ಠ")
-            })?;
+            })?
+            .executable
+        };
 
-    let uv_info = match uv_discovery(uv, is_uv_venv(venv_dir), is_pixi_venv(venv_dir)) {
-        UvDiscovery::RequiredGlobal => {
-            // Explicit --uv keeps the existing behavior: use uv from the
-            // interpreter when possible, otherwise allow a uv binary from PATH.
-            Some(find_uv_python(&interpreter.executable).or_else(|_| find_uv_bin()))
-        }
-        UvDiscovery::OptionalVenv => {
-            // Pixi environments can contain either pip or uv. Only auto-select
-            // uv when it belongs to this environment; a global uv must not
-            // hijack a pixi environment that provides pip instead.
-            find_uv_python(&interpreter.executable)
-                .or_else(|_| find_uv_bin_in_venv(venv_dir))
-                .ok()
-                .map(Ok)
-        }
-        UvDiscovery::OptionalGlobal => {
-            // Preserve automatic uv selection for uv-created virtual environments.
-            find_uv_python(&interpreter.executable)
-                .or_else(|_| find_uv_bin())
-                .ok()
-                .map(Ok)
-        }
-        UvDiscovery::Disabled => None,
-    };
-    let install_backend = if let Some(uv_info) = uv_info {
-        let (uv_path, uv_args) = uv_info?;
-        InstallBackend::Uv {
-            path: uv_path,
-            args: uv_args,
-        }
-    } else {
-        check_pip_exists(&interpreter.executable, pip_path.as_ref())
-            .context("Failed to find pip (if working with a uv venv try `maturin develop --uv`)")?;
-        InstallBackend::Pip {
-            path: pip_path.clone(),
-        }
+        let uv_info = match uv_discovery(uv, is_uv_venv(venv_dir), is_pixi_venv(venv_dir)) {
+            UvDiscovery::RequiredGlobal => {
+                // Explicit --uv keeps the existing behavior: use uv from the
+                // interpreter when possible, otherwise allow a uv binary from PATH.
+                Some(find_uv_python(&interpreter_executable).or_else(|_| find_uv_bin()))
+            }
+            UvDiscovery::OptionalVenv => {
+                // Pixi environments can contain either pip or uv. Only auto-select
+                // uv when it belongs to this environment; a global uv must not
+                // hijack a pixi environment that provides pip instead.
+                find_uv_python(&interpreter_executable)
+                    .or_else(|_| find_uv_bin_in_venv(venv_dir))
+                    .ok()
+                    .map(Ok)
+            }
+            UvDiscovery::OptionalGlobal => {
+                // Preserve automatic uv selection for uv-created virtual environments.
+                find_uv_python(&interpreter_executable)
+                    .or_else(|_| find_uv_bin())
+                    .ok()
+                    .map(Ok)
+            }
+            UvDiscovery::Disabled => None,
+        };
+        let backend = if let Some(uv_info) = uv_info {
+            let (uv_path, uv_args) = uv_info?;
+            InstallBackend::Uv {
+                path: uv_path,
+                args: uv_args,
+            }
+        } else {
+            check_pip_exists(&interpreter_executable, pip_path.as_ref()).context(
+                "Failed to find pip (if working with a uv venv try `maturin develop --uv`)",
+            )?;
+            InstallBackend::Pip {
+                path: pip_path.clone(),
+            }
+        };
+        Some(backend)
     };
 
-    if !skip_install {
+    if let Some(ref install_backend) = install_backend {
         install_dependencies(
             &build_context,
             &extras,
             &group,
             &python,
             venv_dir,
-            &install_backend,
+            install_backend,
         )?;
     }
 
     let orchestrator = BuildOrchestrator::new(&build_context);
     let wheels = orchestrator.build_wheels()?;
-    if !skip_install {
+    if let Some(ref install_backend) = install_backend {
         for wheel in &wheels {
             install_wheel(
                 &build_context,
                 &python,
                 venv_dir,
                 &wheel.path,
-                &install_backend,
+                install_backend,
             )?;
             eprintln!(
                 "🛠 Installed {}-{}",

@@ -1,7 +1,7 @@
 //! The uploading logic was mostly reverse engineered; I wrote it down as
 //! documentation at https://warehouse.readthedocs.io/api-reference/legacy/#upload-api
 
-use crate::util::hash_file;
+use crate::util::{hash_file, normalize_pep503_name};
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -16,15 +16,16 @@ use std::collections::HashMap;
 use std::env;
 #[cfg(any(feature = "native-tls", feature = "rustls"))]
 use std::ffi::OsString;
+use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use thiserror::Error;
 use tracing::debug;
 
-/// An account with a registry, possibly incomplete
-#[derive(Debug, clap::Parser)]
-pub struct PublishOpt {
+/// Internal Clap argument definition for [`PublishOpt`].
+#[derive(clap::Args)]
+struct PublishOptArgs {
     /// The repository (package index) to upload the package to. Should be a section in the config file.
     ///
     /// Can also be set via MATURIN_REPOSITORY environment variable.
@@ -39,7 +40,8 @@ pub struct PublishOpt {
     ///
     /// Can also be set via MATURIN_USERNAME environment variable.
     ///
-    /// Set MATURIN_PYPI_TOKEN variable to use token-based authentication instead
+    /// Set MATURIN_PYPI_TOKEN variable to use token-based authentication instead.
+    /// `--username` and `--password` given on the command line take precedence over it.
     #[arg(short, long, env = "MATURIN_USERNAME")]
     username: Option<String>,
     /// Password for pypi or your custom registry.
@@ -58,6 +60,148 @@ pub struct PublishOpt {
     non_interactive: bool,
 }
 
+/// An account with a registry, possibly incomplete
+pub struct PublishOpt {
+    repository: String,
+    repository_url: Option<String>,
+    username: Option<String>,
+    password: Option<String>,
+    skip_existing: bool,
+    non_interactive: bool,
+    username_from_cli: bool,
+    password_from_cli: bool,
+}
+
+impl PublishOpt {
+    fn from_args_and_matches(args: PublishOptArgs, matches: &clap::ArgMatches) -> Self {
+        Self {
+            repository: args.repository,
+            repository_url: args.repository_url,
+            username: args.username,
+            password: args.password,
+            skip_existing: args.skip_existing,
+            non_interactive: args.non_interactive,
+            username_from_cli: matches.value_source("username")
+                == Some(clap::parser::ValueSource::CommandLine),
+            password_from_cli: matches.value_source("password")
+                == Some(clap::parser::ValueSource::CommandLine),
+        }
+    }
+}
+
+impl clap::FromArgMatches for PublishOpt {
+    fn from_arg_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
+        let args = PublishOptArgs::from_arg_matches(matches)?;
+        Ok(Self::from_args_and_matches(args, matches))
+    }
+
+    fn from_arg_matches_mut(matches: &mut clap::ArgMatches) -> Result<Self, clap::Error> {
+        let username_from_cli =
+            matches.value_source("username") == Some(clap::parser::ValueSource::CommandLine);
+        let password_from_cli =
+            matches.value_source("password") == Some(clap::parser::ValueSource::CommandLine);
+        let args = PublishOptArgs::from_arg_matches_mut(matches)?;
+        Ok(Self {
+            repository: args.repository,
+            repository_url: args.repository_url,
+            username: args.username,
+            password: args.password,
+            skip_existing: args.skip_existing,
+            non_interactive: args.non_interactive,
+            username_from_cli,
+            password_from_cli,
+        })
+    }
+
+    fn update_from_arg_matches(&mut self, matches: &clap::ArgMatches) -> Result<(), clap::Error> {
+        let username_from_cli =
+            matches.value_source("username") == Some(clap::parser::ValueSource::CommandLine);
+        let password_from_cli =
+            matches.value_source("password") == Some(clap::parser::ValueSource::CommandLine);
+        let mut args = PublishOptArgs {
+            repository: std::mem::take(&mut self.repository),
+            repository_url: self.repository_url.take(),
+            username: self.username.take(),
+            password: self.password.take(),
+            skip_existing: self.skip_existing,
+            non_interactive: self.non_interactive,
+        };
+        args.update_from_arg_matches(matches)?;
+        self.repository = args.repository;
+        self.repository_url = args.repository_url;
+        self.username = args.username;
+        self.password = args.password;
+        self.skip_existing = args.skip_existing;
+        self.non_interactive = args.non_interactive;
+        self.username_from_cli |= username_from_cli;
+        self.password_from_cli |= password_from_cli;
+        Ok(())
+    }
+
+    fn update_from_arg_matches_mut(
+        &mut self,
+        matches: &mut clap::ArgMatches,
+    ) -> Result<(), clap::Error> {
+        let username_from_cli =
+            matches.value_source("username") == Some(clap::parser::ValueSource::CommandLine);
+        let password_from_cli =
+            matches.value_source("password") == Some(clap::parser::ValueSource::CommandLine);
+        let mut args = PublishOptArgs {
+            repository: std::mem::take(&mut self.repository),
+            repository_url: self.repository_url.take(),
+            username: self.username.take(),
+            password: self.password.take(),
+            skip_existing: self.skip_existing,
+            non_interactive: self.non_interactive,
+        };
+        args.update_from_arg_matches_mut(matches)?;
+        self.repository = args.repository;
+        self.repository_url = args.repository_url;
+        self.username = args.username;
+        self.password = args.password;
+        self.skip_existing = args.skip_existing;
+        self.non_interactive = args.non_interactive;
+        self.username_from_cli |= username_from_cli;
+        self.password_from_cli |= password_from_cli;
+        Ok(())
+    }
+}
+
+impl clap::Args for PublishOpt {
+    fn augment_args(cmd: clap::Command) -> clap::Command {
+        PublishOptArgs::augment_args(cmd)
+    }
+
+    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
+        PublishOptArgs::augment_args_for_update(cmd)
+    }
+}
+
+impl clap::CommandFactory for PublishOpt {
+    fn command() -> clap::Command {
+        <Self as clap::Args>::augment_args(clap::Command::new(env!("CARGO_PKG_NAME")))
+    }
+
+    fn command_for_update() -> clap::Command {
+        <Self as clap::Args>::augment_args_for_update(clap::Command::new(env!("CARGO_PKG_NAME")))
+    }
+}
+
+impl clap::Parser for PublishOpt {}
+
+impl std::fmt::Debug for PublishOpt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PublishOpt")
+            .field("repository", &self.repository)
+            .field("repository_url", &self.repository_url)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("skip_existing", &self.skip_existing)
+            .field("non_interactive", &self.non_interactive)
+            .finish()
+    }
+}
+
 impl PublishOpt {
     // Here we omit trailing slashes from the repository URL, which we'll add back in `complete_registry`
     const DEFAULT_REPOSITORY_URL: &'static str = "https://upload.pypi.org/legacy";
@@ -72,7 +216,7 @@ impl PublishOpt {
             .unwrap_or_default()
         {
             // Also emit a warning annotation on the GH action
-            println!("::warning::{msg}");
+            eprintln!("::warning::{msg}");
         }
 
         if !self.non_interactive && env::var("CI").map(|v| v == "true").unwrap_or_default() {
@@ -84,9 +228,6 @@ impl PublishOpt {
 
 /// Error type for different types of errors that can happen when uploading a
 /// wheel.
-///
-/// The most interesting type is AuthenticationError because it allows asking
-/// the user to reenter the password
 #[derive(Error, Debug)]
 #[error("Uploading to the registry failed")]
 pub enum UploadError {
@@ -108,10 +249,6 @@ pub enum UploadError {
     /// Read package metadata error
     #[error("Could not read the metadata from the package at {0}")]
     PkgInfoError(PathBuf, #[source] python_pkginfo::Error),
-    /// TLS error
-    #[cfg(feature = "native-tls")]
-    #[error("TLS Error")]
-    TlsError(#[source] native_tls::Error),
 }
 
 impl From<io::Error> for UploadError {
@@ -126,16 +263,9 @@ impl From<ureq::Error> for UploadError {
     }
 }
 
-#[cfg(feature = "native-tls")]
-impl From<native_tls::Error> for UploadError {
-    fn from(error: native_tls::Error) -> Self {
-        UploadError::TlsError(error)
-    }
-}
-
 /// A pip registry such as pypi or testpypi with associated credentials, used
 /// for uploading wheels
-#[derive(Debug, Clone, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct Registry {
     /// The username
     pub username: String,
@@ -143,6 +273,16 @@ pub struct Registry {
     pub password: String,
     /// The url endpoint for legacy uploading
     pub url: String,
+}
+
+impl fmt::Debug for Registry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Registry")
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .field("url", &self.url)
+            .finish()
+    }
 }
 
 impl Registry {
@@ -156,36 +296,75 @@ impl Registry {
     }
 }
 
-/// Attempts to fetch the password from the keyring (if enabled)
-/// and falls back to the interactive password prompt.
-fn get_password(_username: &str) -> String {
-    #[cfg(feature = "keyring")]
-    {
-        let service = env!("CARGO_PKG_NAME");
-        let keyring = keyring::Entry::new(service, _username);
-        if let Ok(password) = keyring.and_then(|keyring| keyring.get_password()) {
-            return password;
-        };
-    }
+/// Tracks where credentials came from so keyring persistence and deletion only
+/// operate on credentials that belong in the OS keyring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CredentialSource {
+    EnvToken,
+    Cli,
+    Oidc,
+    PyPiRc,
+    #[cfg_attr(not(feature = "keyring"), allow(dead_code))]
+    Keyring,
+    Prompt,
+}
 
-    dialoguer::Password::new()
+/// Build a registry-scoped keyring service identifier so tokens for different
+/// indexes (e.g. PyPI vs TestPyPI vs private registries sharing `__token__`)
+/// never collide.
+#[cfg_attr(not(feature = "keyring"), allow(dead_code))]
+fn keyring_service(registry_url: &str) -> String {
+    format!(
+        "{}:{}",
+        env!("CARGO_PKG_NAME"),
+        registry_url.trim_end_matches('/')
+    )
+}
+
+#[cfg(feature = "keyring")]
+fn get_password_from_keyring(registry_url: &str, username: &str) -> Option<String> {
+    let service = keyring_service(registry_url);
+    if let Ok(password) =
+        keyring::Entry::new(&service, username).and_then(|entry| entry.get_password())
+    {
+        return Some(password);
+    }
+    // Fall back read-only to the legacy unscoped `"maturin"` entry for default PyPI
+    // so existing keyring users don't lose stored credentials on upgrade, without
+    // risking sending a PyPI token to TestPyPI or another custom registry.
+    if registry_url.trim_end_matches('/') == PublishOpt::DEFAULT_REPOSITORY_URL {
+        return keyring::Entry::new(env!("CARGO_PKG_NAME"), username)
+            .and_then(|entry| entry.get_password())
+            .ok();
+    }
+    None
+}
+
+/// Prompt interactively for the password.
+fn prompt_password() -> Result<String> {
+    match dialoguer::Password::new()
         .with_prompt("Please enter your password")
         .interact()
-        .unwrap_or_else(|_| {
-            // So we need this fallback for pycharm on windows
+    {
+        Ok(password) => Ok(password),
+        Err(_) => {
+            // Fallback for terminals without TTY echo control (e.g. PyCharm on Windows)
             let mut password = String::new();
             io::stdin()
                 .read_line(&mut password)
-                .expect("Failed to read line");
-            password.trim().to_string()
-        })
+                .context("Failed to read password from stdin")?;
+            Ok(password.trim().to_string())
+        }
+    }
 }
 
-fn get_username() -> String {
+fn get_username() -> Result<String> {
     eprintln!("Please enter your username:");
     let mut line = String::new();
-    io::stdin().read_line(&mut line).unwrap();
-    line.trim().to_string()
+    io::stdin()
+        .read_line(&mut line)
+        .context("Failed to read username from stdin")?;
+    Ok(line.trim().to_string())
 }
 
 fn load_pypirc() -> Ini {
@@ -211,50 +390,131 @@ fn load_pypi_cred_from_config(config: &Ini, registry_name: &str) -> Option<(Stri
 
 /// Gets the PyPI credentials from (in precedence order):
 ///
-/// 1. `MATURIN_PYPI_TOKEN` environment variable
-/// 2. `.pypirc` config file
-/// 3. maturin command arguments
-/// 4. `MATURIN_USERNAME` and `MATURIN_PASSWORD` environment variables
-/// 5. the password keyring
-/// 6. interactive prompt
+/// 1. `--username` + `--password` passed on the command line
+/// 2. `MATURIN_PYPI_TOKEN` environment variable (non-empty)
+/// 3. `MATURIN_USERNAME` + `MATURIN_PASSWORD` environment variables
+/// 4. OIDC Trusted Publisher (on GitHub Actions)
+/// 5. `.pypirc` config file
+/// 6. OS password keyring (scoped by registry URL + username)
+/// 7. Interactive prompt (unless `--non-interactive`)
 fn resolve_pypi_cred(
     opt: &PublishOpt,
     config: &Ini,
     registry_name: Option<&str>,
     registry_url: &str,
-) -> Result<(String, String)> {
-    // API token from environment variable takes priority
-    if let Ok(token) = env::var("MATURIN_PYPI_TOKEN") {
-        return Ok(("__token__".to_string(), token));
-    }
+) -> Result<(String, String, CredentialSource)> {
+    resolve_pypi_cred_with_env(opt, config, registry_name, registry_url, |key| {
+        env::var(key).ok()
+    })
+}
 
-    // Try to get a token via OIDC exchange
-    match resolve_pypi_token_via_oidc(registry_url) {
-        Ok(Some(token)) => {
-            eprintln!("🔐 Using trusted publisher for upload");
-            return Ok(("__token__".to_string(), token));
-        }
-        Ok(None) => {}
-        Err(e) => eprintln!("⚠️ Warning: Failed to resolve PyPI token via OIDC: {e}"),
-    }
-
-    if let Some((username, password)) =
-        registry_name.and_then(|name| load_pypi_cred_from_config(config, name))
-    {
-        eprintln!("🔐 Using credential in pypirc for upload");
-        return Ok((username, password));
-    }
-
-    // fallback to username and password
-    if opt.non_interactive && (opt.username.is_none() || opt.password.is_none()) {
-        bail!("Credentials not found and non-interactive mode is enabled");
-    }
-    let username = opt.username.clone().unwrap_or_else(get_username);
-    let password = opt
+fn resolve_pypi_cred_with_env(
+    opt: &PublishOpt,
+    config: &Ini,
+    registry_name: Option<&str>,
+    registry_url: &str,
+    env_var: impl Fn(&str) -> Option<String>,
+) -> Result<(String, String, CredentialSource)> {
+    // Clap records whether `--username`/`--password` came from the command line or an
+    // environment variable (`ValueSource::CommandLine`), so explicit CLI credentials take
+    // precedence over `MATURIN_PYPI_TOKEN` even when their values equal `MATURIN_USERNAME`
+    // / `MATURIN_PASSWORD`.
+    let cli_username = opt.username_from_cli;
+    let cli_password = opt.password_from_cli;
+    let has_cli_override = cli_username || cli_password;
+    // Treat empty `MATURIN_USERNAME=""` / `MATURIN_PASSWORD=""` from the environment as
+    // unset (e.g. GitHub Actions `MATURIN_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}` after
+    // migrating to Trusted Publishing), while keeping explicit CLI args intact.
+    let effective_username = opt
+        .username
+        .clone()
+        .filter(|u| cli_username || !u.is_empty());
+    let effective_password = opt
         .password
         .clone()
-        .unwrap_or_else(|| get_password(&username));
-    Ok((username, password))
+        .filter(|p| cli_password || !p.is_empty());
+
+    // 1. Command-line arguments override all environment variables (including MATURIN_PYPI_TOKEN)
+    if has_cli_override
+        && let (Some(username), Some(password)) =
+            (effective_username.clone(), effective_password.clone())
+    {
+        return Ok((username, password, CredentialSource::Cli));
+    }
+
+    // 2. Non-empty API token from environment variable (unless CLI explicitly specified
+    //    a password or a non-`__token__` username).
+    if !cli_password
+        && (!cli_username || effective_username.as_deref() == Some("__token__"))
+        && let Some(token) = env_var("MATURIN_PYPI_TOKEN").filter(|token| !token.is_empty())
+    {
+        return Ok(("__token__".to_string(), token, CredentialSource::EnvToken));
+    }
+
+    // 3. `MATURIN_USERNAME` + `MATURIN_PASSWORD` (both non-empty) take precedence over OIDC/.pypirc
+    if let (Some(username), Some(password)) =
+        (effective_username.clone(), effective_password.clone())
+    {
+        return Ok((username, password, CredentialSource::Cli));
+    }
+
+    // 4. Try to get a token via OIDC exchange (only when no explicit password or
+    //    non-`__token__` username was set; leftover `MATURIN_USERNAME=__token__` or
+    //    empty `MATURIN_PASSWORD=""` in CI must not block Trusted Publishing).
+    if !cli_username
+        && !cli_password
+        && effective_password.is_none()
+        && effective_username
+            .as_deref()
+            .is_none_or(|u| u == "__token__")
+    {
+        match resolve_pypi_token_via_oidc(registry_url) {
+            Ok(Some(token)) => {
+                eprintln!("🔐 Using trusted publisher for upload");
+                return Ok(("__token__".to_string(), token, CredentialSource::Oidc));
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("⚠️ Warning: Failed to resolve PyPI token via OIDC: {e}"),
+        }
+    }
+
+    // 5. .pypirc config file (when no username/password was set via CLI or non-empty env)
+    if effective_username.is_none()
+        && effective_password.is_none()
+        && let Some((username, password)) =
+            registry_name.and_then(|name| load_pypi_cred_from_config(config, name))
+    {
+        eprintln!("🔐 Using credential in pypirc for upload");
+        return Ok((username, password, CredentialSource::PyPiRc));
+    }
+
+    // 6. Resolve username (CLI or prompt)
+    let username = match effective_username {
+        Some(username) => username,
+        None => {
+            if opt.non_interactive {
+                bail!("Credentials not found and non-interactive mode is enabled");
+            }
+            get_username()?
+        }
+    };
+
+    // 7. Resolve password (CLI -> keyring -> interactive prompt)
+    if let Some(password) = effective_password {
+        return Ok((username, password, CredentialSource::Cli));
+    }
+
+    #[cfg(feature = "keyring")]
+    if let Some(password) = get_password_from_keyring(registry_url, &username) {
+        return Ok((username, password, CredentialSource::Keyring));
+    }
+
+    if opt.non_interactive {
+        bail!("Credentials not found and non-interactive mode is enabled");
+    }
+
+    let password = prompt_password()?;
+    Ok((username, password, CredentialSource::Prompt))
 }
 
 #[derive(Debug, Deserialize)]
@@ -272,6 +532,23 @@ struct MintTokenResponse {
     token: String,
 }
 
+/// Build an OIDC endpoint URL relative to the registry's base path, preserving
+/// any path prefix on self-hosted registries (e.g. `/pypi/legacy/` -> `/pypi/_/oidc/...`).
+fn build_oidc_endpoint(registry_url: &url::Url, oidc_subpath: &str) -> url::Url {
+    let mut endpoint = registry_url.clone();
+    endpoint.set_query(None);
+    endpoint.set_fragment(None);
+    let path = endpoint.path().trim_end_matches('/');
+    let base_path = path.strip_suffix("/legacy").unwrap_or(path);
+    let joined = if base_path.is_empty() {
+        format!("/{oidc_subpath}")
+    } else {
+        format!("{base_path}/{oidc_subpath}")
+    };
+    endpoint.set_path(&joined);
+    endpoint
+}
+
 /// Trusted Publisher support for GitHub Actions
 fn resolve_pypi_token_via_oidc(registry_url: &str) -> Result<Option<String>> {
     if env::var_os("GITHUB_ACTIONS").is_none() {
@@ -282,67 +559,73 @@ fn resolve_pypi_token_via_oidc(registry_url: &str) -> Result<Option<String>> {
         env::var("ACTIONS_ID_TOKEN_REQUEST_URL"),
     ) {
         let registry_url = url::Url::parse(registry_url)?;
-        let mut audience_url = registry_url.clone();
-        audience_url.set_path("_/oidc/audience");
+        let audience_url = build_oidc_endpoint(&registry_url, "_/oidc/audience");
         debug!("Requesting OIDC audience from {}", audience_url);
 
-        // Create agent with timeout configuration.
-        //
-        // `http_status_as_error(false)` matches `http_agent()` so that a 404
-        // from the `_/oidc/audience` endpoint is returned as a normal
-        // response (instead of an `Err` that the `?` below would propagate),
-        // letting the graceful `Ok(None)` fallback below actually run for
-        // registries that don't support OIDC (GitLab, Artifactory, pypiserver,
-        // custom indexes).
-        let mut agent_builder = ureq::Agent::config_builder()
-            .proxy(ureq::Proxy::try_from_env())
-            .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(30)));
-
-        #[cfg(any(feature = "native-tls", feature = "rustls"))]
-        {
-            agent_builder = agent_builder.tls_config(tls_config()?);
-        }
-
-        let agent: ureq::Agent = agent_builder.build().into();
+        // `http_status_as_error(false)` lets us inspect non-2xx statuses explicitly
+        // and fall back cleanly on 404 for registries that don't support OIDC.
+        let agent = http_agent(Some(Duration::from_secs(30)))?;
 
         let mut audience_res = agent.get(audience_url.as_str()).call()?;
-        if audience_res.status() == 404 {
+        let audience_status = audience_res.status();
+        if audience_status == 404 {
             // OIDC is not enabled/supported on this registry
             return Ok(None);
         }
+        if !audience_status.is_success() {
+            let body = audience_res.body_mut().read_to_string().unwrap_or_default();
+            bail!(
+                "OIDC audience request to {audience_url} failed with status {audience_status}: {body}"
+            );
+        }
         let audience = audience_res
             .body_mut()
-            .read_json::<OidcAudienceResponse>()?
+            .read_json::<OidcAudienceResponse>()
+            .context("Failed to parse OIDC audience response")?
             .audience;
 
         debug!("Requesting OIDC token for {} from {}", audience, req_url);
-        let request_token_res: OidcTokenResponse = agent
+        let mut token_res = agent
             .get(&req_url)
             .query("audience", &audience)
             .header("Authorization", &format!("bearer {req_token}"))
-            .call()?
+            .call()?;
+        let token_status = token_res.status();
+        if !token_status.is_success() {
+            let body = token_res.body_mut().read_to_string().unwrap_or_default();
+            bail!("GitHub OIDC token request failed with status {token_status}: {body}");
+        }
+        let oidc_token = token_res
             .body_mut()
-            .read_json()?;
-        let oidc_token = request_token_res.value;
+            .read_json::<OidcTokenResponse>()
+            .context("Failed to parse GitHub OIDC token response")?
+            .value;
 
-        let mut mint_token_url = registry_url;
-        mint_token_url.set_path("_/oidc/github/mint-token");
+        let mint_token_url = build_oidc_endpoint(&registry_url, "_/oidc/github/mint-token");
         debug!("Requesting API token from {}", mint_token_url);
         let mut mint_token_req = HashMap::new();
         mint_token_req.insert("token", oidc_token);
-        let mint_token_res = agent
+        let mut mint_res = agent
             .post(mint_token_url.as_str())
-            .send_json(mint_token_req)?
+            .send_json(mint_token_req)?;
+        let mint_status = mint_res.status();
+        if !mint_status.is_success() {
+            let body = mint_res.body_mut().read_to_string().unwrap_or_default();
+            bail!(
+                "OIDC token minting at {mint_token_url} failed with status {mint_status}: {body}"
+            );
+        }
+        let mint_token_res = mint_res
             .body_mut()
-            .read_json::<MintTokenResponse>()?;
+            .read_json::<MintTokenResponse>()
+            .context("Failed to parse OIDC mint-token response")?;
         return Ok(Some(mint_token_res.token));
     }
     Ok(None)
 }
 
 /// Asks for username and password for a registry account where missing.
-fn complete_registry(opt: &PublishOpt) -> Result<Registry> {
+fn complete_registry(opt: &PublishOpt) -> Result<(Registry, CredentialSource)> {
     // load creds from pypirc if found
     let pypirc = load_pypirc();
     let (registry_name, registry_url) = if let Some(repository_url) = opt.repository_url.as_deref()
@@ -383,17 +666,11 @@ fn complete_registry(opt: &PublishOpt) -> Result<Registry> {
             opt.repository
         );
     };
-    let (username, password) = resolve_pypi_cred(opt, &pypirc, registry_name, &registry_url)?;
+    let (username, password, source) =
+        resolve_pypi_cred(opt, &pypirc, registry_name, &registry_url)?;
     let registry = Registry::new(username, password, registry_url);
 
-    Ok(registry)
-}
-
-/// Port of pip's `canonicalize_name`
-/// https://github.com/pypa/pip/blob/b33e791742570215f15663410c3ed987d2253d5b/src/pip/_vendor/packaging/utils.py#L18-L25
-fn canonicalize_name(name: &str) -> String {
-    static RE: Lazy<Regex> = Lazy::new(|| Regex::new("[-_.]+").unwrap());
-    RE.replace_all(name, "-").to_lowercase()
+    Ok((registry, source))
 }
 
 #[cfg(any(feature = "native-tls", feature = "rustls"))]
@@ -444,40 +721,51 @@ fn tls_config() -> Result<ureq::tls::TlsConfig, UploadError> {
     Ok(builder.build())
 }
 
-#[cfg(all(feature = "native-tls", not(feature = "rustls")))]
-fn http_agent() -> Result<ureq::Agent, UploadError> {
-    Ok(ureq::Agent::config_builder()
-        .proxy(ureq::Proxy::try_from_env())
-        .http_status_as_error(false)
-        .tls_config(tls_config()?)
-        .build()
-        .into())
-}
-
-#[cfg(feature = "rustls")]
-fn http_agent() -> Result<ureq::Agent, UploadError> {
+fn http_agent(timeout: Option<Duration>) -> Result<ureq::Agent, UploadError> {
+    #[cfg_attr(
+        not(any(feature = "rustls", feature = "native-tls")),
+        allow(unused_mut)
+    )]
     let mut builder = ureq::Agent::config_builder()
         .proxy(ureq::Proxy::try_from_env())
-        .http_status_as_error(false);
+        .http_status_as_error(false)
+        .timeout_connect(Some(Duration::from_secs(30)))
+        .timeout_global(timeout);
 
-    if tls_ca_bundle().is_some() {
+    #[cfg(all(feature = "native-tls", not(feature = "rustls")))]
+    {
         builder = builder.tls_config(tls_config()?);
+    }
+
+    #[cfg(feature = "rustls")]
+    {
+        if tls_ca_bundle().is_some() {
+            builder = builder.tls_config(tls_config()?);
+        }
     }
 
     Ok(builder.build().into())
 }
 
-#[cfg(not(any(feature = "native-tls", feature = "rustls")))]
-fn http_agent() -> Result<ureq::Agent, UploadError> {
-    Ok(ureq::Agent::config_builder()
-        .proxy(ureq::Proxy::try_from_env())
-        .http_status_as_error(false)
-        .build()
-        .into())
+/// HTTP agent for file uploads.
+///
+/// Only the connect timeout applies: a global timeout would also cover sending the
+/// request body, so large wheels on slow links would be cut off mid-upload.
+fn upload_agent() -> Result<ureq::Agent, UploadError> {
+    http_agent(None)
 }
 
 /// Uploads a single wheel to the registry
 pub fn upload(registry: &Registry, wheel_path: &Path) -> Result<(), UploadError> {
+    let agent = upload_agent()?;
+    upload_with_agent(&agent, registry, wheel_path)
+}
+
+fn upload_with_agent(
+    agent: &ureq::Agent,
+    registry: &Registry,
+    wheel_path: &Path,
+) -> Result<(), UploadError> {
     let hash_hex = hash_file(wheel_path)?;
 
     let dist = python_pkginfo::Distribution::new(wheel_path)
@@ -489,7 +777,7 @@ pub fn upload(registry: &Registry, wheel_path: &Path) -> Result<(), UploadError>
         ("sha256_digest", hash_hex),
         ("protocol_version", "1".to_string()),
         ("metadata_version", metadata.metadata_version.clone()),
-        ("name", canonicalize_name(&metadata.name)),
+        ("name", normalize_pep503_name(&metadata.name)),
         ("version", metadata.version.clone()),
         ("pyversion", dist.python_version().to_string()),
         ("filetype", dist.r#type().to_string()),
@@ -540,7 +828,12 @@ pub fn upload(registry: &Registry, wheel_path: &Path) -> Result<(), UploadError>
 
     let wheel_name = wheel_path
         .file_name()
-        .expect("Wheel path has a file name")
+        .ok_or_else(|| {
+            UploadError::IoError(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Wheel path has no file name: {}", wheel_path.display()),
+            ))
+        })?
         .to_string_lossy();
 
     let mut form = ureq::unversioned::multipart::Form::new();
@@ -554,8 +847,6 @@ pub fn upload(registry: &Registry, wheel_path: &Path) -> Result<(), UploadError>
     );
 
     let encoded = STANDARD.encode(format!("{}:{}", registry.username, registry.password));
-
-    let agent = http_agent()?;
 
     let mut response = agent
         .post(registry.url.as_str())
@@ -614,15 +905,16 @@ fn is_file_exists_error(err_text: &str) -> bool {
         || err_text.contains("already been taken") // GitLab Enterprise Edition
 }
 
-/// Handles authentication/keyring integration and retrying of the publish subcommand
+/// Handles authentication and keyring integration for uploading packages
 pub fn upload_ui(items: &[PathBuf], publish: &PublishOpt) -> Result<()> {
-    let registry = complete_registry(publish)?;
+    let (registry, cred_source) = complete_registry(publish)?;
+    let agent = upload_agent()?;
 
     eprintln!("🚀 Uploading {} packages", items.len());
 
     static TITLE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"<title>(.+?)</title>").unwrap());
     for i in items {
-        let upload_result = upload(&registry, i);
+        let upload_result = upload_with_agent(&agent, &registry, i);
 
         match upload_result {
             Ok(()) => (),
@@ -639,10 +931,10 @@ pub fn upload_ui(items: &[PathBuf], publish: &PublishOpt) -> Result<()> {
                 }
 
                 #[cfg(feature = "keyring")]
-                {
-                    // Delete the wrong password from the keyring
-                    let old_username = registry.username;
-                    match keyring::Entry::new(env!("CARGO_PKG_NAME"), &old_username)
+                if cred_source == CredentialSource::Keyring {
+                    // Only delete from keyring if the failing credential came from the keyring
+                    let service = keyring_service(&registry.url);
+                    match keyring::Entry::new(&service, &registry.username)
                         .and_then(|keyring| keyring.delete_credential())
                     {
                         Ok(()) => {
@@ -678,12 +970,11 @@ pub fn upload_ui(items: &[PathBuf], publish: &PublishOpt) -> Result<()> {
     eprintln!("✨ Packages uploaded successfully");
 
     #[cfg(feature = "keyring")]
-    {
-        // We know the password is correct, so we can save it in the keyring
-        let username = registry.username.clone();
-        let password = registry.password;
-        match keyring::Entry::new(env!("CARGO_PKG_NAME"), &username)
-            .and_then(|keyring| keyring.set_password(&password))
+    if cred_source == CredentialSource::Prompt {
+        // Only persist interactively entered credentials, scoped to the registry URL
+        let service = keyring_service(&registry.url);
+        match keyring::Entry::new(&service, &registry.username)
+            .and_then(|keyring| keyring.set_password(&registry.password))
         {
             Ok(())
             | Err(keyring::Error::NoStorageAccess(_))
@@ -694,5 +985,242 @@ pub fn upload_ui(items: &[PathBuf], publish: &PublishOpt) -> Result<()> {
         }
     }
 
+    #[cfg(not(feature = "keyring"))]
+    let _ = cred_source;
+
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_debug_redacts_password() {
+        let reg = Registry::new(
+            "__token__".to_string(),
+            "pypi-super-secret-token".to_string(),
+            "https://upload.pypi.org/legacy/".to_string(),
+        );
+        let formatted = format!("{reg:?}");
+        assert!(!formatted.contains("pypi-super-secret-token"));
+        assert!(formatted.contains("[REDACTED]"));
+        assert!(formatted.contains("__token__"));
+    }
+
+    #[test]
+    fn keyring_service_is_scoped_by_registry_url() {
+        let pypi = keyring_service("https://upload.pypi.org/legacy/");
+        let testpypi = keyring_service("https://test.pypi.org/legacy/");
+        let custom = keyring_service("https://pypi.internal.example/simple/");
+        assert_ne!(pypi, testpypi);
+        assert_ne!(pypi, custom);
+        assert_eq!(pypi, keyring_service("https://upload.pypi.org/legacy"));
+    }
+
+    #[test]
+    fn build_oidc_endpoint_preserves_custom_base_path() {
+        let pypi = url::Url::parse("https://upload.pypi.org/legacy/").unwrap();
+        assert_eq!(
+            build_oidc_endpoint(&pypi, "_/oidc/audience").as_str(),
+            "https://upload.pypi.org/_/oidc/audience"
+        );
+        let custom = url::Url::parse("https://corp.example.com/pypi/legacy/").unwrap();
+        assert_eq!(
+            build_oidc_endpoint(&custom, "_/oidc/github/mint-token").as_str(),
+            "https://corp.example.com/pypi/_/oidc/github/mint-token"
+        );
+    }
+
+    #[test]
+    fn cli_credentials_take_precedence_over_pypirc() {
+        let mut ini = Ini::new();
+        ini.read("[pypi]\nusername = rc_user\npassword = rc_pass\n".to_string())
+            .unwrap();
+        let opt = PublishOpt {
+            repository: "pypi".to_string(),
+            repository_url: None,
+            username: Some("cli_user".to_string()),
+            password: Some("cli_pass".to_string()),
+            skip_existing: false,
+            non_interactive: true,
+            username_from_cli: true,
+            password_from_cli: true,
+        };
+        let (user, pass, source) = resolve_pypi_cred_with_env(
+            &opt,
+            &ini,
+            Some("pypi"),
+            "https://upload.pypi.org/legacy/",
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(user, "cli_user");
+        assert_eq!(pass, "cli_pass");
+        assert_eq!(source, CredentialSource::Cli);
+    }
+
+    fn opt_with_credentials(
+        username: &str,
+        password: &str,
+        username_from_cli: bool,
+        password_from_cli: bool,
+    ) -> PublishOpt {
+        PublishOpt {
+            repository: "pypi".to_string(),
+            repository_url: None,
+            username: Some(username.to_string()),
+            password: Some(password.to_string()),
+            skip_existing: false,
+            non_interactive: true,
+            username_from_cli,
+            password_from_cli,
+        }
+    }
+
+    fn resolve_with_env(
+        opt: &PublishOpt,
+        env: &[(&str, &str)],
+    ) -> (String, String, CredentialSource) {
+        resolve_pypi_cred_with_env(
+            opt,
+            &Ini::new(),
+            Some("pypi"),
+            "https://upload.pypi.org/legacy/",
+            |key| {
+                env.iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| v.to_string())
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn command_line_credentials_take_precedence_over_env_token() {
+        let opt = opt_with_credentials("cli_user", "cli_pass", true, true);
+        let (user, pass, source) = resolve_with_env(&opt, &[("MATURIN_PYPI_TOKEN", "pypi-env")]);
+        assert_eq!((user.as_str(), pass.as_str()), ("cli_user", "cli_pass"));
+        assert_eq!(source, CredentialSource::Cli);
+    }
+
+    #[test]
+    fn command_line_credentials_win_even_when_equal_to_env_credentials() {
+        use clap::Parser as _;
+
+        #[derive(clap::Parser)]
+        struct FlattenedUpload {
+            #[command(flatten)]
+            publish: PublishOpt,
+        }
+
+        let parsed = FlattenedUpload::try_parse_from([
+            "upload",
+            "-u",
+            "same_user",
+            "-p",
+            "same_pass",
+            "--non-interactive",
+        ])
+        .unwrap();
+        let opt = parsed.publish;
+        assert!(opt.username_from_cli);
+        assert!(opt.password_from_cli);
+        let env = [
+            ("MATURIN_USERNAME", "same_user"),
+            ("MATURIN_PASSWORD", "same_pass"),
+            ("MATURIN_PYPI_TOKEN", "stale-env-token"),
+        ];
+        let (user, pass, source) = resolve_with_env(&opt, &env);
+        assert_eq!((user.as_str(), pass.as_str()), ("same_user", "same_pass"));
+        assert_eq!(source, CredentialSource::Cli);
+    }
+
+    #[test]
+    fn env_token_takes_precedence_over_env_credentials() {
+        let opt = opt_with_credentials("env_user", "env_pass", false, false);
+        let env = [
+            ("MATURIN_USERNAME", "env_user"),
+            ("MATURIN_PASSWORD", "env_pass"),
+            ("MATURIN_PYPI_TOKEN", "pypi-env"),
+        ];
+        let (user, pass, source) = resolve_with_env(&opt, &env);
+        assert_eq!((user.as_str(), pass.as_str()), ("__token__", "pypi-env"));
+        assert_eq!(source, CredentialSource::EnvToken);
+    }
+
+    #[test]
+    fn empty_env_token_is_ignored() {
+        let opt = opt_with_credentials("env_user", "env_pass", false, false);
+        let env = [
+            ("MATURIN_USERNAME", "env_user"),
+            ("MATURIN_PASSWORD", "env_pass"),
+            ("MATURIN_PYPI_TOKEN", ""),
+        ];
+        let (user, _, source) = resolve_with_env(&opt, &env);
+        assert_eq!(user, "env_user");
+        assert_eq!(source, CredentialSource::Cli);
+    }
+
+    #[test]
+    fn cli_password_overrides_env_token_even_when_username_from_env() {
+        let opt = opt_with_credentials("__token__", "cli-new-token", false, true);
+        let env = [
+            ("MATURIN_USERNAME", "__token__"),
+            ("MATURIN_PYPI_TOKEN", "old-env-token"),
+        ];
+        let (user, pass, source) = resolve_with_env(&opt, &env);
+        assert_eq!(
+            (user.as_str(), pass.as_str()),
+            ("__token__", "cli-new-token")
+        );
+        assert_eq!(source, CredentialSource::Cli);
+    }
+
+    #[test]
+    fn cli_token_username_flag_still_uses_env_token() {
+        let opt = PublishOpt {
+            repository: "pypi".to_string(),
+            repository_url: None,
+            username: Some("__token__".to_string()),
+            password: None,
+            skip_existing: false,
+            non_interactive: true,
+            username_from_cli: true,
+            password_from_cli: false,
+        };
+        let (user, pass, source) = resolve_with_env(&opt, &[("MATURIN_PYPI_TOKEN", "pypi-env")]);
+        assert_eq!((user.as_str(), pass.as_str()), ("__token__", "pypi-env"));
+        assert_eq!(source, CredentialSource::EnvToken);
+    }
+
+    #[test]
+    fn empty_env_password_is_not_used_as_credentials() {
+        let opt = opt_with_credentials("__token__", "", false, false);
+        let env = [("MATURIN_USERNAME", "__token__"), ("MATURIN_PASSWORD", "")];
+        let err = resolve_pypi_cred_with_env(
+            &opt,
+            &Ini::new(),
+            Some("pypi"),
+            "https://upload.pypi.org/legacy/",
+            |key| {
+                env.iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| v.to_string())
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("non-interactive"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn publish_opt_debug_redacts_password() {
+        let opt = opt_with_credentials("alice", "top-secret-password", true, true);
+        let debug_str = format!("{opt:?}");
+        assert!(!debug_str.contains("top-secret-password"));
+        assert!(debug_str.contains("[REDACTED]"));
+    }
 }

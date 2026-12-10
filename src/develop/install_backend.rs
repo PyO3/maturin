@@ -27,13 +27,11 @@ impl InstallBackend {
     }
 
     pub(crate) fn version(&self, python_path: &Path) -> Result<semver::Version> {
-        let mut cmd = self.make_command(python_path);
-
         // Newer versions of uv no longer support `uv pip --version`, and instead
-        // require that we use `uv --version`. This is a workaround to get the
-        // version of the install backend for both old and new versions of uv.
-        cmd = match self {
-            InstallBackend::Pip { .. } => cmd,
+        // require that we use `uv --version`. Build the command directly to avoid
+        // constructing and discarding a `uv pip` command.
+        let mut cmd = match self {
+            InstallBackend::Pip { .. } => self.make_command(python_path),
             InstallBackend::Uv { path, args } => {
                 let mut cmd = Command::new(path);
                 cmd.args(args);
@@ -49,15 +47,16 @@ impl InstallBackend {
             "failed to get version of install backend"
         );
         let stdout = str::from_utf8(&output.stdout)?;
-        static PIP_VERSION_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"pip ([\w\.]+).*").unwrap());
-        static UV_VERSION_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"uv ([\w\.]+).*").unwrap());
+        static PIP_VERSION_RE: Lazy<Regex> =
+            Lazy::new(|| Regex::new(r"pip ([0-9][^\s]*)").unwrap());
+        static UV_VERSION_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"uv ([0-9][^\s]*)").unwrap());
         let re = match self {
             InstallBackend::Pip { .. } => &*PIP_VERSION_RE,
             InstallBackend::Uv { .. } => &*UV_VERSION_RE,
         };
         match re.captures(stdout) {
-            Some(captures) => Ok(semver::Version::parse(&captures[1])
-                .with_context(|| format!("failed to parse semver from {stdout:?}"))?),
+            Some(captures) => parse_backend_version(&captures[1])
+                .with_context(|| format!("failed to parse version from {stdout:?}")),
             _ => {
                 bail!("failed to parse version from {:?}", stdout);
             }
@@ -208,14 +207,38 @@ pub(crate) fn check_pip_exists(python_path: &Path, pip_path: Option<&PathBuf>) -
     }
 }
 
+/// Parse a version string reported by pip or uv into a [`semver::Version`].
+///
+/// Supports 3-part semver (`0.5.0`, `0.5.0-rc.1`, `0.5.0+abc`) as well as
+/// 2-part CalVer versions such as `pip 24.0` (normalized to `24.0.0`).
+fn parse_backend_version(raw: &str) -> Result<semver::Version> {
+    if let Ok(v) = semver::Version::parse(raw) {
+        return Ok(v);
+    }
+    let (core, suffix) = match raw.find(['-', '+']) {
+        Some(idx) => (&raw[..idx], &raw[idx..]),
+        None => (raw, ""),
+    };
+    let mut parts = core.split('.');
+    let major = parts.next();
+    let minor = parts.next();
+    let patch = parts.next();
+    if let (Some(major), Some(minor), None) = (major, minor, patch) {
+        let normalized = format!("{major}.{minor}.0{suffix}");
+        return semver::Version::parse(&normalized)
+            .with_context(|| format!("invalid version `{raw}`"));
+    }
+    bail!("invalid version `{raw}`")
+}
+
 /// Check if a virtualenv is created by uv by reading pyvenv.cfg
 pub(crate) fn is_uv_venv(venv_dir: &Path) -> bool {
     let pyvenv_cfg = venv_dir.join("pyvenv.cfg");
-    if !pyvenv_cfg.exists() {
-        return false;
-    }
     match fs::read_to_string(&pyvenv_cfg) {
-        Ok(content) => content.contains("\nuv = "),
+        Ok(content) => content.lines().any(|line| {
+            line.split_once('=')
+                .is_some_and(|(key, _)| key.trim() == "uv")
+        }),
         Err(_) => false,
     }
 }
@@ -227,7 +250,9 @@ pub(crate) fn is_pixi_venv(venv_dir: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{find_executable_in_path, is_pixi_venv, venv_search_path};
+    use super::{
+        find_executable_in_path, is_pixi_venv, is_uv_venv, parse_backend_version, venv_search_path,
+    };
     use fs_err as fs;
     use std::env;
     use tempfile::TempDir;
@@ -292,5 +317,32 @@ mod tests {
         fs::create_dir_all(&conda_meta).unwrap();
         fs::write(conda_meta.join("python-3.12.0-h12345.json"), "{}").unwrap();
         assert!(!is_pixi_venv(tmp.path()));
+    }
+
+    #[test]
+    fn test_is_uv_venv_first_line_and_crlf() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(
+            tmp.path().join("pyvenv.cfg"),
+            "uv = 0.5.0\r\nhome = /usr/bin\r\n",
+        )
+        .unwrap();
+        assert!(is_uv_venv(tmp.path()));
+    }
+
+    #[test]
+    fn test_parse_backend_version_calver_and_prerelease() {
+        assert_eq!(
+            parse_backend_version("24.0").unwrap(),
+            semver::Version::new(24, 0, 0)
+        );
+        assert_eq!(
+            parse_backend_version("0.5.0-rc.1").unwrap(),
+            semver::Version::parse("0.5.0-rc.1").unwrap()
+        );
+        assert_eq!(
+            parse_backend_version("0.4.25").unwrap(),
+            semver::Version::new(0, 4, 25)
+        );
     }
 }

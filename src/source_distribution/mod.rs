@@ -133,7 +133,10 @@ fn cargo_package_file_list(
         package_name,
         "--manifest-path",
     ];
-    let output = Command::new("cargo")
+    let cargo = env::var_os("CARGO")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "cargo".into());
+    let output = Command::new(&cargo)
         .args(args)
         .arg(manifest_path)
         .arg("--target-dir")
@@ -367,7 +370,16 @@ fn add_git_tracked_files_to_sdist(
         .filter(|s| !s.is_empty())
         .map(Path::new);
     for source in file_paths {
-        writer.add_file(prefix.join(source), pyproject_dir.join(source), false)?;
+        let full_path = pyproject_dir.join(source);
+        // Skip directories (e.g. git submodules) and deleted-in-worktree entries
+        if !full_path.is_file() {
+            debug!(
+                "Skipping non-file git tracked entry {}",
+                full_path.display()
+            );
+            continue;
+        }
+        writer.add_file(prefix.join(source), full_path, false)?;
     }
     Ok(())
 }
@@ -422,15 +434,33 @@ impl<'a> SdistContext<'a> {
                 )
             })?
             .into_path_buf();
-        let abs_manifest_dir = abs_manifest_path.parent().unwrap().to_path_buf();
-        let relative_main_crate_manifest_dir = manifest_path
+        let abs_manifest_dir = abs_manifest_path
             .parent()
-            .unwrap()
-            .strip_prefix(&sdist_root)
-            .unwrap()
+            .with_context(|| {
+                format!(
+                    "manifest path `{}` has no parent directory",
+                    abs_manifest_path.display()
+                )
+            })?
             .to_path_buf();
-        let project_root = compute_project_root(pyproject_toml_path, &sdist_root).to_path_buf();
-        let pyproject_dir = pyproject_toml_path.parent().unwrap().to_path_buf();
+        let manifest_parent = manifest_path.parent().with_context(|| {
+            format!(
+                "manifest path `{}` has no parent directory",
+                manifest_path.display()
+            )
+        })?;
+        let relative_main_crate_manifest_dir =
+            strip_prefix_with_fallback(manifest_parent, &sdist_root)?.to_path_buf();
+        let project_root = compute_project_root(pyproject_toml_path, &sdist_root)?.to_path_buf();
+        let pyproject_dir = pyproject_toml_path
+            .parent()
+            .with_context(|| {
+                format!(
+                    "pyproject.toml path `{}` has no parent directory",
+                    pyproject_toml_path.display()
+                )
+            })?
+            .to_path_buf();
         let workspace_manifest_cache =
             build_workspace_manifest_cache(&known_path_deps, workspace_root)?;
 
@@ -471,6 +501,22 @@ fn build_workspace_manifest_cache(
     Ok(cache)
 }
 
+pub(super) fn strip_prefix_with_fallback(path: &Path, prefix: &Path) -> Result<PathBuf> {
+    if let Ok(rel) = path.strip_prefix(prefix) {
+        return Ok(rel.to_path_buf());
+    }
+    if let (Ok(norm_path), Ok(norm_prefix)) = (path.normalize(), prefix.normalize())
+        && let Ok(rel) = norm_path.as_path().strip_prefix(norm_prefix.as_path())
+    {
+        return Ok(rel.to_path_buf());
+    }
+    bail!(
+        "Path `{}` is not under `{}`",
+        path.display(),
+        prefix.display()
+    );
+}
+
 /// Resolve sdist_root — the common ancestor of all files that need to be in the sdist.
 fn compute_sdist_root(
     workspace_root: &Utf8Path,
@@ -478,7 +524,15 @@ fn compute_sdist_root(
     python_dir: &Path,
     known_path_deps: &HashMap<String, PathDependency>,
 ) -> Result<PathBuf> {
+    let norm_workspace = workspace_root
+        .as_std_path()
+        .normalize()
+        .map(|p| p.into_path_buf())
+        .unwrap_or_else(|_| workspace_root.as_std_path().to_path_buf());
     let mut sdist_root = common_path_prefix(workspace_root.as_std_path(), pyproject_toml_path)
+        .filter(|p| p.parent().is_some())
+        .or_else(|| common_path_prefix(&norm_workspace, pyproject_toml_path))
+        .or_else(|| common_path_prefix(workspace_root.as_std_path(), pyproject_toml_path))
         .with_context(|| {
             format!(
                 "Failed to determine common path prefix of workspace root `{}` and pyproject.toml `{}`",
@@ -487,8 +541,20 @@ fn compute_sdist_root(
             )
         })?;
     for path_dep in known_path_deps.values() {
-        if let Some(prefix) =
-            common_path_prefix(&sdist_root, path_dep.manifest_path.parent().unwrap())
+        let dep_dir = path_dep.manifest_path.parent().with_context(|| {
+            format!(
+                "Path dependency manifest `{}` has no parent directory",
+                path_dep.manifest_path.display()
+            )
+        })?;
+        let norm_dep_dir = dep_dir
+            .normalize()
+            .map(|p| p.into_path_buf())
+            .unwrap_or_else(|_| dep_dir.to_path_buf());
+        if let Some(prefix) = common_path_prefix(&sdist_root, dep_dir)
+            .filter(|p| p.parent().is_some())
+            .or_else(|| common_path_prefix(&sdist_root, &norm_dep_dir))
+            .or_else(|| common_path_prefix(&sdist_root, dep_dir))
         {
             sdist_root = prefix;
         } else {
@@ -507,13 +573,26 @@ fn compute_sdist_root(
 
 /// Determine the outermost project root for computing relative paths inside
 /// the sdist. This covers both pyproject.toml and the sdist_root.
-fn compute_project_root<'a>(pyproject_toml_path: &'a Path, sdist_root: &'a Path) -> &'a Path {
-    let pyproject_root = pyproject_toml_path.parent().unwrap();
+fn compute_project_root<'a>(
+    pyproject_toml_path: &'a Path,
+    sdist_root: &'a Path,
+) -> Result<&'a Path> {
+    let pyproject_root = pyproject_toml_path.parent().with_context(|| {
+        format!(
+            "pyproject.toml path `{}` has no parent directory",
+            pyproject_toml_path.display()
+        )
+    })?;
     if pyproject_root == sdist_root || pyproject_root.starts_with(sdist_root) {
-        sdist_root
+        Ok(sdist_root)
+    } else if sdist_root.starts_with(pyproject_root) {
+        Ok(pyproject_root)
     } else {
-        assert!(sdist_root.starts_with(pyproject_root));
-        pyproject_root
+        bail!(
+            "pyproject.toml directory `{}` and sdist root `{}` do not share a containment relationship",
+            pyproject_root.display(),
+            sdist_root.display()
+        );
     }
 }
 
@@ -529,15 +608,20 @@ fn add_path_dep(
         name,
         path_dep.manifest_path.display()
     );
-    let path_dep_manifest_dir = path_dep.manifest_path.parent().unwrap();
+    let path_dep_manifest_dir = path_dep.manifest_path.parent().with_context(|| {
+        format!(
+            "Path dependency manifest `{}` has no parent directory",
+            path_dep.manifest_path.display()
+        )
+    })?;
     let relative_path_dep_manifest_dir =
-        path_dep_manifest_dir.strip_prefix(&ctx.sdist_root).unwrap();
+        strip_prefix_with_fallback(path_dep_manifest_dir, &ctx.sdist_root)?;
     // we may need to rewrite workspace Cargo.toml later so don't add it to sdist yet
     let skip_cargo_toml =
         ctx.workspace_manifest_path.as_std_path() == path_dep.manifest_path.as_path();
 
     // Handle possible relative readme / license-file fields in Cargo.toml
-    let target_dir = ctx.root_dir.join(relative_path_dep_manifest_dir);
+    let target_dir = ctx.root_dir.join(&relative_path_dep_manifest_dir);
     let readme = path_dep
         .readme
         .as_ref()
@@ -576,7 +660,7 @@ fn add_path_dep(
         has_different_workspace.then(|| path_dep.workspace_root.join("Cargo.toml"));
     let workspace_outside_sdist = path_dep_workspace_manifest
         .as_ref()
-        .is_some_and(|m| m.strip_prefix(&ctx.sdist_root).is_err());
+        .is_some_and(|m| strip_prefix_with_fallback(m, &ctx.sdist_root).is_err());
 
     let package_metadata = path_dep
         .resolved_package
@@ -628,7 +712,7 @@ fn add_path_dep(
     // Handle different workspace manifest
     if let Some(path_dep_workspace_manifest) = path_dep_workspace_manifest {
         if let Ok(relative_path_dep_workspace_manifest) =
-            path_dep_workspace_manifest.strip_prefix(&ctx.sdist_root)
+            strip_prefix_with_fallback(&path_dep_workspace_manifest, &ctx.sdist_root)
         {
             writer.add_file(
                 ctx.root_dir.join(relative_path_dep_workspace_manifest),
@@ -752,9 +836,12 @@ impl SdistCargoLock {
         let lockfile_path = temp_dir.path().join(&self.path);
         let original_lockfile = lockfile::parse(&fs_err::read_to_string(&lockfile_path)?)
             .context("Failed to read the source distribution lockfile")?;
+        let cargo_bin = env::var_os("CARGO")
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "cargo".into());
         let cargo_version = cargo_config2::Config::load_with_options(
             env::current_dir()?,
-            cargo_config2::ResolveOptions::default().cargo("cargo"),
+            cargo_config2::ResolveOptions::default().cargo(&cargo_bin),
         )?
         .cargo_version()?;
         if original_lockfile.version < cargo_lock::ResolveVersion::V4
@@ -782,7 +869,7 @@ impl SdistCargoLock {
             ..cargo_options.clone()
         };
         let metadata_command = |directory: &Path| -> Result<Command> {
-            let mut command = Command::new("cargo");
+            let mut command = Command::new(&cargo_bin);
             command
                 .args(["metadata", "--format-version", "1", "--manifest-path"])
                 .arg(directory.join(&self.manifest_path))
@@ -846,7 +933,7 @@ fn add_cargo_lock(
     let cargo_lock_required = ctx.project.cargo_options.locked || ctx.project.cargo_options.frozen;
 
     if cargo_lock_path.is_file() {
-        let relative_cargo_lock = cargo_lock_path.strip_prefix(&ctx.project_root).unwrap();
+        let relative_cargo_lock = strip_prefix_with_fallback(&cargo_lock_path, &ctx.project_root)?;
         let path = ctx.root_dir.join(relative_cargo_lock);
         writer.add_file(&path, &cargo_lock_path, false)?;
 
@@ -903,31 +990,30 @@ fn add_workspace_manifest(
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| ctx.abs_manifest_dir.clone());
-    let is_in_workspace = ctx.workspace_root.as_std_path() != logical_manifest_dir;
+    let is_in_workspace = ctx.workspace_root.as_std_path() != logical_manifest_dir
+        && !same_file::is_same_file(ctx.workspace_root.as_std_path(), &logical_manifest_dir)
+            .unwrap_or(false);
     if !is_in_workspace {
         return Ok(());
     }
 
-    let relative_workspace_cargo_toml = ctx
-        .workspace_manifest_path
-        .as_std_path()
-        .strip_prefix(&ctx.project_root)
-        .unwrap();
+    let relative_workspace_cargo_toml =
+        strip_prefix_with_fallback(ctx.workspace_manifest_path.as_std_path(), &ctx.project_root)?;
 
     // Collect all crates that must remain in `workspace.members`:
     // the known path dependencies plus the main Python binding crate itself.
     let mut deps_to_keep = ctx.known_path_deps.clone();
-    let main_member_name = logical_manifest_dir
-        .strip_prefix(ctx.workspace_root)
-        .with_context(|| {
-            format!(
-                "Failed to strip workspace root `{}` from manifest dir `{}`",
-                ctx.workspace_root,
-                logical_manifest_dir.display()
-            )
-        })?
-        .to_string_lossy()
-        .into_owned();
+    let main_member_name =
+        strip_prefix_with_fallback(&logical_manifest_dir, ctx.workspace_root.as_std_path())
+            .with_context(|| {
+                format!(
+                    "Failed to strip workspace root `{}` from manifest dir `{}`",
+                    ctx.workspace_root,
+                    logical_manifest_dir.display()
+                )
+            })?
+            .to_string_lossy()
+            .into_owned();
     deps_to_keep.insert(
         main_member_name,
         PathDependency {

@@ -109,6 +109,13 @@ impl InterpreterSpec {
     /// Returns `None` for version-less names like `"pypy"` or `"python"`.
     /// Returns `Ok(None)` for file paths or unrecognized formats.
     fn parse(s: &str) -> Result<Option<Self>> {
+        // Strip `.exe` suffix case-insensitively (e.g. `python3.14t.exe`, `pypy3.11.exe`).
+        // Compare as raw bytes first so non-ASCII strings cannot panic on a non-char boundary.
+        let s = if s.len() >= 4 && s.as_bytes()[s.len() - 4..].eq_ignore_ascii_case(b".exe") {
+            &s[..s.len() - 4]
+        } else {
+            s
+        };
         let (kind, ver_str) = if let Some(ver) = s.strip_prefix("pypy") {
             (InterpreterKind::PyPy, ver.strip_prefix('-').unwrap_or(ver))
         } else if let Some(ver) = s.strip_prefix("graalpy") {
@@ -155,8 +162,11 @@ impl InterpreterSpec {
             format!("Invalid python interpreter minor version '{minor_str}', expect a digit")
         })?;
 
-        if (major, minor) < (3, 14) && abiflags == "t" {
-            bail!("Free-threaded Python interpreter is only supported on 3.14 and later.");
+        if (major, minor) < (3, super::FREE_THREADED_MINIMUM_PYTHON_MINOR) && abiflags == "t" {
+            bail!(
+                "Free-threaded Python interpreter is only supported on 3.{} and later.",
+                super::FREE_THREADED_MINIMUM_PYTHON_MINOR
+            );
         }
 
         Ok(Some(InterpreterSpec {
@@ -576,6 +586,7 @@ impl<'a> InterpreterResolver<'a> {
         }
 
         let user_requested_pypy = self.user_requested_pypy();
+        let user_requested_graalpy = self.user_requested_graalpy();
         let user_requested_free_threaded = self.user_requested_free_threaded();
 
         let (abi3_capable, non_abi3): (Vec<_>, Vec<_>) = candidates
@@ -588,6 +599,7 @@ impl<'a> InterpreterResolver<'a> {
         for candidate in non_abi3 {
             let excluded = match candidate.interpreter.interpreter_kind {
                 InterpreterKind::PyPy => !user_requested_pypy,
+                InterpreterKind::GraalPy => !user_requested_graalpy,
                 InterpreterKind::CPython if candidate.interpreter.gil_disabled => {
                     !user_requested_free_threaded
                 }
@@ -599,6 +611,19 @@ impl<'a> InterpreterResolver<'a> {
         }
 
         result
+    }
+
+    /// Check if any user-specified interpreter looks like GraalPy.
+    fn user_requested_graalpy(&self) -> bool {
+        self.user_interpreters.iter().any(|p| {
+            let name = p
+                .file_name()
+                .map(|f| f.to_string_lossy())
+                .unwrap_or_default();
+            InterpreterSpec::try_parse_filename(&name)
+                .is_some_and(|s| s.kind == InterpreterKind::GraalPy)
+                || name.starts_with("graalpy")
+        })
     }
 
     /// Check if any user-specified interpreter looks like PyPy.
@@ -743,10 +768,11 @@ impl<'a> InterpreterResolver<'a> {
 
     /// Find a host Python interpreter for cross-compilation.
     fn find_host_python(&self) -> Result<PythonInterpreter> {
+        let host_target = Target::from_target_triple(None)?;
         let interpreters = if !self.user_interpreters.is_empty() {
-            super::discovery::check_executables(self.user_interpreters, self.target, self.bridge)?
+            super::discovery::check_executables(self.user_interpreters, &host_target, self.bridge)?
         } else {
-            super::discovery::find_all(self.target, self.bridge, self.requires_python)
+            super::discovery::find_all(&host_target, self.bridge, self.requires_python)
                 .context("Finding python interpreters failed")?
         };
 
@@ -842,7 +868,10 @@ impl<'a> InterpreterResolver<'a> {
             .get("EXT_SUFFIX")
             .context("sysconfig didn't define an `EXT_SUFFIX` ಠ_ಠ")?;
         let soabi = data.get("SOABI");
-        let soabi_platform = data.get("SOABI_PLATFORM").cloned();
+        let soabi_platform = data
+            .get("SOABI_PLATFORM")
+            .filter(|s| !s.is_empty())
+            .cloned();
         let interpreter_kind = soabi
             .and_then(|tag| {
                 if tag.starts_with("pypy") {
@@ -1129,6 +1158,12 @@ mod tests {
         // Windows executable names and bare "python3" without minor version
         assert!(InterpreterSpec::parse("python.exe").unwrap().is_none());
         assert!(InterpreterSpec::parse("python3").unwrap().is_none());
+        // Non-ASCII names whose byte length - 4 lands mid-codepoint must not panic
+        assert!(InterpreterSpec::parse("pythonéabc").unwrap().is_none());
+        assert!(InterpreterSpec::parse("é").unwrap().is_none());
+        assert!(InterpreterSpec::parse("é.exe").unwrap().is_none());
+        let spec = InterpreterSpec::parse("python3.12.EXE").unwrap().unwrap();
+        assert_eq!((spec.major, spec.minor), (3, 12));
     }
 
     #[test]

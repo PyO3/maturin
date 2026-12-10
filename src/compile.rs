@@ -276,12 +276,35 @@ fn compile_universal2(
                 anyhow!("Cargo didn't build a x86_64 bin.")
             }
         })?;
-        // Create an universal dylib
-        let output_path = aarch64_artifact
+        // Create a universal2 dylib without clobbering either thin binary.
+        // Only strip `aarch64-apple-darwin` within `target_dir` so an ancestor
+        // directory sharing that name is never stripped.
+        let mut output_path = aarch64_artifact
             .path
-            .display()
-            .to_string()
-            .replace("aarch64-apple-darwin/", "");
+            .strip_prefix(&context.project.target_dir)
+            .ok()
+            .and_then(|rel| {
+                let mut comps = rel.components();
+                match comps.next() {
+                    Some(std::path::Component::Normal(s)) if s == "aarch64-apple-darwin" => {
+                        Some(context.project.target_dir.join(comps.as_path()))
+                    }
+                    _ => None,
+                }
+            })
+            .unwrap_or_else(|| aarch64_artifact.path.clone());
+        if output_path == aarch64_artifact.path {
+            let file_name = aarch64_artifact
+                .path
+                .file_name()
+                .context("aarch64 artifact path has no file name")?;
+            output_path = ensure_target_maturin_dir(&context.project.target_dir)?
+                .join("universal2")
+                .join(file_name);
+        }
+        if let Some(parent) = output_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
         let mut writer = FatWriter::new();
         let aarch64_file = fs::read(&aarch64_artifact.path)?;
         let x86_64_file = fs::read(&x86_64_artifact.path)?;
@@ -326,7 +349,7 @@ fn compile_universal2(
             },
         ];
         let universal_artifact = BuildArtifact {
-            path: PathBuf::from(output_path),
+            path: output_path,
             import_lib_path: None,
             debuginfo_path: None,
             linked_paths,
@@ -424,7 +447,11 @@ fn cargo_build_command(
 
     let target_triple = target.target_triple();
 
-    let manifest_dir = context.project.manifest_path.parent().unwrap();
+    let manifest_dir = context
+        .project
+        .manifest_path
+        .parent()
+        .context("Cargo manifest path has no parent directory")?;
     let mut rustflags = cargo_config2::Config::load_with_cwd(manifest_dir)?
         .rustflags(target_triple)?
         .unwrap_or_default();
@@ -466,7 +493,7 @@ fn cargo_build_command(
         context.python.zig,
         #[cfg(feature = "zig")]
         &context.project.target_dir,
-    );
+    )?;
 
     if context.artifact.strip {
         // https://doc.rust-lang.org/rustc/codegen-options/index.html#strip
@@ -537,7 +564,7 @@ fn configure_platform_linker_args(
     python_interpreter: Option<&PythonInterpreter>,
     #[cfg(feature = "zig")] zig: bool,
     #[cfg(feature = "zig")] target_dir: &Path,
-) {
+) -> Result<()> {
     if target.is_macos() || target.is_ios() {
         if let BridgeModel::PyO3 { .. } = bridge_model {
             if target.is_macos() {
@@ -549,7 +576,7 @@ fn configure_platform_linker_args(
                 bridge_model,
                 module_name,
                 python_interpreter,
-            );
+            )?;
         }
     } else if target.is_android() {
         if let BridgeModel::PyO3 { .. } = bridge_model
@@ -577,7 +604,7 @@ fn configure_platform_linker_args(
         && matches!(bridge_model, BridgeModel::PyO3 { .. } | BridgeModel::Cffi)
     {
         let py_init = format!("PyInit_{module_name}");
-        let maturin_dir = ensure_target_maturin_dir(target_dir);
+        let maturin_dir = ensure_target_maturin_dir(target_dir)?;
         let def_path = maturin_dir.join(format!("{module_name}.def"));
         let def_contents = format!("LIBRARY {module_name}\nEXPORTS\n    {py_init}\n");
         if let Err(e) = fs::write(&def_path, def_contents) {
@@ -591,6 +618,7 @@ fn configure_platform_linker_args(
             rustflags.push(format!("link-arg={}", def_path.display()));
         }
     }
+    Ok(())
 }
 
 /// Allow unresolved Python symbols in macOS PyO3 extension modules; they are
@@ -635,9 +663,9 @@ fn configure_apple_pyo3_linker_args(
     bridge_model: &BridgeModel,
     module_name: &str,
     python_interpreter: Option<&PythonInterpreter>,
-) {
+) -> Result<()> {
     // install_name is specific to the top-level output, so keep it in cargo_rustc.args
-    let stable_abi_suffix = python_interpreter.and_then(|i| {
+    let stable_abi_suffix = if let Some(i) = python_interpreter {
         bridge_model
             .stable_abi_for_interpreter(i)
             .map(|stable_abi| {
@@ -647,13 +675,21 @@ fn configure_apple_pyo3_linker_args(
                     .unwrap_or((i.major as u8, i.minor as u8));
                 target.stable_abi_extension_suffix(stable_abi.kind, min_version, Some(i))
             })
-    });
+    } else {
+        bridge_model
+            .pyo3()
+            .and_then(|p| p.stable_abi)
+            .and_then(|stable_abi| {
+                let min_version = stable_abi.version.min_version()?;
+                Some(target.stable_abi_extension_suffix(stable_abi.kind, min_version, None))
+            })
+    };
 
     let so_filename = if let Some(suffix) = stable_abi_suffix {
         format!("{module_name}{suffix}")
     } else {
         python_interpreter
-            .expect("missing python interpreter for non-abi3 wheel build")
+            .context("missing python interpreter for non-abi3 wheel build")?
             .get_library_name(module_name)
     };
     let dylib_install_name = format!("link-args=-Wl,-install_name,@rpath/{so_filename}");
@@ -663,6 +699,7 @@ fn configure_apple_pyo3_linker_args(
         install_name_args
     );
     cargo_rustc.args.extend(install_name_args);
+    Ok(())
 }
 
 /// Force `DT_NEEDED` for `libpython3.so` on Android stable-ABI PyO3 builds.
@@ -860,7 +897,7 @@ fn create_build_command(
                     .is_ok();
             let force_xwin = env::var("MATURIN_USE_XWIN").ok().as_deref() == Some("1");
             if !native_compile || force_xwin {
-                println!("🛠️ Using xwin for cross-compiling to {target_triple}");
+                eprintln!("🛠️ Using xwin for cross-compiling to {target_triple}");
                 let xwin_options = {
                     use clap::Parser;
 
@@ -899,7 +936,7 @@ fn create_build_command(
                     build.cargo.target = vec![target_triple.to_string()];
                 }
             } else {
-                println!("🛠️ Using zig for cross-compiling to {target_triple}");
+                eprintln!("🛠️ Using zig for cross-compiling to {target_triple}");
                 build.enable_zig_ar = true;
                 let zig_triple = if target.is_linux() && !target.is_musl_libc() {
                     match context
@@ -1025,7 +1062,7 @@ fn configure_pyo3_env(
         if should_generate_pyo3_config(bridge_model, interpreter, user_pyo3_config_file()) {
             let pyo3_config =
                 interpreter.pyo3_config_file_with_platform(target, stable_abi, use_target_abi);
-            let maturin_target_dir = ensure_target_maturin_dir(&context.project.target_dir);
+            let maturin_target_dir = ensure_target_maturin_dir(&context.project.target_dir)?;
             let config_file = maturin_target_dir.join(format!(
                 "pyo3-config-{}-{}.{}{}.txt",
                 target_triple,
@@ -1106,10 +1143,10 @@ fn compile_target(
         .root_package()
         .context("No root package found in cargo metadata")?;
 
-    let using_cross = build_command
-        .get_program()
-        .to_string_lossy()
-        .starts_with("cross");
+    let using_cross = Path::new(build_command.get_program())
+        .file_stem()
+        .and_then(|s| s.to_str())
+        == Some("cross");
     let mut cargo_build = build_command
         .spawn()
         .context("Failed to run `cargo rustc`")?;
@@ -1118,10 +1155,19 @@ fn compile_target(
     let mut linked_paths = Vec::new();
     let mut out_dirs: HashMap<String, PathBuf> = HashMap::new();
 
+    let remap_cross_path = |filename: cargo_metadata::camino::Utf8PathBuf| -> PathBuf {
+        if using_cross && let Ok(rel) = Path::new(filename.as_str()).strip_prefix("/target") {
+            // Convert cross target path in docker back to path on host
+            context.project.target_dir.join(rel)
+        } else {
+            filename.into()
+        }
+    };
+
     let stream = cargo_build
         .stdout
         .take()
-        .expect("Cargo build should have a stdout");
+        .context("Cargo build should have a stdout")?;
     for message in cargo_metadata::Message::parse_stream(BufReader::new(stream)) {
         let message = message.context("Failed to parse cargo metadata message")?;
         trace!("cargo message: {:?}", message);
@@ -1131,21 +1177,11 @@ fn compile_target(
                 // metadata may omit host-only dependencies used by build scripts or
                 // proc macros, so looking up every dependency can fail legitimately.
                 if artifact.package_id == root_package.id {
-                    let num_crate_types = artifact.target.crate_types.len();
+                    let mut msg_crate_types = Vec::with_capacity(artifact.target.crate_types.len());
                     let mut filenames_iter = artifact.filenames.into_iter();
                     for crate_type in artifact.target.crate_types {
                         if let Some(filename) = filenames_iter.next() {
-                            let path = if using_cross && filename.starts_with("/target") {
-                                // Convert cross target path in docker back to path on host
-                                context
-                                    .project
-                                    .cargo_metadata
-                                    .target_directory
-                                    .join(filename.strip_prefix("/target").unwrap())
-                                    .into_std_path_buf()
-                            } else {
-                                filename.into()
-                            };
+                            let path = remap_cross_path(filename);
                             let artifact = BuildArtifact {
                                 path,
                                 import_lib_path: None,
@@ -1154,16 +1190,24 @@ fn compile_target(
                                 thin_artifacts: Vec::new(),
                                 staging: CargoOutputState::NotStaged,
                             };
+                            msg_crate_types.push(crate_type.clone());
                             artifacts.insert(crate_type, artifact);
                         }
                     }
                     // Remaining filenames may include import libraries (.dll.lib, .dll.a)
-                    // and debug info files (.pdb, .dSYM, .dwp)
-                    if num_crate_types == 1
-                        && let Some((_, artifact)) = artifacts.iter_mut().next()
+                    // and debug info files (.pdb, .dSYM, .dwp). Attach them to the primary
+                    // artifact produced by *this* message (preferring cdylib/bin when a
+                    // target declares multiple crate types such as ["cdylib", "rlib"]).
+                    let target_crate_type = msg_crate_types
+                        .iter()
+                        .find(|ct| matches!(ct, CrateType::CDyLib | CrateType::Bin))
+                        .or_else(|| (msg_crate_types.len() == 1).then(|| &msg_crate_types[0]))
+                        .cloned();
+                    if let Some(crate_type) = target_crate_type
+                        && let Some(artifact) = artifacts.get_mut(&crate_type)
                     {
                         for extra in filenames_iter {
-                            let extra_path: PathBuf = extra.into();
+                            let extra_path = remap_cross_path(extra);
                             if let Some(ext) = extra_path.extension() {
                                 if (ext == "lib" || ext == "a")
                                     && artifact.import_lib_path.is_none()
@@ -1225,7 +1269,7 @@ fn compile_target(
                 }
             }
             cargo_metadata::Message::CompilerMessage(msg) => {
-                println!("{}", msg.message);
+                eprintln!("{}", msg.message);
             }
             _ => (),
         }
@@ -1237,7 +1281,7 @@ fn compile_target(
 
     let status = cargo_build
         .wait()
-        .expect("Failed to wait on cargo child process");
+        .context("Failed to wait on cargo child process")?;
 
     if !status.success() {
         bail!(
@@ -1341,10 +1385,10 @@ fn is_python_entrypoint_symbol(sym_name: &str, py_init: &str, py_modexport: &str
 
 /// Ensures the `maturin` subdirectory inside the target directory exists
 /// and returns its path. This directory is used for maturin-generated artifacts.
-pub(crate) fn ensure_target_maturin_dir(target_dir: &Path) -> PathBuf {
+pub(crate) fn ensure_target_maturin_dir(target_dir: &Path) -> Result<PathBuf> {
     let dir = target_dir.join(env!("CARGO_PKG_NAME"));
-    let _ = fs::create_dir_all(&dir);
-    dir
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
 }
 
 #[cfg(test)]
@@ -1415,8 +1459,33 @@ mod tests {
             false,
             #[cfg(feature = "zig")]
             std::path::Path::new("target"),
-        );
+        )
+        .unwrap();
         (cargo_rustc.args, rustflags.flags)
+    }
+
+    #[test]
+    fn macos_pyo3_abi3_without_interpreter_sets_install_name() {
+        let target = Target::from_resolved_target_triple("aarch64-apple-darwin").unwrap();
+        let mut cargo_rustc = cargo_options::Rustc::default();
+        let mut rustflags = cargo_config2::Flags::default();
+        configure_platform_linker_args(
+            &mut cargo_rustc,
+            &mut rustflags,
+            &target,
+            &pyo3_bridge(Some(StableAbi::from_abi3_version(3, 9))),
+            "nh3",
+            None,
+            #[cfg(feature = "zig")]
+            false,
+            #[cfg(feature = "zig")]
+            std::path::Path::new("target"),
+        )
+        .unwrap();
+        assert_eq!(
+            cargo_rustc.args,
+            ["-C", "link-args=-Wl,-install_name,@rpath/nh3.abi3.so"]
+        );
     }
 
     #[test]

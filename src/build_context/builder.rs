@@ -139,9 +139,15 @@ impl BuildContextBuilder {
             build_options.python.interpreter.first(),
         )?;
 
+        let target_dir = build_options
+            .cargo
+            .target_dir
+            .clone()
+            .unwrap_or_else(|| cargo_metadata.target_directory.clone().into_std_path_buf());
+
         let wheel_dir = match build_options.output.out {
             Some(ref dir) => dir.clone(),
-            None => PathBuf::from(&cargo_metadata.target_directory).join("wheels"),
+            None => target_dir.join("wheels"),
         };
 
         let (interpreter, host_python) = Self::resolve_interpreters(
@@ -220,12 +226,6 @@ impl BuildContextBuilder {
             );
         }
 
-        let target_dir = build_options
-            .cargo
-            .target_dir
-            .clone()
-            .unwrap_or_else(|| cargo_metadata.target_directory.clone().into_std_path_buf());
-
         let config_targets = pyproject.and_then(|x| x.targets());
         let compile_targets = filter_cargo_targets(&cargo_metadata, &bridge, config_targets)?;
         if compile_targets.is_empty() {
@@ -248,6 +248,13 @@ impl BuildContextBuilder {
         } else {
             Vec::new()
         };
+
+        if pgo && cargo_options.profile.is_none() {
+            // PGO-optimizing a debug build makes no sense, so `--pgo` defaults
+            // to the release profile unless another profile was requested via
+            // CLI (`--profile`/`--release`) or `[tool.maturin] profile`.
+            cargo_options.profile = Some("release".to_string());
+        }
 
         let pgo_command = if pgo {
             let cmd = pyproject
@@ -317,28 +324,17 @@ impl BuildContextBuilder {
         crate_deps: &CrateDependencies,
     ) -> Result<(Vec<PythonInterpreter>, Option<PathBuf>)> {
         let has_import_lib_support = has_windows_import_lib_support(cargo_metadata, crate_deps)?;
-        if sdist_only && env::var_os("MATURIN_TEST_PYTHON").is_none() {
+        if sdist_only {
             return Ok((Vec::new(), None));
         }
 
-        let user_interpreters = build_options.python.interpreter.clone();
-        #[cfg(test)]
-        let user_interpreters = {
-            let mut user_interpreters = user_interpreters;
-            if user_interpreters.is_empty()
-                && !build_options.python.find_interpreter
-                && let Some(python) = env::var_os("MATURIN_TEST_PYTHON")
-            {
-                user_interpreters = vec![python.into()];
-            }
-            user_interpreters
-        };
+        let user_interpreters = &build_options.python.interpreter;
 
         let resolver = InterpreterResolver::new(
             target,
             bridge,
             metadata24.requires_python.as_ref(),
-            &user_interpreters,
+            user_interpreters,
             build_options.python.find_interpreter,
             has_import_lib_support,
         );
@@ -375,7 +371,13 @@ impl BuildContextBuilder {
         let auditwheel = build_options
             .platform
             .auditwheel
-            .or_else(|| pyproject.and_then(|x| x.auditwheel()))
+            .or_else(|| {
+                if build_options.platform.skip_auditwheel {
+                    Some(AuditWheelMode::Skip)
+                } else {
+                    pyproject.and_then(|x| x.auditwheel())
+                }
+            })
             .unwrap_or(default_mode);
         (strip, include_debuginfo, auditwheel)
     }
@@ -428,12 +430,24 @@ fn resolve_target(
     target_triple: Option<TargetTriple>,
     first_interpreter: Option<&PathBuf>,
 ) -> Result<(Target, bool)> {
+    resolve_target_with_archflags(
+        target_triple,
+        first_interpreter,
+        env::var("ARCHFLAGS").ok().as_deref(),
+    )
+}
+
+fn resolve_target_with_archflags(
+    target_triple: Option<TargetTriple>,
+    first_interpreter: Option<&PathBuf>,
+    arch_flags: Option<&str>,
+) -> Result<(Target, bool)> {
     let mut target_triple = target_triple;
     let mut universal2 = target_triple == Some(TargetTriple::Universal2);
 
     // Also try to determine universal2 from ARCHFLAGS environment variable
     if target_triple.is_none()
-        && let Ok(arch_flags) = env::var("ARCHFLAGS")
+        && let Some(arch_flags) = arch_flags
     {
         let arches: HashSet<&str> = arch_flags
             .split("-arch")
@@ -779,5 +793,23 @@ mod tests {
         let config = BuildContextBuilder::resolve_sbom_config(&build_options, Some(&pyproject));
 
         assert_eq!(config.include, Some(Vec::new()));
+    }
+
+    #[test]
+    fn resolve_target_honors_archflags_for_cross_compile_on_all_hosts() {
+        let (target, universal2) =
+            resolve_target_with_archflags(None, None, Some("-arch x86_64 -arch arm64")).unwrap();
+        assert!(universal2);
+        assert_eq!(target.target_triple(), "aarch64-apple-darwin");
+
+        let (target, universal2) =
+            resolve_target_with_archflags(None, None, Some("-arch x86_64")).unwrap();
+        assert!(!universal2);
+        assert_eq!(target.target_triple(), "x86_64-apple-darwin");
+
+        let (target, universal2) =
+            resolve_target_with_archflags(None, None, Some("-arch arm64")).unwrap();
+        assert!(!universal2);
+        assert_eq!(target.target_triple(), "aarch64-apple-darwin");
     }
 }

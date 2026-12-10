@@ -2,7 +2,6 @@ use crate::auditwheel::PlatformTag;
 use crate::target::Arch;
 use once_cell::sync::Lazy;
 use serde::Deserialize;
-use std::cmp::{Ordering, PartialOrd};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fmt::{Display, Formatter};
@@ -48,8 +47,17 @@ pub struct Policy {
 
 impl Default for Policy {
     fn default() -> Self {
-        // defaults to linux
-        Policy::from_tag(&PlatformTag::Linux).unwrap()
+        // Construct the unconstrained "linux" fallback policy directly without
+        // forcing Lazy deserialization of `manylinux-policy.json` on macOS,
+        // Windows, or `--auditwheel=skip`.
+        Self {
+            name: "linux".to_string(),
+            aliases: Vec::new(),
+            priority: 0,
+            symbol_versions: HashMap::new(),
+            lib_whitelist: HashSet::new(),
+            blacklist: HashMap::new(),
+        }
     }
 }
 
@@ -67,34 +75,30 @@ impl Display for Policy {
     }
 }
 
-impl PartialOrd for Policy {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        self.priority.partial_cmp(&other.priority)
-    }
-}
-
 impl Policy {
     /// Get platform tag from this policy
     pub fn platform_tag(&self) -> PlatformTag {
         self.name.parse().expect("unknown platform tag")
     }
 
-    /// Get policy by its platform tag
-    pub fn from_tag(tag: &PlatformTag) -> Option<Self> {
+    /// Borrow a static policy by its platform tag without cloning.
+    pub fn find_by_tag(tag: &PlatformTag) -> Option<&'static Policy> {
         match tag {
             PlatformTag::Manylinux { major, minor } => {
                 let name = format!("manylinux_{major}_{minor}");
-                MANYLINUX_POLICIES.iter().find(|p| p.name == name).cloned()
+                MANYLINUX_POLICIES.iter().find(|p| p.name == name)
             }
             PlatformTag::Musllinux { major, minor } => {
                 let name = format!("musllinux_{major}_{minor}");
-                MUSLLINUX_POLICIES.iter().find(|p| p.name == name).cloned()
+                MUSLLINUX_POLICIES.iter().find(|p| p.name == name)
             }
-            PlatformTag::Linux => MANYLINUX_POLICIES
-                .iter()
-                .find(|p| p.name == "linux")
-                .cloned(),
+            PlatformTag::Linux => MANYLINUX_POLICIES.iter().find(|p| p.name == "linux"),
         }
+    }
+
+    /// Get policy by its platform tag
+    pub fn from_tag(tag: &PlatformTag) -> Option<Self> {
+        Self::find_by_tag(tag).cloned()
     }
 
     pub(crate) fn fixup_musl_libc_so_name(&mut self, target_arch: Arch) {

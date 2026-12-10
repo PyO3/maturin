@@ -75,9 +75,10 @@ pub(super) fn fun_with_abiflags(
         }
     }
 
-    if message.major != 3 || message.minor < 7 {
+    if message.major != 3 || message.minor < super::MINIMUM_PYTHON_MINOR {
         bail!(
-            "Only python >= 3.7 is supported, while you're using python {}.{}",
+            "Only python >= 3.{} is supported, while you're using python {}.{}",
+            super::MINIMUM_PYTHON_MINOR,
             message.major,
             message.minor
         );
@@ -122,10 +123,10 @@ pub(super) fn calculate_abi_tag(ext_suffix: &str) -> Option<String> {
     let mut soabi_split = soabi.split('-');
     let abi = if soabi.starts_with("cpython") {
         // non-windows
-        format!("cp{}", soabi_split.nth(1).unwrap())
+        format!("cp{}", soabi_split.nth(1)?)
     } else if soabi.starts_with("cp") {
         // windows
-        soabi_split.next().unwrap().to_string()
+        soabi_split.next()?.to_string()
     } else if soabi.starts_with("pypy") {
         soabi_split.take(2).collect::<Vec<_>>().join("-")
     } else if soabi.starts_with("graalpy") {

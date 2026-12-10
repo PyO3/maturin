@@ -3,13 +3,11 @@ use anyhow::{Context, Result, bail, format_err};
 use fs_err as fs;
 use indexmap::IndexMap;
 use normpath::PathExt;
-use once_cell::sync::Lazy;
 use pep440_rs::{Version, VersionSpecifiers};
 use pep508_rs::{
     ExtraName, ExtraOperator, MarkerExpression, MarkerTree, MarkerValueExtra, Requirement,
 };
 use pyproject_toml::{Contact, License, check_pep639_glob};
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -170,16 +168,32 @@ fn resolve_pyproject_metadata_file(
     }
     let source = pyproject_dir.join(path);
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
-        let source = source.normalize()?.into_path_buf();
-        let allowed_metadata_root = allowed_metadata_root.normalize()?.into_path_buf();
-        if !source.starts_with(&allowed_metadata_root) {
+        // Canonicalize both paths when `..` is used so relative/symlink escapes
+        // outside `allowed_metadata_root` are rejected while Windows 8.3 short
+        // paths match cleanly. In-tree paths without `..` (e.g. `README.md` or
+        // `LICENSE` symlinked to a workspace root or Nix store) are allowed.
+        let canonical_source = dunce::canonicalize(&source).with_context(|| {
+            format!(
+                "Failed to resolve `{field}` path `{}` (expected at `{}`)",
+                path.display(),
+                source.display()
+            )
+        })?;
+        let canonical_allowed_root =
+            dunce::canonicalize(allowed_metadata_root).with_context(|| {
+                format!(
+                    "Failed to resolve allowed metadata root `{}`",
+                    allowed_metadata_root.display()
+                )
+            })?;
+        if !canonical_source.starts_with(&canonical_allowed_root) {
             bail!(
                 "`{field}` path `{}` resolves outside allowed metadata root `{}`",
                 path.display(),
-                allowed_metadata_root.display()
+                canonical_allowed_root.display()
             );
         }
-        Ok(source)
+        Ok(canonical_source)
     } else {
         Ok(source)
     }
@@ -272,6 +286,7 @@ impl Metadata24 {
         }
         if !dynamic.contains("urls") {
             self.project_url.clear();
+            self.home_page = None;
         }
         if !dynamic.contains("license") {
             self.license = None;
@@ -383,8 +398,13 @@ impl Metadata24 {
                         file,
                     )?;
                     let target = if file.components().any(|c| matches!(c, Component::ParentDir)) {
-                        let allowed_metadata_root =
-                            allowed_metadata_root.normalize()?.into_path_buf();
+                        let allowed_metadata_root = dunce::canonicalize(allowed_metadata_root)
+                            .with_context(|| {
+                                format!(
+                                    "Failed to resolve allowed metadata root `{}`",
+                                    allowed_metadata_root.display()
+                                )
+                            })?;
                         source
                             .strip_prefix(&allowed_metadata_root)
                             .with_context(|| {
@@ -417,6 +437,26 @@ impl Metadata24 {
             )
         })?;
 
+        let norm_pyproject_dir = pyproject_dir
+            .normalize()
+            .map(|p| p.into_path_buf())
+            .unwrap_or_else(|_| pyproject_dir.to_path_buf());
+        let strip_pyproject_prefix = |license_path: &Path| -> Result<PathBuf> {
+            if let Ok(rel) = license_path.strip_prefix(pyproject_dir) {
+                return Ok(rel.to_path_buf());
+            }
+            if let Ok(norm) = license_path.normalize()
+                && let Ok(rel) = norm.as_path().strip_prefix(&norm_pyproject_dir)
+            {
+                return Ok(rel.to_path_buf());
+            }
+            bail!(
+                "Matched license file `{}` is not under `{}`",
+                license_path.display(),
+                pyproject_dir.display()
+            );
+        };
+
         if let Some(license_files) = &project.license_files {
             let escaped_pyproject_dir = PathBuf::from(glob::Pattern::escape(pyproject_dir_str));
             for license_glob in license_files {
@@ -428,10 +468,7 @@ impl Metadata24 {
                     if !license_path.is_file() {
                         continue;
                     }
-                    let license_path = license_path
-                        .strip_prefix(pyproject_dir)
-                        .expect("matched path starts with glob root")
-                        .to_path_buf();
+                    let license_path = strip_pyproject_prefix(&license_path)?;
                     self.license_file_sources.remove(&license_path);
                     if !self.license_files.contains(&license_path) {
                         debug!("Including license file `{}`", license_path.display());
@@ -452,10 +489,7 @@ impl Metadata24 {
                     if !license_path.is_file() {
                         continue;
                     }
-                    let license_path = license_path
-                        .strip_prefix(pyproject_dir)
-                        .expect("matched path starts with glob root")
-                        .to_path_buf();
+                    let license_path = strip_pyproject_prefix(&license_path)?;
                     if !self.license_files.contains(&license_path) {
                         eprintln!("📦 Including license file `{}`", license_path.display());
                         self.license_files.push(license_path);
@@ -793,7 +827,16 @@ impl Metadata24 {
         };
 
         for (key, value) in fields {
-            writeln!(out, "{key}: {value}")?;
+            // Guard against RFC 822 header injection: only `License` is legitimately
+            // folded across lines (using `\n\t` continuation indentation). Every other
+            // header must remain single-line so raw `\r`/`\n` cannot forge headers or
+            // truncate the header block into the Description body.
+            if key == "License" {
+                writeln!(out, "{key}: {value}")?;
+            } else {
+                let sanitized = single_line_summary(&value);
+                writeln!(out, "{key}: {sanitized}")?;
+            }
         }
 
         if let Some(body) = body {
@@ -812,8 +855,7 @@ impl Metadata24 {
     ///
     /// See https://packaging.python.org/en/latest/specifications/binary-distribution-format/#escaping-and-unicode
     pub fn get_distribution_escaped(&self) -> String {
-        static RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[-_.]+").unwrap());
-        RE.replace_all(&self.name, "_").to_lowercase()
+        crate::util::normalize_pep503_name(&self.name).replace('-', "_")
     }
 
     /// Returns the version encoded according to PEP 427, Section "Escaping
@@ -889,6 +931,8 @@ fn split_contacts(contacts: &[Contact]) -> (Option<String>, Option<String>) {
 /// Escape email addresses with display name if necessary
 /// according to RFC 822 Section 3.3. "specials".
 fn escape_email_with_display_name(display_name: &str, email: &str) -> String {
+    let display_name = single_line_summary(display_name);
+    let email = single_line_summary(email);
     if display_name.chars().any(|c| {
         matches!(
             c,
@@ -918,14 +962,17 @@ fn single_line_summary(text: &str) -> String {
 /// Fold long header field according to RFC 5322 section 2.2.3
 /// https://datatracker.ietf.org/doc/html/rfc5322#section-2.2.3
 fn fold_header(text: &str) -> String {
-    let mut result = String::with_capacity(text.len());
+    // Normalize CRLF and bare CR to LF before wrapping so raw `\r` cannot pass
+    // through `textwrap::wrap` (which only splits on `\n`) and forge RFC 822 headers.
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut result = String::with_capacity(normalized.len());
 
     let options = textwrap::Options::new(78)
         .initial_indent("")
         .subsequent_indent("\t");
-    for (i, line) in textwrap::wrap(text, options).iter().enumerate() {
+    for (i, line) in textwrap::wrap(&normalized, options).iter().enumerate() {
         if i > 0 {
-            result.push_str("\r\n");
+            result.push('\n');
         }
         let line = line.trim_end();
         if line.is_empty() {
@@ -1946,5 +1993,15 @@ A test project
             metadata.project_url.get("Source Code"),
             Some(&"https://github.com/example/repo".to_string())
         );
+    }
+
+    #[test]
+    fn test_fold_header_neutralizes_bare_cr() {
+        let folded = fold_header("MIT\rRequires-Dist: evil-pkg\r\rBody");
+        assert!(
+            !folded.contains('\r'),
+            "folded header contained bare CR: {folded:?}"
+        );
+        assert!(folded.contains("\n\tRequires-Dist: evil-pkg"));
     }
 }

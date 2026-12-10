@@ -46,7 +46,8 @@ Options:
           
           Can also be set via MATURIN_USERNAME environment variable.
           
-          Set MATURIN_PYPI_TOKEN variable to use token-based authentication instead
+          Set MATURIN_PYPI_TOKEN variable to use token-based authentication instead. `--username`
+          and `--password` given on the command line take precedence over it.
           
           [env: MATURIN_USERNAME=]
 

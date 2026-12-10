@@ -16,6 +16,7 @@ use anyhow::{Context, Result, bail};
 use arwen::macho::MachoContainer;
 use fat_macho::{Error as FatMachoError, FatReader};
 use lddtree::Library;
+use path_slash::PathExt as _;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
@@ -39,7 +40,7 @@ impl WheelRepairer for MacOSRepairer {
         // lddtree can only analyze one arch at a time from a fat binary.
         if !artifact.thin_artifacts.is_empty() {
             let mut all_libs: Vec<Library> = Vec::new();
-            let mut seen_realpaths: HashMap<PathBuf, usize> = HashMap::new();
+            let mut seen_lib_keys: HashMap<(PathBuf, String), usize> = HashMap::new();
             let mut arch_requirements: HashMap<PathBuf, HashSet<String>> = HashMap::new();
 
             for thin in &artifact.thin_artifacts {
@@ -53,10 +54,25 @@ impl WheelRepairer for MacOSRepairer {
                             .or_default()
                             .insert(thin.arch.clone());
 
-                        // Deduplicate by realpath — the same dylib may be needed
-                        // by both arches but should only be bundled once.
-                        if !seen_realpaths.contains_key(realpath) {
-                            seen_realpaths.insert(realpath.clone(), all_libs.len());
+                        // Deduplicate by (realpath, install_name) so alternate install names
+                        // referenced by another slice are preserved as aliases in
+                        // `prepare_grafted_libs`, while merging slice-specific needed/rpath.
+                        let key = (realpath.clone(), lib.name.clone());
+                        if let Some(&idx) = seen_lib_keys.get(&key) {
+                            let existing = &mut all_libs[idx];
+                            for needed in lib.needed {
+                                if !existing.needed.contains(&needed) {
+                                    existing.needed.push(needed);
+                                }
+                            }
+                            for rpath in lib.rpath {
+                                if !existing.rpath.contains(&rpath) {
+                                    existing.rpath.push(rpath);
+                                }
+                            }
+                        } else {
+                            let idx = all_libs.len();
+                            seen_lib_keys.insert(key, idx);
                             all_libs.push(lib);
                         }
                     } else {
@@ -120,7 +136,7 @@ impl WheelRepairer for MacOSRepairer {
             // silently loading a different version of the library from the
             // system. All actual consumers are rewritten to use
             // `@loader_path`-relative references.
-            let new_install_id = format!("/DLC/{}/{}", libs_dir.display(), lib.new_name);
+            let new_install_id = format!("/DLC/{}/{}", libs_dir.to_slash_lossy(), lib.new_name);
 
             // Collect rpaths to remove (absolute rpaths only).
             let rpaths_to_remove: Vec<&str> = lib
@@ -186,8 +202,13 @@ impl WheelRepairer for MacOSRepairer {
                 .iter()
                 .filter(|(old, _)| artifact_deps.contains(**old))
                 .map(|(old, new)| {
-                    let relative = Path::new("@loader_path").join(&rel).join(new);
-                    (*old, relative.to_string_lossy().into_owned())
+                    let rel_slash = rel.to_slash_lossy();
+                    let relative = if rel_slash.is_empty() {
+                        format!("@loader_path/{new}")
+                    } else {
+                        format!("@loader_path/{rel_slash}/{new}")
+                    };
+                    (*old, relative)
                 })
                 .collect();
 
@@ -283,11 +304,12 @@ fn verify_universal_archs(
 /// sysroot (e.g., `/opt/osxcross/SDK/MacOSX.sdk/usr/lib/…`). The `sysroot`
 /// parameter is stripped before checking.
 fn is_system_library(path: &Path, sysroot: &Path) -> bool {
+    use path_slash::PathExt as _;
     let effective = path
         .strip_prefix(sysroot)
         .map(|p| Path::new("/").join(p))
         .unwrap_or_else(|_| path.to_path_buf());
-    let s = effective.to_string_lossy();
+    let s = effective.to_slash_lossy();
     s.starts_with("/usr/lib/") || s.starts_with("/System/")
 }
 
@@ -310,9 +332,13 @@ fn is_libpython(name: &str) -> bool {
     }) {
         return true;
     }
-    // Check for traditional libpython dylib
+    // Check for traditional libpython dylib (e.g. libpython3.12.dylib, libpython3.13t.dylib, libpython3.dylib)
     let leaf = leaf_filename(name);
-    leaf.starts_with("libpython3")
+    if let Some(rest) = leaf.strip_prefix("libpython3") {
+        rest.starts_with('.') || rest.starts_with("t.") || rest.starts_with("d.")
+    } else {
+        false
+    }
 }
 
 /// Decide whether a dependency should be bundled or ignored.
@@ -343,13 +369,25 @@ fn should_bundle_library(lib: &Library, sysroot: &Path) -> Result<bool> {
 /// needs it).
 fn find_external_libs(
     artifact: impl AsRef<Path>,
-    ld_paths: Vec<PathBuf>,
+    mut ld_paths: Vec<PathBuf>,
     sysroot: &Path,
 ) -> Result<Vec<Library>> {
+    // When analyzing on a macOS host with a non-root `SDKROOT` (e.g. cross-compiling
+    // x86_64 on arm64), `lddtree::DependencyAnalyzer::new(sysroot)` rewrites its default
+    // fallback paths to `$SDKROOT/usr/local/lib`. Preserve `/usr/local/lib` as a fallback
+    // search path on macOS hosts so Intel Homebrew dylibs referenced via `@rpath` or
+    // relative install names are still located.
+    if cfg!(target_os = "macos") && sysroot != Path::new("/") {
+        let usr_local_lib = PathBuf::from("/usr/local/lib");
+        if !ld_paths.contains(&usr_local_lib) {
+            ld_paths.push(usr_local_lib);
+        }
+    }
+    let analyzer = lddtree::DependencyAnalyzer::new(sysroot.to_path_buf());
     let analyzer = if ld_paths.is_empty() {
-        lddtree::DependencyAnalyzer::default()
+        analyzer
     } else {
-        lddtree::DependencyAnalyzer::default().library_paths(ld_paths)
+        analyzer.library_paths(ld_paths)
     };
     let deps = analyzer
         .analyze(artifact.as_ref())

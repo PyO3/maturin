@@ -97,7 +97,12 @@ pub fn get_rpath(file: impl AsRef<Path>) -> Result<Vec<String>> {
             } else {
                 elf.rpaths
             };
-            Ok(rpaths.iter().map(|r| r.to_string()).collect())
+            Ok(rpaths
+                .iter()
+                .flat_map(|r| r.split(':'))
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect())
         }
         Ok(_) => bail!("'{}' is not an ELF file", file.display()),
         Err(e) => bail!("Failed to parse ELF file at '{}': {}", file.display(), e),

@@ -1,20 +1,20 @@
 use std::io;
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
-use anyhow::Context as _;
-use anyhow::Result;
+use anyhow::{Context as _, Result, bail};
 use fs_err as fs;
 use fs_err::File;
 #[cfg(unix)]
 use fs_err::OpenOptions;
 #[cfg(unix)]
 use fs_err::os::unix::fs::OpenOptionsExt as _;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt as _;
 
 use crate::archive_source::ArchiveSource;
 
 use super::ModuleWriterInternal;
-#[cfg(target_family = "unix")]
+#[cfg(unix)]
 use super::default_permission;
 
 /// A [ModuleWriter] that adds the module somewhere in the filesystem, e.g. in a virtualenv
@@ -26,29 +26,51 @@ impl super::private::Sealed for PathWriter {}
 
 impl ModuleWriterInternal for PathWriter {
     fn add_entry(&mut self, target: impl AsRef<Path>, source: ArchiveSource) -> Result<()> {
-        let target = self.base_path.join(target);
+        let rel_target = target.as_ref();
+        if rel_target.is_absolute()
+            || rel_target.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
+        {
+            bail!(
+                "Refusing to write unsafe target path `{}` outside {}",
+                rel_target.display(),
+                self.base_path.display()
+            );
+        }
+
+        let target = self.base_path.join(rel_target);
         if let Some(parent_dir) = target.parent() {
             fs::create_dir_all(parent_dir)
                 .with_context(|| format!("Failed to create directory {parent_dir:?}"))?;
         }
 
         // We only need to set the executable bit on unix
+        #[cfg(unix)]
+        let mode = default_permission(source.executable());
         let mut file = {
-            #[cfg(target_family = "unix")]
+            #[cfg(unix)]
             {
                 OpenOptions::new()
                     .create(true)
                     .write(true)
                     .truncate(true)
-                    .mode(default_permission(source.executable()))
+                    .mode(mode)
                     .open(&target)
             }
-            #[cfg(target_os = "windows")]
+            #[cfg(not(unix))]
             {
                 File::create(&target)
             }
         }
         .with_context(|| format!("Failed to create a file at {target:?}"))?;
+
+        #[cfg(unix)]
+        fs::set_permissions(&target, std::fs::Permissions::from_mode(mode))
+            .with_context(|| format!("Failed to set permissions on {target:?}"))?;
 
         match source {
             ArchiveSource::Generated(source) => io::copy(&mut source.data.as_slice(), &mut file),

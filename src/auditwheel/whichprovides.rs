@@ -16,23 +16,20 @@
 //!   natively inside a manylinux/musllinux container.  Maturin can cross-compile
 //!   from a host machine using a foreign sysroot.  When a sysroot is provided:
 //!
-//!   - Library paths are first queried as-is (they may live in a dpkg multiarch
-//!     directory like `/usr/aarch64-linux-gnu/lib/` which dpkg tracks natively).
-//!   - If that fails and the path starts with the sysroot prefix, the prefix is
-//!     stripped and the host-relative path (e.g. `/usr/lib/...`) is tried instead.
-//!   - The distro ID is read from `<sysroot>/etc/os-release` when the sysroot
-//!     differs from `/`, falling back to the host's `/etc/os-release`.
+//!   - When a custom sysroot (other than `/`) is provided, queries are scoped
+//!     via `--root` to that sysroot and paths are resolved relative to it so host
+//!     packages are never misattributed to target libraries.
+//!   - The distro ID is read exclusively from `<sysroot>/etc/os-release` when a
+//!     custom sysroot is used (never falling back to the host's `/etc/os-release`).
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use once_cell::sync::Lazy;
 use regex::Regex;
 
-static OS_RELEASE_ID_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r#"(?m)^ID=(?:"([^"]*)"|(.*))\s*$"#).unwrap());
-static DPKG_SEARCH_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^([^:]+):").unwrap());
 static DPKG_VERSION_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?m)^Version:\s*(\S+)").unwrap());
 static APK_WHO_OWNS_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r" is owned by (.+)-(\d[^\s]*)$").unwrap());
@@ -83,40 +80,90 @@ pub(super) fn purl_encode(value: &str) -> String {
 // Provider implementations
 // ---------------------------------------------------------------------------
 
-/// Try `dpkg -S <path>` then `dpkg -s <package>` (Debian/Ubuntu).
-fn dpkg_provides(filepath: &str, distro: &str) -> Option<ProvidedBy> {
-    let out = Command::new("dpkg").args(["-S", filepath]).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let package_name = DPKG_SEARCH_RE.captures(&stdout)?.get(1)?.as_str();
+fn dpkg_root_arg(root: &Path) -> OsString {
+    let mut arg = OsString::from("--root=");
+    arg.push(root.as_os_str());
+    arg
+}
 
-    let out = Command::new("dpkg")
-        .args(["-s", package_name])
-        .output()
-        .ok()?;
+fn parse_dpkg_search_line(line: &str) -> Option<(&str, &str)> {
+    // Format: `<pkg>[:<arch>][, <pkg2>[:<arch>]]: <path>`
+    let (pkg_list, _) = line.split_once(": ")?;
+    let query_spec = pkg_list.split(',').next()?.trim();
+    if query_spec.is_empty() {
+        return None;
+    }
+    let package_name = query_spec
+        .split_once(':')
+        .map_or(query_spec, |(name, _)| name);
+    Some((query_spec, package_name))
+}
+
+/// Try `dpkg -S <path>` then `dpkg -s <package>` (Debian/Ubuntu), caching
+/// package versions across libraries.
+fn dpkg_provides(
+    filepath: &str,
+    distro: &str,
+    sysroot: Option<&Path>,
+    version_cache: &mut HashMap<String, Option<String>>,
+) -> Option<ProvidedBy> {
+    let mut search_cmd = Command::new("dpkg");
+    if let Some(root) = sysroot {
+        search_cmd.arg(dpkg_root_arg(root));
+    }
+    let out = search_cmd.args(["-S", "--", filepath]).output().ok()?;
     if !out.status.success() {
         return None;
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let version = DPKG_VERSION_RE.captures(&stdout)?.get(1)?.as_str();
+    let first_line = stdout
+        .lines()
+        .find(|line| !line.starts_with("diversion "))?;
+    let (query_spec, package_name) = parse_dpkg_search_line(first_line)?;
+
+    let version = if let Some(cached) = version_cache.get(query_spec) {
+        cached.clone()?
+    } else {
+        let mut status_cmd = Command::new("dpkg");
+        if let Some(root) = sysroot {
+            status_cmd.arg(dpkg_root_arg(root));
+        }
+        let version = status_cmd
+            .args(["-s", "--", query_spec])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                DPKG_VERSION_RE
+                    .captures(&stdout)
+                    .and_then(|c| c.get(1))
+                    .map(|m| m.as_str().to_string())
+            });
+        version_cache.insert(query_spec.to_string(), version.clone());
+        version?
+    };
 
     Some(ProvidedBy {
         package_type: "deb".into(),
         package_name: package_name.into(),
-        package_version: version.into(),
+        package_version: version,
         distro: Some(distro.into()),
     })
 }
 
 /// Try `rpm -qf` (RHEL/CentOS/Fedora/SUSE).
-fn rpm_provides(filepath: &str, distro: &str) -> Option<ProvidedBy> {
-    let out = Command::new("rpm")
+fn rpm_provides(filepath: &str, distro: &str, sysroot: Option<&Path>) -> Option<ProvidedBy> {
+    let mut cmd = Command::new("rpm");
+    if let Some(root) = sysroot {
+        cmd.arg("--root").arg(root);
+    }
+    let out = cmd
         .args([
             "-qf",
             "--queryformat",
-            "%{NAME} %{VERSION} %{RELEASE}",
+            "%{NAME} %{VERSION} %{RELEASE}\n",
+            "--",
             filepath,
         ])
         .output()
@@ -125,7 +172,8 @@ fn rpm_provides(filepath: &str, distro: &str) -> Option<ProvidedBy> {
         return None;
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let mut parts = stdout.trim().splitn(3, ' ');
+    let first_line = stdout.lines().next()?.trim();
+    let mut parts = first_line.splitn(3, ' ');
     let name = parts.next()?;
     let version = parts.next()?;
     let release = parts.next()?;
@@ -139,9 +187,13 @@ fn rpm_provides(filepath: &str, distro: &str) -> Option<ProvidedBy> {
 }
 
 /// Try `apk info --who-owns` (Alpine).
-fn apk_provides(filepath: &str, distro: &str) -> Option<ProvidedBy> {
-    let out = Command::new("apk")
-        .args(["info", "--who-owns", filepath])
+fn apk_provides(filepath: &str, distro: &str, sysroot: Option<&Path>) -> Option<ProvidedBy> {
+    let mut cmd = Command::new("apk");
+    if let Some(root) = sysroot {
+        cmd.arg("--root").arg(root);
+    }
+    let out = cmd
+        .args(["info", "--who-owns", "--", filepath])
         .output()
         .ok()?;
     if !out.status.success() {
@@ -158,6 +210,49 @@ fn apk_provides(filepath: &str, distro: &str) -> Option<ProvidedBy> {
     })
 }
 
+#[derive(Clone, Copy)]
+enum PackageManager {
+    Dpkg,
+    Rpm,
+    Apk,
+}
+
+fn select_package_manager(distro: &str) -> Option<PackageManager> {
+    let preferred = match distro {
+        "debian" | "ubuntu" | "linuxmint" | "pop" | "kali" | "raspbian" => {
+            Some(PackageManager::Dpkg)
+        }
+        "rhel"
+        | "centos"
+        | "fedora"
+        | "almalinux"
+        | "rocky"
+        | "ol"
+        | "opensuse"
+        | "opensuse-leap"
+        | "opensuse-tumbleweed"
+        | "sles"
+        | "amzn" => Some(PackageManager::Rpm),
+        "alpine" | "postmarketos" | "chimera" => Some(PackageManager::Apk),
+        _ => None,
+    };
+    let check = |pm: PackageManager| match pm {
+        PackageManager::Dpkg => which::which("dpkg").is_ok(),
+        PackageManager::Rpm => which::which("rpm").is_ok(),
+        PackageManager::Apk => which::which("apk").is_ok(),
+    };
+    if let Some(pm) = preferred {
+        return check(pm).then_some(pm);
+    }
+    [
+        PackageManager::Dpkg,
+        PackageManager::Rpm,
+        PackageManager::Apk,
+    ]
+    .into_iter()
+    .find(|&pm| check(pm))
+}
+
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
@@ -165,74 +260,81 @@ fn apk_provides(filepath: &str, distro: &str) -> Option<ProvidedBy> {
 /// Identify which OS package provides each of the given file paths.
 ///
 /// `sysroot` is the root directory used by `lddtree` for library resolution
-/// (typically `/` for native builds or a cross-compiler sysroot path).  When
-/// the sysroot is not `/`, library paths that start with the sysroot prefix are
-/// also tried with the prefix stripped.
+/// (typically `/` for native builds or a cross-compiler sysroot path). When
+/// the sysroot is not `/`, queries are scoped to `--root=<sysroot>` so host
+/// packages are never misattributed to a target sysroot.
 ///
 /// Paths whose owning package cannot be determined are silently omitted.
 pub fn whichprovides(filepaths: &[PathBuf], sysroot: &Path) -> HashMap<PathBuf, ProvidedBy> {
     let mut results = HashMap::new();
 
-    // Detect provider: exactly one of dpkg/rpm/apk is the native manager.
-    let distro = read_distro_id(sysroot);
-    let distro = match distro.as_deref() {
-        Some(d) => d,
-        None => return results,
-    };
+    let canon_sysroot = sysroot.canonicalize().unwrap_or_else(|_| sysroot.into());
+    let is_custom_sysroot = canon_sysroot != Path::new("/");
 
-    let provider: fn(&str, &str) -> Option<ProvidedBy> = if which::which("dpkg").is_ok() {
-        dpkg_provides
-    } else if which::which("rpm").is_ok() {
-        rpm_provides
-    } else if which::which("apk").is_ok() {
-        apk_provides
+    // For custom sysroots, read only the sysroot's `/etc/os-release` so we never
+    // mix host distro identity with target binaries.
+    let distro = if is_custom_sysroot {
+        read_os_release_id(&canon_sysroot.join("etc/os-release"))
     } else {
+        read_os_release_id(Path::new("/etc/os-release"))
+    };
+    let Some(distro) = distro else {
         return results;
     };
 
-    let canon_sysroot = sysroot.canonicalize().unwrap_or_else(|_| sysroot.into());
+    let Some(pm) = select_package_manager(&distro) else {
+        return results;
+    };
+
+    let root_arg = is_custom_sysroot.then_some(canon_sysroot.as_path());
+    let mut dpkg_version_cache = HashMap::new();
 
     for filepath in filepaths {
         let resolved = filepath.canonicalize().unwrap_or_else(|_| filepath.clone());
-        let resolved_str = resolved.to_string_lossy();
+        let query_path = if is_custom_sysroot {
+            let Ok(rel) = resolved.strip_prefix(&canon_sysroot) else {
+                continue;
+            };
+            Path::new("/").join(rel)
+        } else {
+            resolved
+        };
+        let query_str = query_path.to_string_lossy();
 
-        // Try the path as-is first.
-        if let Some(provided_by) = provider(&resolved_str, distro) {
-            results.insert(filepath.clone(), provided_by);
-            continue;
-        }
-
-        // For non-root sysroots, strip the prefix and retry with the
-        // host-relative path.
-        if canon_sysroot != Path::new("/")
-            && let Ok(rel) = resolved.strip_prefix(&canon_sysroot)
-        {
-            let host_path = Path::new("/").join(rel);
-            if let Some(provided_by) = provider(&host_path.to_string_lossy(), distro) {
-                results.insert(filepath.clone(), provided_by);
+        let provided_by = match pm {
+            PackageManager::Dpkg => {
+                dpkg_provides(&query_str, &distro, root_arg, &mut dpkg_version_cache)
             }
+            PackageManager::Rpm => rpm_provides(&query_str, &distro, root_arg),
+            PackageManager::Apk => apk_provides(&query_str, &distro, root_arg),
+        };
+        if let Some(provided_by) = provided_by {
+            results.insert(filepath.clone(), provided_by);
         }
     }
 
     results
 }
 
-/// Read the distro `ID`, trying the sysroot first then falling back to host.
-fn read_distro_id(sysroot: &Path) -> Option<String> {
-    if sysroot != Path::new("/")
-        && let Some(id) = read_os_release_id(&sysroot.join("etc/os-release"))
-    {
-        return Some(id);
+fn parse_os_release_id(content: &str) -> Option<String> {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(raw) = trimmed.strip_prefix("ID=") {
+            let val = raw.trim();
+            let unquoted = val
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                .unwrap_or(val);
+            return Some(unquoted.to_string());
+        }
     }
-    read_os_release_id(Path::new("/etc/os-release"))
+    None
 }
 
 fn read_os_release_id(path: &Path) -> Option<String> {
     let content = fs_err::read_to_string(path).ok()?;
-    let caps = OS_RELEASE_ID_RE.captures(&content)?;
-    caps.get(1)
-        .or_else(|| caps.get(2))
-        .map(|m| m.as_str().to_string())
+    parse_os_release_id(&content)
 }
 
 #[cfg(test)]
@@ -271,5 +373,37 @@ mod tests {
     #[test]
     fn test_whichprovides_empty_input() {
         assert!(whichprovides(&[], Path::new("/")).is_empty());
+    }
+
+    #[test]
+    fn test_parse_dpkg_search_line_multiarch() {
+        assert_eq!(
+            parse_dpkg_search_line("libssl3:arm64: /usr/lib/aarch64-linux-gnu/libssl.so.3"),
+            Some(("libssl3:arm64", "libssl3"))
+        );
+        assert_eq!(
+            parse_dpkg_search_line("zlib1g:amd64, zlib1g:i386: /usr/share/doc/zlib1g/copyright"),
+            Some(("zlib1g:amd64", "zlib1g"))
+        );
+        assert_eq!(
+            parse_dpkg_search_line("libc6: /lib/x86_64-linux-gnu/libc.so.6"),
+            Some(("libc6", "libc6"))
+        );
+    }
+
+    #[test]
+    fn test_parse_os_release_id_quotes_and_crlf() {
+        assert_eq!(
+            parse_os_release_id("NAME=\"Ubuntu\"\r\nID='ubuntu'\r\n"),
+            Some("ubuntu".to_string())
+        );
+        assert_eq!(
+            parse_os_release_id("ID=\"alpine\"\n"),
+            Some("alpine".to_string())
+        );
+        assert_eq!(
+            parse_os_release_id("ID=debian   \r\n"),
+            Some("debian".to_string())
+        );
     }
 }

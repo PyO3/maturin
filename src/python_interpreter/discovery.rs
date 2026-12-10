@@ -49,6 +49,8 @@ pub(super) struct InterpreterMetadataMessage {
     pub libdir: Option<String>,
     pub gil_disabled: bool,
     pub debug: bool,
+    #[serde(default)]
+    pub pointer_width: Option<usize>,
 }
 
 /// Manages interpreter discovery on Windows.
@@ -155,6 +157,14 @@ impl<'a> WindowsInterpreterFinder<'a> {
 /// foo2                  *  C:\Users\<user-name>\Anaconda3\envs\foo2
 /// ```
 ///
+/// Parse a single line of `py --list-paths` output and return the executable path.
+fn parse_py_list_paths_line(line: &str) -> Option<&str> {
+    static RE: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"^\s+-(?:V:)?\S+\s+(?:\*\s+)?(.+?)\s*$").unwrap());
+    let path = RE.captures(line)?.get(1)?.as_str().trim();
+    (!path.is_empty() && path != "*").then_some(path)
+}
+
 /// The information required can either by obtained by parsing this output directly or
 /// by invoking the interpreters to obtain the information.
 ///
@@ -178,41 +188,22 @@ fn find_all_windows(
     if let Ok(output) = execution {
         // x86_64: ' -3.10-64 * C:\Users\xxx\AppData\Local\Programs\Python\Python310\python.exe'
         // x86_64: ' -3.11 * C:\Users\xxx\AppData\Local\Programs\Python\Python310\python.exe'
-        // arm64:  ' -V:3.11-arm64 * C:\Users\xxx\AppData\Local\Programs\Python\Python311-arm64\python.exe
-        let expr = {
-            static RE: Lazy<Regex> =
-                Lazy::new(|| Regex::new(r" -(V:)?(\d).(\d+)-?(arm)?(\d*)\s*\*?\s*(.*)?").unwrap());
-            &*RE
-        };
+        // arm64:  ' -V:3.11-arm64 * C:\Users\xxx\AppData\Local\Programs\Python\Python311-arm64\python.exe'
+        // ft:     ' -V:3.14t-64 * C:\Users\xxx\AppData\Local\Programs\Python\Python314\python3.14t.exe'
         let stdout = String::from_utf8_lossy(&output.stdout);
         for line in stdout.lines() {
-            if let Some(capture) = expr.captures(line) {
-                let major = capture
-                    .get(2)
-                    .unwrap()
-                    .as_str()
-                    .parse::<usize>()
-                    .context("Expected a digit for major version")?;
-                let minor = capture
-                    .get(3)
-                    .unwrap()
-                    .as_str()
-                    .parse::<usize>()
-                    .context("Expected a digit for minor version")?;
-                if !finder.versions_found.contains(&(major, minor, false))
-                    && !finder.versions_found.contains(&(major, minor, true))
-                {
-                    let executable = capture.get(6).unwrap().as_str();
-                    let executable_path = Path::new(&executable);
-                    // Skip non-existing paths
-                    if !executable_path.exists() {
-                        continue;
-                    }
-                    if finder.mark_seen(executable_path) {
-                        continue;
-                    }
-                    finder.try_add(executable_path)?;
+            if let Some(executable) = parse_py_list_paths_line(line) {
+                let executable_path = Path::new(executable);
+                // Skip non-existing paths
+                if !executable_path.exists() {
+                    continue;
                 }
+                if finder.mark_seen(executable_path) {
+                    continue;
+                }
+                // Let `try_add` deduplicate by `(major, minor, gil_disabled)` so
+                // free-threaded `3.14t` is not skipped when `3.14` was already found.
+                finder.try_add(executable_path)?;
             }
         }
     }
@@ -221,24 +212,7 @@ fn find_all_windows(
     let conda_info = Command::new("conda").arg("info").arg("-e").output();
     if let Ok(output) = conda_info {
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let lines = stdout.lines();
-        // The regex has three parts: The first matches the name and skips
-        // comments, the second skips the part in between and the third
-        // extracts the path
-        let re = {
-            static RE: Lazy<Regex> =
-                Lazy::new(|| Regex::new(r"^([^#].*?)[\s*]+([\w\\:.-]+)\s*$").unwrap());
-            &*RE
-        };
-        let mut paths = vec![];
-        for i in lines {
-            if let Some(capture) = re.captures(i) {
-                if &capture[1] == "base" {
-                    continue;
-                }
-                paths.push(String::from(&capture[2]));
-            }
-        }
+        let paths = parse_conda_env_paths(&stdout);
 
         for path in paths {
             let executable_win = Path::new(&path).join("python.exe");
@@ -354,11 +328,11 @@ pub(super) fn check_executable(
             if err.kind() == io::ErrorKind::NotFound {
                 if cfg!(windows) {
                     if let Some(python) = executable.as_ref().to_str() {
-                        let ver = if python.starts_with("python") {
-                            python.strip_prefix("python").unwrap_or(python)
-                        } else {
-                            python
-                        };
+                        let ver = python.strip_prefix("python").unwrap_or(python);
+                        let ver = ver
+                            .strip_suffix(".exe")
+                            .or_else(|| ver.strip_suffix(".EXE"))
+                            .unwrap_or(ver);
                         // Try py -x.y on Windows
                         let mut metadata_py = tempfile::NamedTempFile::new()?;
                         write!(metadata_py, "{GET_INTERPRETER_METADATA}")?;
@@ -532,7 +506,9 @@ pub(super) fn find_all(
     bridge: &BridgeModel,
     requires_python: Option<&VersionSpecifiers>,
 ) -> Result<Vec<PythonInterpreter>> {
-    if target.is_windows() {
+    // Dispatch on the *host* OS (where interpreters are discovered and executed),
+    // not the cross-compilation target OS.
+    if cfg!(windows) {
         // TOFIX: add PyPy support to Windows
         return find_all_windows(target, bridge, requires_python);
     };
@@ -639,8 +615,10 @@ fn from_metadata_message(
 ) -> Result<Option<PythonInterpreter>> {
     if (message.major == 2 && message.minor != 7) || (message.major == 3 && message.minor < 5) {
         debug!(
-            "Skipping outdated python interpreter '{}'",
-            executable.as_ref().display()
+            "Skipping outdated python interpreter '{}' ({}.{})",
+            executable.as_ref().display(),
+            message.major,
+            message.minor
         );
         return Ok(None);
     }
@@ -664,12 +642,16 @@ fn from_metadata_message(
         .map(PathBuf::from)
         .unwrap_or_else(|| executable.as_ref().to_path_buf());
 
-    if target.is_windows() {
+    if target.is_windows() && message.system == "windows" {
         'windows_arch_check: {
-            let python_arch = match message.platform.as_str().trim() {
+            let platform_trimmed = message.platform.as_str().trim();
+            let python_arch = match platform_trimmed {
                 "win32" => Arch::X86,
                 "win-amd64" => Arch::X86_64,
                 "win-arm64" => Arch::Aarch64,
+                p if p.starts_with("mingw_x86_64") => Arch::X86_64,
+                p if p.starts_with("mingw_i686") => Arch::X86,
+                p if p.starts_with("mingw_aarch64") => Arch::Aarch64,
                 _ => {
                     eprintln!(
                         "⚠️  Warning: '{}' reports unknown platform. This may fail to build.",
@@ -698,6 +680,20 @@ fn from_metadata_message(
         Some(message.platform.to_lowercase().replace(['-', '.'], "_"))
     };
 
+    // The pointer width reported by the interpreter describes the host it runs on.
+    // When cross compiling (e.g. a host Python used with cross sysconfigdata for
+    // armv7, or for wasm32-unknown-emscripten), use the target's pointer width
+    // instead, otherwise PyO3 rejects the 32-bit target as mismatching a 64-bit
+    // interpreter.
+    let is_cross = target.cross_compiling() || target.target_triple() != target.host_triple();
+    let pointer_width = message.pointer_width.map(|width| {
+        if is_cross {
+            target.pointer_width()
+        } else {
+            width
+        }
+    });
+
     debug!(
         "Found {} interpreter at {}",
         interpreter,
@@ -712,7 +708,7 @@ fn from_metadata_message(
             ext_suffix: message
                 .ext_suffix
                 .context("syconfig didn't define an `EXT_SUFFIX` ಠ_ಠ")?,
-            pointer_width: None,
+            pointer_width,
             gil_disabled: message.gil_disabled,
         },
         executable,
@@ -723,6 +719,44 @@ fn from_metadata_message(
         soabi_platform: message.soabi_platform,
         lib_dir: message.libdir,
     }))
+}
+
+/// Parse environment paths from `conda info -e` output, skipping comments,
+/// empty lines, and the `base` environment while supporting both named envs
+/// and unnamed prefix envs (lines starting with whitespace) as well as spaces
+/// in paths.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_conda_env_paths(stdout: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let rest = if line.starts_with(char::is_whitespace) {
+            // Unnamed / prefix conda env (e.g. `conda create -p C:\proj\.conda`):
+            // `                         C:\Users\alice\proj\.conda`
+            // `                      *  C:\Users\alice\proj\.conda`
+            trimmed
+        } else {
+            let Some((name, after_name)) = line.split_once(char::is_whitespace) else {
+                continue;
+            };
+            if name == "base" {
+                continue;
+            }
+            after_name.trim()
+        };
+        let path = rest
+            .strip_prefix('*')
+            .and_then(|after_star| after_star.strip_prefix(char::is_whitespace))
+            .map(str::trim_start)
+            .unwrap_or(rest);
+        if !path.is_empty() {
+            paths.push(path.to_string());
+        }
+    }
+    paths
 }
 
 #[cfg(test)]
@@ -982,6 +1016,7 @@ mod tests {
             libdir: None,
             gil_disabled: false,
             system: "windows".to_string(),
+            pointer_width: None,
         };
 
         // Test Python 2.x should be rejected
@@ -1116,6 +1151,7 @@ mod tests {
             libdir: None,
             gil_disabled: false,
             system: "windows".to_string(),
+            pointer_width: None,
         };
         let interp = from_metadata_message("python3.14", &target_x64, &bridge, message_314)
             .unwrap()
@@ -1140,6 +1176,7 @@ mod tests {
             libdir: None,
             gil_disabled: true,
             system: "windows".to_string(),
+            pointer_width: None,
         };
         let interp = from_metadata_message("python3.14t", &target_x64, &bridge, message_314t)
             .unwrap()
@@ -1174,6 +1211,7 @@ mod tests {
                 gil_disabled,
                 debug,
                 system: "windows".to_string(),
+                pointer_width: None,
             };
             let interpreter =
                 from_metadata_message("python", &target, &BridgeModel::Bin(None), message)
@@ -1181,6 +1219,59 @@ mod tests {
                     .unwrap();
             assert_eq!(interpreter.abiflags, expected);
         }
+    }
+
+    #[test]
+    fn test_discovery_pointer_width_uses_target_when_cross_compiling() {
+        let message = |platform: &str, system: &str| InterpreterMetadataMessage {
+            major: 3,
+            minor: 13,
+            interpreter: "cpython".to_string(),
+            implementation_name: "cpython".to_string(),
+            abiflags: Some(String::new()),
+            ext_suffix: Some(".cpython-313-x86_64-linux-gnu.so".to_string()),
+            platform: platform.to_string(),
+            executable: None,
+            soabi: None,
+            soabi_platform: None,
+            libdir: None,
+            gil_disabled: false,
+            debug: false,
+            system: system.to_string(),
+            pointer_width: Some(64),
+        };
+
+        // A 64-bit host interpreter used to cross compile for 32-bit targets must
+        // not leak its pointer width into the PyO3 config.
+        for triple in ["armv7-unknown-linux-gnueabihf", "wasm32-unknown-emscripten"] {
+            let mut target = Target::from_resolved_target_triple(triple).unwrap();
+            target.set_cross_compiling(true);
+            let interpreter = from_metadata_message(
+                "python3.13",
+                &target,
+                &BridgeModel::Bin(None),
+                message("linux-x86_64", "linux"),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(interpreter.config.pointer_width, Some(32), "{triple}");
+        }
+
+        // Native builds keep the interpreter's own pointer width so PyO3 can
+        // catch a genuine mismatch.
+        let mut target = Target::from_target_triple(None).unwrap();
+        target.set_cross_compiling(false);
+        let host_system = match std::env::consts::OS {
+            "macos" => "darwin",
+            os => os,
+        };
+        let mut msg = message("linux-x86_64", host_system);
+        msg.pointer_width = Some(32);
+        let interpreter =
+            from_metadata_message("python3.13", &target, &BridgeModel::Bin(None), msg)
+                .unwrap()
+                .unwrap();
+        assert_eq!(interpreter.config.pointer_width, Some(32));
     }
 
     #[test]
@@ -1227,6 +1318,7 @@ mod tests {
                 debug: expected.contains('d'),
                 gil_disabled: expected.contains('t'),
                 system: system.to_string(),
+                pointer_width: None,
             };
             let interpreter =
                 from_metadata_message("python", &target, &BridgeModel::Bin(None), message)
@@ -1285,5 +1377,64 @@ mod tests {
         // Valid UTF-8 output is decoded unchanged.
         let stdout = String::from_utf8_lossy(b" -3.10-64 * C:\\Python\\python.exe");
         assert_eq!(stdout, " -3.10-64 * C:\\Python\\python.exe");
+    }
+
+    #[test]
+    fn test_parse_conda_env_paths() {
+        let sample = "\
+# conda environments:
+#
+base                     C:\\Users\\alice\\Anaconda3
+foo1                  *  C:\\Users\\alice\\Anaconda3\\envs\\foo1
+with-space               C:\\Program Files\\Conda Envs\\py312
+                         C:\\Users\\alice\\proj\\.conda
+                      *  C:\\Users\\alice\\My Project\\.conda
+";
+        assert_eq!(
+            parse_conda_env_paths(sample),
+            vec![
+                r"C:\Users\alice\Anaconda3\envs\foo1",
+                r"C:\Program Files\Conda Envs\py312",
+                r"C:\Users\alice\proj\.conda",
+                r"C:\Users\alice\My Project\.conda",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_py_list_paths_line() {
+        assert_eq!(
+            parse_py_list_paths_line(
+                r" -3.10-64 * C:\Users\xxx\AppData\Local\Programs\Python\Python310\python.exe"
+            ),
+            Some(r"C:\Users\xxx\AppData\Local\Programs\Python\Python310\python.exe")
+        );
+        assert_eq!(
+            parse_py_list_paths_line(r" -3.11 * C:\Python311\python.exe"),
+            Some(r"C:\Python311\python.exe")
+        );
+        assert_eq!(
+            parse_py_list_paths_line(r" -V:3.11-arm64 * C:\Python311-arm64\python.exe"),
+            Some(r"C:\Python311-arm64\python.exe")
+        );
+        assert_eq!(
+            parse_py_list_paths_line(
+                r" -V:3.14t          C:\Program Files\Python314\python3.14t.exe"
+            ),
+            Some(r"C:\Program Files\Python314\python3.14t.exe")
+        );
+        assert_eq!(
+            parse_py_list_paths_line(r" -V:3.14t-64 *     C:\Python314\python3.14t.exe"),
+            Some(r"C:\Python314\python3.14t.exe")
+        );
+        assert_eq!(
+            parse_py_list_paths_line(r" -V:3.14t-arm64    C:\Python314-arm64\python3.14t.exe"),
+            Some(r"C:\Python314-arm64\python3.14t.exe")
+        );
+        assert_eq!(parse_py_list_paths_line(" -3.12-64 *"), None);
+        assert_eq!(
+            parse_py_list_paths_line("Installed Pythons found by py Launcher:"),
+            None
+        );
     }
 }

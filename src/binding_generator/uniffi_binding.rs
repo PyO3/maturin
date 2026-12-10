@@ -38,12 +38,19 @@ impl BindingGenerator for UniFfiBindingGenerator {
             module.to_path_buf()
         };
 
+        let crate_dir = context.project.manifest_path.parent().with_context(|| {
+            format!(
+                "Manifest path `{}` has no parent directory",
+                context.project.manifest_path.display()
+            )
+        })?;
         let UniFfiBindings {
             names: binding_names,
             cdylib,
             path: binding_dir,
         } = generate_uniffi_bindings(
-            context.project.manifest_path.parent().unwrap(),
+            crate_dir,
+            &context.project.cargo_metadata,
             &context.project.target_dir,
             &context.project.module_name,
             context.project.target.target_os(),
@@ -108,19 +115,16 @@ struct UniFfiBindings {
     path: PathBuf,
 }
 
-fn uniffi_bindgen_command(crate_dir: &Path) -> Result<Command> {
+fn uniffi_bindgen_command(
+    crate_dir: &Path,
+    cargo_metadata: &cargo_metadata::Metadata,
+) -> Result<Command> {
     let manifest_path = crate_dir.join("Cargo.toml");
-    let cargo_metadata = cargo_metadata::MetadataCommand::new()
-        .manifest_path(&manifest_path)
-        // We don't need to resolve the dependency graph
-        .no_deps()
-        .verbose(true)
-        .exec()?;
     let root_pkg = match cargo_metadata.root_package() {
         Some(pkg) => Some(pkg),
         None => cargo_metadata
-            .packages
-            .iter()
+            .workspace_packages()
+            .into_iter()
             .find(|&p| p.manifest_path == manifest_path),
     };
 
@@ -129,17 +133,22 @@ fn uniffi_bindgen_command(crate_dir: &Path) -> Result<Command> {
             .iter()
             .find(|&target| target.name == "uniffi-bindgen" && target.is_bin())
     });
-    let uniffi_bindgen_workspace_target = cargo_metadata
-        .packages
-        .iter()
-        .flat_map(|pkg| pkg.targets.iter())
-        .find(|&target| target.name == "uniffi-bindgen" && target.is_bin());
+    let uniffi_bindgen_workspace_target =
+        cargo_metadata
+            .workspace_packages()
+            .into_iter()
+            .find_map(|pkg| {
+                pkg.targets
+                    .iter()
+                    .find(|&target| target.name == "uniffi-bindgen" && target.is_bin())
+                    .map(|target| (pkg, target))
+            });
 
     let command = if let Some(target) = uniffi_bindgen_target {
         let mut command = Command::new("cargo");
         command
             .args(["run", "--bin", "uniffi-bindgen", "--manifest-path"])
-            .arg(manifest_path)
+            .arg(&manifest_path)
             .current_dir(crate_dir)
             .env_remove("CARGO_BUILD_TARGET");
         if !target.required_features.is_empty() {
@@ -147,11 +156,11 @@ fn uniffi_bindgen_command(crate_dir: &Path) -> Result<Command> {
             command.arg("--features").arg(features);
         }
         command
-    } else if let Some(target) = uniffi_bindgen_workspace_target {
+    } else if let Some((pkg, target)) = uniffi_bindgen_workspace_target {
         let mut command = Command::new("cargo");
         command
-            .args(["run", "--bin", "uniffi-bindgen"])
-            .current_dir(cargo_metadata.workspace_root)
+            .args(["run", "-p", pkg.name.as_str(), "--bin", "uniffi-bindgen"])
+            .current_dir(&cargo_metadata.workspace_root)
             .env_remove("CARGO_BUILD_TARGET");
         if !target.required_features.is_empty() {
             let features = target.required_features.join(",");
@@ -168,22 +177,26 @@ fn uniffi_bindgen_command(crate_dir: &Path) -> Result<Command> {
 
 fn generate_uniffi_bindings(
     crate_dir: &Path,
+    cargo_metadata: &cargo_metadata::Metadata,
     target_dir: &Path,
     module_name: &str,
     target_os: Os,
     artifact: &Path,
 ) -> Result<UniFfiBindings> {
     // `binding_dir` must use absolute path because we chdir to `crate_dir`
-    // when running uniffi-bindgen
+    // when running uniffi-bindgen. Clean any stale `.py` files from previous builds.
     let binding_dir = target_dir
         .normalize()?
         .join(env!("CARGO_PKG_NAME"))
         .join("uniffi")
         .join(module_name)
         .into_path_buf();
+    if binding_dir.exists() {
+        fs::remove_dir_all(&binding_dir)?;
+    }
     fs::create_dir_all(&binding_dir)?;
 
-    let mut cmd = uniffi_bindgen_command(crate_dir)?;
+    let mut cmd = uniffi_bindgen_command(crate_dir, cargo_metadata)?;
     cmd.args([
         "generate",
         "--no-format",
@@ -227,21 +240,33 @@ fn generate_uniffi_bindings(
         // this logic should match with uniffi's expected names, e.g.
         // https://github.com/mozilla/uniffi-rs/blob/86a34083dd18bdd33f420c602b4fad624cc1e404/uniffi_bindgen/src/bindings/python/templates/NamespaceLibraryTemplate.py#L14-L37
         Some(cdylib_name) => super::cdylib_filename(&cdylib_name, target_os),
-        None => artifact.file_name().unwrap().to_str().unwrap().to_string(),
+        None => artifact
+            .file_name()
+            .and_then(|n| n.to_str())
+            .with_context(|| {
+                format!(
+                    "Artifact path `{}` has no valid UTF-8 filename",
+                    artifact.display()
+                )
+            })?
+            .to_string(),
     };
 
-    let py_bindings: Vec<_> = fs::read_dir(&binding_dir)?
-        .flatten()
-        .filter(|file| file.path().extension().and_then(std::ffi::OsStr::to_str) == Some("py"))
-        .map(|file| {
-            file.path()
-                .file_stem()
-                .unwrap()
-                .to_string_lossy()
-                .to_string()
-        })
-        .filter(|name| !external_package_names.contains(name))
-        .collect();
+    let mut py_bindings = Vec::new();
+    for entry in fs::read_dir(&binding_dir)? {
+        let path = entry?.path();
+        if path.extension().and_then(std::ffi::OsStr::to_str) != Some("py") {
+            continue;
+        }
+        let Some(stem) = path.file_stem() else {
+            continue;
+        };
+        let name = stem.to_string_lossy().into_owned();
+        if !external_package_names.contains(&name) {
+            py_bindings.push(name);
+        }
+    }
+    py_bindings.sort();
 
     if !external_package_names.is_empty() {
         debug!(

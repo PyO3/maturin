@@ -5,6 +5,7 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 /// Find musl libc path from executable's ELF header
 pub fn find_musl_libc() -> Result<Option<PathBuf>> {
@@ -17,7 +18,12 @@ pub fn find_musl_libc() -> Result<Option<PathBuf>> {
     };
     let buffer = fs::read(ls_path)?;
     let elf = Elf::parse(&buffer)?;
-    Ok(elf.interpreter.map(PathBuf::from))
+    // Only return the interpreter if it is actually musl's dynamic linker
+    // (avoid returning and executing glibc's `ld-linux-*.so.*`).
+    Ok(elf
+        .interpreter
+        .filter(|interp| interp.contains("ld-musl"))
+        .map(PathBuf::from))
 }
 
 /// Read the musl version from libc library's output
@@ -52,4 +58,15 @@ pub fn get_musl_version(ld_path: impl AsRef<Path>) -> Result<Option<(u16, u16)>>
         return Ok(Some((major, minor)));
     }
     Ok(None)
+}
+
+/// Cached host musl version (if running on a musl Linux host).
+pub fn host_musl_version() -> Option<(u16, u16)> {
+    static HOST_MUSL: OnceLock<Option<(u16, u16)>> = OnceLock::new();
+    *HOST_MUSL.get_or_init(|| {
+        find_musl_libc()
+            .ok()
+            .flatten()
+            .and_then(|ld| get_musl_version(ld).ok().flatten())
+    })
 }

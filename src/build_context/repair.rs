@@ -1,16 +1,12 @@
 #[cfg(feature = "auditwheel")]
 use crate::auditwheel::MacOSRepairer;
-#[cfg(feature = "auditwheel")]
-use crate::auditwheel::WindowsRepairer;
 #[cfg(feature = "sbom")]
 use crate::auditwheel::get_sysroot_path;
 use crate::auditwheel::{
     AuditResult, AuditWheelMode, AuditedArtifact, ElfRepairer, PatchKind, PlatformTag, Policy,
-    WheelRepairer, log_grafted_libs, prepare_grafted_libs,
+    WheelRepairer, WindowsRepairer, log_grafted_libs, prepare_grafted_libs,
 };
 use crate::compile::CargoOutputState;
-#[cfg(feature = "sbom")]
-use crate::module_writer::ModuleWriter;
 use crate::module_writer::WheelWriter;
 use crate::{BridgeModel, BuildArtifact, PythonInterpreter, VirtualWriter};
 use anyhow::{Context, Result, bail};
@@ -69,17 +65,10 @@ impl BuildContext {
                 None
             }
         } else if self.project.target.is_windows() {
-            #[cfg(feature = "auditwheel")]
-            {
-                let is_pypy = python_interpreter
-                    .map(|p| p.interpreter_kind.is_pypy())
-                    .unwrap_or(false);
-                Some(Box::new(WindowsRepairer { is_pypy }))
-            }
-            #[cfg(not(feature = "auditwheel"))]
-            {
-                None
-            }
+            let is_pypy = python_interpreter
+                .map(|p| p.interpreter_kind.is_pypy())
+                .unwrap_or(false);
+            Some(Box::new(WindowsRepairer { is_pypy }))
         } else {
             None
         }
@@ -149,10 +138,12 @@ impl BuildContext {
         writer: &mut VirtualWriter<WheelWriter>,
         audited: &mut [AuditedArtifact],
         use_shim: bool,
+        python_interpreter: Option<&PythonInterpreter>,
     ) -> Result<()> {
+        let active_interpreter = python_interpreter.or_else(|| self.python.interpreter.first());
         if self.project.editable {
             if let Some(repairer) =
-                self.make_repairer(&self.python.platform_tag, self.python.interpreter.first())
+                self.make_repairer(&self.python.platform_tag, active_interpreter)
             {
                 let kind = PatchKind::Editable;
                 let will_patch = repairer.patch_required(audited, &kind);
@@ -201,7 +192,7 @@ impl BuildContext {
         }
 
         let repairer = self
-            .make_repairer(&self.python.platform_tag, self.python.interpreter.first())
+            .make_repairer(&self.python.platform_tag, active_interpreter)
             .context("No wheel repairer available for this platform")?;
 
         // Put external libs to ${distribution_name}.libs directory
@@ -303,7 +294,7 @@ impl BuildContext {
                         .metadata24
                         .get_dist_info_dir()
                         .join("sboms/auditwheel.cdx.json");
-                    writer.add_bytes(&sbom_path, None, sbom_json, false)?;
+                    writer.add_bytes_force(&sbom_path, None, sbom_json, false)?;
                 }
             }
         }
@@ -338,7 +329,7 @@ impl BuildContext {
     /// deliverable so this is not a correctness bug, and on the next
     /// compile cargo will write a fresh artifact at the cargo output path.
     pub(crate) fn stage_artifact(&self, artifact: &mut BuildArtifact) -> Result<()> {
-        let maturin_build = crate::compile::ensure_target_maturin_dir(&self.project.target_dir);
+        let maturin_build = crate::compile::ensure_target_maturin_dir(&self.project.target_dir)?;
         let cargo_output = artifact.path.clone();
         let (staged_path, staging) = stage_file(&cargo_output, &maturin_build)?;
         artifact.path = staged_path;
@@ -499,26 +490,31 @@ fn copy_back_cargo_outputs(audited: &mut [AuditedArtifact], will_patch: &[bool])
 /// Failures are logged and swallowed: the wheel is the deliverable, the
 /// cargo-path restore is a UX convenience, and the staged artifact is
 /// still recoverable from `target/maturin/`.
-pub(crate) fn finalize_staged_artifacts(audited: &[AuditedArtifact]) {
-    for aa in audited {
-        match &aa.artifact.staging {
-            CargoOutputState::NotStaged | CargoOutputState::Patched => continue,
-            CargoOutputState::Renamed { cargo_output } => {
-                if let Err(err) = restore_renamed(&aa.artifact.path, cargo_output) {
-                    tracing::warn!(
-                        "Could not restore artifact to cargo output path {}: {err:#}",
-                        cargo_output.display()
-                    );
-                }
-            }
-            CargoOutputState::Mirrored { cargo_output } => {
-                let _ = fs::remove_file(&aa.artifact.path);
-                tracing::debug!(
-                    "Dropped staged duplicate of cross-device artifact at {}",
+/// Restore a single staged artifact to its cargo output path.
+pub(crate) fn finalize_staged_artifact(artifact: &BuildArtifact) {
+    match &artifact.staging {
+        CargoOutputState::NotStaged | CargoOutputState::Patched => {}
+        CargoOutputState::Renamed { cargo_output } => {
+            if let Err(err) = restore_renamed(&artifact.path, cargo_output) {
+                tracing::warn!(
+                    "Could not restore artifact to cargo output path {}: {err:#}",
                     cargo_output.display()
                 );
             }
         }
+        CargoOutputState::Mirrored { cargo_output } => {
+            let _ = fs::remove_file(&artifact.path);
+            tracing::debug!(
+                "Dropped staged duplicate of cross-device artifact at {}",
+                cargo_output.display()
+            );
+        }
+    }
+}
+
+pub(crate) fn finalize_staged_artifacts(audited: &[AuditedArtifact]) {
+    for aa in audited {
+        finalize_staged_artifact(&aa.artifact);
     }
 }
 

@@ -87,6 +87,7 @@ impl ProjectResolver {
         mut cargo_options: CargoOptions,
         editable_install: bool,
         pyproject_toml_path: Option<PathBuf>,
+        sdist_only: bool,
     ) -> Result<Self> {
         let (manifest_file, pyproject_file, parsed_pyproject) =
             if let Some(pyproject_path) = pyproject_toml_path {
@@ -117,7 +118,7 @@ impl ProjectResolver {
                     .into_path_buf();
                 (cargo_toml, pyproject_path, None)
             } else {
-                Self::resolve_manifest_paths(cargo_manifest_path)?
+                Self::resolve_manifest_paths(cargo_manifest_path, &cargo_options)?
             };
         if !manifest_file.is_file() {
             bail!(
@@ -164,6 +165,18 @@ impl ProjectResolver {
         } else {
             crate::cargo_options::MergedPyProjectOptions::default()
         };
+
+        // For sdist builds without explicit feature selection (from CLI or pyproject.toml),
+        // enable `--all-features` when optional local path dependencies exist so they are
+        // included in the resolved graph and packaged into the source distribution.
+        if sdist_only
+            && !cargo_options.all_features
+            && cargo_options.features.is_empty()
+            && !cargo_options.no_default_features
+            && Self::has_optional_path_dependencies(&manifest_file, &cargo_options)
+        {
+            cargo_options.all_features = true;
+        }
 
         let cargo_metadata = Self::resolve_cargo_metadata(&manifest_file, &cargo_options)?;
 
@@ -270,6 +283,7 @@ impl ProjectResolver {
     /// `PyProjectToml` when it had to be loaded during discovery.
     fn resolve_manifest_paths(
         cargo_manifest_path: Option<PathBuf>,
+        cargo_options: &CargoOptions,
     ) -> Result<(PathBuf, PathBuf, Option<PyProjectToml>)> {
         // use command line argument if specified
         if let Some(path) = cargo_manifest_path {
@@ -288,7 +302,7 @@ impl ProjectResolver {
             );
             // Probe only the workspace root with `--no-deps` so we don't resolve
             // the full dependency graph twice.
-            let workspace_root = Self::resolve_workspace_root(&path)?;
+            let workspace_root = Self::resolve_workspace_root(&path, cargo_options)?;
             let workspace_parent = workspace_root.parent().unwrap_or(&workspace_root);
             for parent in path.ancestors().skip(1) {
                 // Allow looking outside to the parent directory of Cargo workspace root
@@ -388,11 +402,26 @@ impl ProjectResolver {
         }
     }
 
-    fn resolve_workspace_root(manifest_path: &Path) -> Result<cargo_metadata::camino::Utf8PathBuf> {
+    fn no_deps_extra_args(cargo_options: &CargoOptions) -> Vec<String> {
+        let mut args = Vec::new();
+        for flag in &cargo_options.unstable_flags {
+            args.push("-Z".to_string());
+            args.push(flag.clone());
+        }
+        args.extend(cargo_options.cargo_config_args().map(str::to_string));
+        args
+    }
+
+    fn resolve_workspace_root(
+        manifest_path: &Path,
+        cargo_options: &CargoOptions,
+    ) -> Result<cargo_metadata::camino::Utf8PathBuf> {
+        let extra_args = Self::no_deps_extra_args(cargo_options);
         let result = MetadataCommand::new()
             .cargo_path("cargo")
             .manifest_path(manifest_path)
             .no_deps()
+            .other_options(extra_args)
             .verbose(true)
             .exec();
         match result {
@@ -403,6 +432,29 @@ impl ProjectResolver {
             Err(err) => Err(err)
                 .context("Cargo metadata failed. Does your crate compile with `cargo build`?"),
         }
+    }
+
+    fn has_optional_path_dependencies(manifest_path: &Path, cargo_options: &CargoOptions) -> bool {
+        let extra_args = Self::no_deps_extra_args(cargo_options);
+        let cargo_program = env::var_os("CARGO")
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "cargo".into());
+        let Ok(metadata) = MetadataCommand::new()
+            .cargo_path(cargo_program)
+            .manifest_path(manifest_path)
+            .no_deps()
+            .other_options(extra_args)
+            .verbose(true)
+            .exec()
+        else {
+            return false;
+        };
+        metadata.workspace_packages().into_iter().any(|package| {
+            package
+                .dependencies
+                .iter()
+                .any(|dep| dep.path.is_some() && dep.optional)
+        })
     }
 
     #[instrument(skip_all)]

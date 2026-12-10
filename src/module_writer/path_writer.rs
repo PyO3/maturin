@@ -24,11 +24,15 @@ pub struct PathWriter {
 
 impl super::private::Sealed for PathWriter {}
 
-impl ModuleWriterInternal for PathWriter {
-    fn add_entry(&mut self, target: impl AsRef<Path>, source: ArchiveSource) -> Result<()> {
-        let rel_target = target.as_ref();
-        if rel_target.is_absolute()
-            || rel_target.components().any(|c| {
+impl PathWriter {
+    /// Validate that `target` stays within `self.base_path` and return the joined path.
+    pub(crate) fn validate_target(&self, target: &Path) -> Result<PathBuf> {
+        let has_normal = target
+            .components()
+            .any(|c| matches!(c, Component::Normal(_)));
+        if !has_normal
+            || target.is_absolute()
+            || target.components().any(|c| {
                 matches!(
                     c,
                     Component::ParentDir | Component::RootDir | Component::Prefix(_)
@@ -37,12 +41,17 @@ impl ModuleWriterInternal for PathWriter {
         {
             bail!(
                 "Refusing to write unsafe target path `{}` outside {}",
-                rel_target.display(),
+                target.display(),
                 self.base_path.display()
             );
         }
+        Ok(self.base_path.join(target))
+    }
+}
 
-        let target = self.base_path.join(rel_target);
+impl ModuleWriterInternal for PathWriter {
+    fn add_entry(&mut self, target: impl AsRef<Path>, source: ArchiveSource) -> Result<()> {
+        let target = self.validate_target(target.as_ref())?;
         if let Some(parent_dir) = target.parent() {
             fs::create_dir_all(parent_dir)
                 .with_context(|| format!("Failed to create directory {parent_dir:?}"))?;

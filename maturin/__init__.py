@@ -1,7 +1,8 @@
 """
 maturin's implementation of the PEP 517 interface. Calls maturin through subprocess
 
-Currently, the "return value" of the rust implementation is the last line of stdout
+The Rust implementation writes its return value to a temporary `--result-file`
+(falling back to the last line of stdout for older `maturin` binaries).
 
 On windows, apparently pip's subprocess handling sets stdout to some windows encoding (e.g. cp1252 on my machine),
 even though the terminal supports utf8. Writing directly to the binary stdout buffer avoids encoding errors due to

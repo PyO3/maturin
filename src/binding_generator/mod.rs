@@ -116,16 +116,16 @@ impl<'writer, 'base, W: ModuleWriterInternal> InstallDest<'writer, 'base, W> {
     fn add_artifact(&mut self, artifact_target: &ArtifactTarget, source: &Path) -> Result<()> {
         match self {
             Self::Editable {
-                writer,
-                fs_writer,
-                base_path,
+                writer, fs_writer, ..
             } => match artifact_target {
                 ArtifactTarget::Binary(path) => {
                     // Use add_file_force to bypass exclusion checks for the compiled artifact
                     writer.add_file_force(path, source, true)?;
                 }
                 ArtifactTarget::ExtensionModule(path) => {
-                    let target = base_path.join(path);
+                    // Validate `path` before unlinking anything on disk so unsafe paths
+                    // (e.g. `..` traversal) can never delete files outside `base_path`.
+                    let target = fs_writer.validate_target(path)?;
                     debug!("Removing previously built module {}", target.display());
                     // Remove existing so file to avoid triggering SIGSEGV in running process
                     // See https://github.com/PyO3/maturin/issues/758
@@ -244,14 +244,25 @@ impl<'writer, 'base, W: ModuleWriterInternal> InstallDest<'writer, 'base, W> {
         module: &Path,
     ) -> Result<()> {
         match self {
-            Self::Editable { base_path, .. } => {
+            Self::Editable { writer, .. }
+                if matches!(artifact_target, ArtifactTarget::Binary(_)) =>
+            {
+                // Binary artifacts stay in the wheel archive in editable mode, so route
+                // their debug info into the archive rather than the user's source tree.
+                Self::add_debuginfo_to_archive(writer, debuginfo, artifact_target, module)?;
+            }
+            Self::Editable {
+                fs_writer,
+                base_path,
+                ..
+            } => {
                 let debuginfo_base = match artifact_target {
-                    ArtifactTarget::Binary(_) => base_path.to_path_buf(),
-                    ArtifactTarget::ExtensionModule(path) => base_path
-                        .join(path)
+                    ArtifactTarget::ExtensionModule(path) => fs_writer
+                        .validate_target(path)?
                         .parent()
                         .map(|p| p.to_path_buf())
                         .unwrap_or_else(|| base_path.to_path_buf()),
+                    ArtifactTarget::Binary(_) => unreachable!(),
                 };
                 let debuginfo_name = debuginfo
                     .file_name()
@@ -292,69 +303,79 @@ impl<'writer, 'base, W: ModuleWriterInternal> InstallDest<'writer, 'base, W> {
                 }
             }
             Self::Archive { writer } => {
-                // The wheel spec only permits regular files in `.data/scripts/`, so
-                // a `.dSYM` directory bundle cannot be placed there. Regular debug info
-                // files (`.pdb`/`.dwp`) and shimmed binaries outside `.data/scripts/` are fine.
-                let is_in_data_scripts = matches!(artifact_target, ArtifactTarget::Binary(p) if p
-                    .components()
-                    .next()
-                    .and_then(|c| c.as_os_str().to_str())
-                    .is_some_and(|first| first.ends_with(".data")));
-                if is_in_data_scripts && debuginfo.is_dir() {
-                    warn!(
-                        "Skipping debug info directory bundle for binary artifact in wheel: {} \
-                         (directory bundles such as .dSYM are not permitted in \
-                         the wheel `scripts` directory)",
-                        debuginfo.display()
-                    );
-                    return Ok(());
-                }
+                Self::add_debuginfo_to_archive(writer, debuginfo, artifact_target, module)?;
+            }
+        }
+        Ok(())
+    }
 
-                // Place debug info next to the artifact inside the wheel,
-                // not at the top-level module (the artifact may be nested
-                // in a subdirectory for CFFI/UniFFI mixed projects).
-                let debuginfo_dir = artifact_target
-                    .path()
-                    .parent()
-                    .map(|p| p.to_path_buf())
-                    .unwrap_or_else(|| module.to_path_buf());
-                let debuginfo_name = debuginfo
-                    .file_name()
-                    .context("Failed to get debug info file name")?;
+    fn add_debuginfo_to_archive(
+        writer: &mut VirtualWriter<W>,
+        debuginfo: &Path,
+        artifact_target: &ArtifactTarget,
+        module: &Path,
+    ) -> Result<()> {
+        // The wheel spec only permits regular files in `.data/scripts/`, so
+        // a `.dSYM` directory bundle cannot be placed there. Regular debug info
+        // files (`.pdb`/`.dwp`) and shimmed binaries outside `.data/scripts/` are fine.
+        let is_in_data_scripts = matches!(artifact_target, ArtifactTarget::Binary(p) if p
+            .components()
+            .next()
+            .and_then(|c| c.as_os_str().to_str())
+            .is_some_and(|first| first.ends_with(".data")));
+        if is_in_data_scripts && debuginfo.is_dir() {
+            warn!(
+                "Skipping debug info directory bundle for binary artifact in wheel: {} \
+                 (directory bundles such as .dSYM are not permitted in \
+                 the wheel `scripts` directory)",
+                debuginfo.display()
+            );
+            return Ok(());
+        }
 
-                if debuginfo.is_dir() {
-                    // .dSYM is a directory bundle on macOS - add all files recursively
-                    for entry in WalkDir::new(debuginfo).follow_links(true) {
-                        let entry = entry?;
-                        if entry.file_type().is_file() {
-                            let relative = entry
-                                .path()
-                                .strip_prefix(debuginfo)
-                                .context("Failed to compute relative path in debug info bundle")?;
-                            let dest = debuginfo_dir.join(debuginfo_name).join(relative);
-                            debug!(
-                                "Adding debug info {} to archive at {}",
-                                entry.path().display(),
-                                dest.display()
-                            );
-                            writer.add_file_force(dest, entry.path(), false)?;
-                        }
-                    }
-                } else if debuginfo.is_file() {
-                    let dest = debuginfo_dir.join(debuginfo_name);
+        // Place debug info next to the artifact inside the wheel,
+        // not at the top-level module (the artifact may be nested
+        // in a subdirectory for CFFI/UniFFI mixed projects).
+        let debuginfo_dir = artifact_target
+            .path()
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| module.to_path_buf());
+        let debuginfo_name = debuginfo
+            .file_name()
+            .context("Failed to get debug info file name")?;
+
+        if debuginfo.is_dir() {
+            // .dSYM is a directory bundle on macOS - add all files recursively
+            for entry in WalkDir::new(debuginfo).follow_links(true) {
+                let entry = entry?;
+                if entry.file_type().is_file() {
+                    let relative = entry
+                        .path()
+                        .strip_prefix(debuginfo)
+                        .context("Failed to compute relative path in debug info bundle")?;
+                    let dest = debuginfo_dir.join(debuginfo_name).join(relative);
                     debug!(
                         "Adding debug info {} to archive at {}",
-                        debuginfo.display(),
+                        entry.path().display(),
                         dest.display()
                     );
-                    writer.add_file_force(dest, debuginfo, false)?;
-                } else {
-                    warn!(
-                        "Debug info path {} is neither a file nor a directory, skipping",
-                        debuginfo.display()
-                    );
+                    writer.add_file_force(dest, entry.path(), false)?;
                 }
             }
+        } else if debuginfo.is_file() {
+            let dest = debuginfo_dir.join(debuginfo_name);
+            debug!(
+                "Adding debug info {} to archive at {}",
+                debuginfo.display(),
+                dest.display()
+            );
+            writer.add_file_force(dest, debuginfo, false)?;
+        } else {
+            warn!(
+                "Debug info path {} is neither a file nor a directory, skipping",
+                debuginfo.display()
+            );
         }
         Ok(())
     }

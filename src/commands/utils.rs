@@ -1,7 +1,6 @@
 use anyhow::{Context, Result};
 use maturin::{
-    BuildOptions, BuildOrchestrator, CargoOptions, OutputOptions, UnpackedSdist,
-    has_path_dependencies, unpack_sdist,
+    BuildOptions, BuildOrchestrator, CargoOptions, OutputOptions, UnpackedSdist, unpack_sdist,
 };
 use std::path::PathBuf;
 
@@ -15,17 +14,14 @@ pub struct UnpackedBuild {
 /// Build a source distribution directly from a manifest path and output directory.
 ///
 /// With `force_all_features`, `--all-features` is always enabled so that every optional
-/// path dependency is packaged. PEP 517 `build_sdist` needs this: it only receives a
-/// manifest path when one is passed through config-settings, so a path-dependency probe
-/// on `./Cargo.toml` would miss crates located via `[tool.maturin] manifest-path` or the
-/// `rust/Cargo.toml` layout. Otherwise `--all-features` is enabled only when the crate
-/// declares local path dependencies.
+/// path dependency is packaged (matching PEP 517 `build_sdist` behavior). Otherwise
+/// `ProjectResolver` enables `--all-features` only after resolving the manifest and
+/// merging `[tool.maturin]` options if optional local path dependencies exist.
 pub fn build_sdist_from_manifest(
     manifest_path: Option<PathBuf>,
     out: Option<PathBuf>,
     force_all_features: bool,
 ) -> Result<PathBuf> {
-    let all_features = force_all_features || has_path_dependencies(manifest_path.as_deref());
     let build_options = BuildOptions {
         output: OutputOptions {
             out,
@@ -33,7 +29,7 @@ pub fn build_sdist_from_manifest(
         },
         cargo: CargoOptions {
             manifest_path,
-            all_features,
+            all_features: force_all_features,
             ..Default::default()
         },
         ..Default::default()
@@ -43,15 +39,7 @@ pub fn build_sdist_from_manifest(
 
 /// Build a source distribution from the given build options, returning the sdist path.
 pub fn build_sdist(build: &BuildOptions, strip: Option<bool>) -> Result<PathBuf> {
-    let mut sdist_options = build.clone();
-    if !sdist_options.cargo.all_features
-        && sdist_options.cargo.features.is_empty()
-        && !sdist_options.cargo.no_default_features
-        && has_path_dependencies(sdist_options.cargo.manifest_path.as_deref())
-    {
-        sdist_options.cargo.all_features = true;
-    }
-    build_sdist_with_options(sdist_options, strip)
+    build_sdist_with_options(build.clone(), strip)
 }
 
 fn build_sdist_with_options(sdist_options: BuildOptions, strip: Option<bool>) -> Result<PathBuf> {

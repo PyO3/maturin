@@ -110,6 +110,7 @@ impl BuildContextBuilder {
             build_options.cargo.clone(),
             editable,
             explicit_pyproject_path,
+            sdist_only,
         )?;
         let pyproject = pyproject_toml.as_ref();
 

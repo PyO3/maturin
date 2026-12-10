@@ -1161,7 +1161,9 @@ fn add_license_files(
 /// optional path dependencies are included in the source distribution.
 pub fn has_path_dependencies(manifest_path: Option<&Path>) -> bool {
     let checked_manifest = manifest_path.unwrap_or_else(|| Path::new("Cargo.toml"));
-    let cargo_program = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let cargo_program = env::var_os("CARGO")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "cargo".into());
     let cargo_metadata_result = cargo_metadata::MetadataCommand::new()
         .cargo_path(cargo_program)
         .manifest_path(checked_manifest)

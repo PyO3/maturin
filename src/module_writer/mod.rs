@@ -969,6 +969,7 @@ Tag: cp315-abi3t-manylinux_2_17_x86_64
                 ["none".to_string()],
                 ["any".to_string()],
             )],
+            None,
         )?;
 
         let mut wheel = ZipArchive::new(fs::File::open(&wheel_path)?)?;

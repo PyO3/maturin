@@ -74,8 +74,10 @@ fn synthesize_ext_suffix(
             abi_tag.replace('_', "-"),
         )),
         (Os::Windows, CPython) => {
+            let is_debug = abi_tag.contains('d');
+            let prefix = if is_debug { "_d" } else { "" };
             if python_version < (3, 8) {
-                Some(".pyd".to_string())
+                Some(format!("{prefix}.pyd"))
             } else {
                 let platform = match target.target_arch() {
                     Arch::Aarch64 => "win_arm64",
@@ -83,7 +85,8 @@ fn synthesize_ext_suffix(
                     Arch::X86_64 => "win_amd64",
                     _ => return None,
                 };
-                Some(format!(".cp{abi_tag}-{platform}.pyd"))
+                let abi_no_d = abi_tag.replace('d', "");
+                Some(format!("{prefix}.cp{abi_no_d}-{platform}.pyd"))
             }
         }
         (Os::Windows, PyPy) => {

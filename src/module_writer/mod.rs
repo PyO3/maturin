@@ -712,27 +712,18 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     use anyhow::Result;
-    #[cfg(unix)]
     use fs_err as fs;
-    #[cfg(unix)]
     use ignore::overrides::Override;
-    #[cfg(unix)]
     use pep440_rs::Version;
-    #[cfg(unix)]
     use tempfile::TempDir;
-    #[cfg(unix)]
     use zip::ZipArchive;
-    #[cfg(unix)]
     use zip::write::SimpleFileOptions;
 
-    #[cfg(unix)]
     use super::VirtualWriter;
-    #[cfg(unix)]
     use super::WheelWriter;
     #[cfg(unix)]
     use super::add_data;
     use super::wheel_file;
-    #[cfg(unix)]
     use crate::Metadata24;
     use crate::WheelTag;
 
@@ -869,11 +860,6 @@ Tag: cp315-abi3t-manylinux_2_17_x86_64
     #[test]
     fn test_write_python_part_respects_project_gitignore_not_ancestor() -> Result<()> {
         use super::{ProjectLayout, write_python_part};
-        use ignore::overrides::Override;
-        use pep440_rs::Version;
-        use tempfile::TempDir;
-        use zip::ZipArchive;
-        use zip::write::SimpleFileOptions;
 
         let outer = TempDir::new()?;
         // Simulate a monorepo `.git` + `.gitignore` ignoring `vendor/` above `project_root`.

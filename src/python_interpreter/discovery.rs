@@ -696,6 +696,20 @@ fn from_metadata_message(
         Some(message.platform.to_lowercase().replace(['-', '.'], "_"))
     };
 
+    // The pointer width reported by the interpreter describes the host it runs on.
+    // When cross compiling (e.g. a host Python used with cross sysconfigdata for
+    // armv7, or for wasm32-unknown-emscripten), use the target's pointer width
+    // instead, otherwise PyO3 rejects the 32-bit target as mismatching a 64-bit
+    // interpreter.
+    let is_cross = target.cross_compiling() || target.target_triple() != target.host_triple();
+    let pointer_width = message.pointer_width.map(|width| {
+        if is_cross {
+            target.pointer_width()
+        } else {
+            width
+        }
+    });
+
     debug!(
         "Found {} interpreter at {}",
         interpreter,
@@ -710,7 +724,7 @@ fn from_metadata_message(
             ext_suffix: message
                 .ext_suffix
                 .context("syconfig didn't define an `EXT_SUFFIX` ಠ_ಠ")?,
-            pointer_width: message.pointer_width,
+            pointer_width,
             gil_disabled: message.gil_disabled,
         },
         executable,
@@ -1183,6 +1197,59 @@ mod tests {
                     .unwrap();
             assert_eq!(interpreter.abiflags, expected);
         }
+    }
+
+    #[test]
+    fn test_discovery_pointer_width_uses_target_when_cross_compiling() {
+        let message = |platform: &str, system: &str| InterpreterMetadataMessage {
+            major: 3,
+            minor: 13,
+            interpreter: "cpython".to_string(),
+            implementation_name: "cpython".to_string(),
+            abiflags: Some(String::new()),
+            ext_suffix: Some(".cpython-313-x86_64-linux-gnu.so".to_string()),
+            platform: platform.to_string(),
+            executable: None,
+            soabi: None,
+            soabi_platform: None,
+            libdir: None,
+            gil_disabled: false,
+            debug: false,
+            system: system.to_string(),
+            pointer_width: Some(64),
+        };
+
+        // A 64-bit host interpreter used to cross compile for 32-bit targets must
+        // not leak its pointer width into the PyO3 config.
+        for triple in ["armv7-unknown-linux-gnueabihf", "wasm32-unknown-emscripten"] {
+            let mut target = Target::from_resolved_target_triple(triple).unwrap();
+            target.set_cross_compiling(true);
+            let interpreter = from_metadata_message(
+                "python3.13",
+                &target,
+                &BridgeModel::Bin(None),
+                message("linux-x86_64", "linux"),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(interpreter.config.pointer_width, Some(32), "{triple}");
+        }
+
+        // Native builds keep the interpreter's own pointer width so PyO3 can
+        // catch a genuine mismatch.
+        let mut target = Target::from_target_triple(None).unwrap();
+        target.set_cross_compiling(false);
+        let host_system = match std::env::consts::OS {
+            "macos" => "darwin",
+            os => os,
+        };
+        let mut msg = message("linux-x86_64", host_system);
+        msg.pointer_width = Some(32);
+        let interpreter =
+            from_metadata_message("python3.13", &target, &BridgeModel::Bin(None), msg)
+                .unwrap()
+                .unwrap();
+        assert_eq!(interpreter.config.pointer_width, Some(32));
     }
 
     #[test]

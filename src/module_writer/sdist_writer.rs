@@ -96,7 +96,15 @@ impl SDistWriter {
 
         // Stream into a temporary file in the same directory and persist atomically in
         // `finish()` so an error never leaves a truncated/corrupt archive behind.
-        let temp_file = tempfile::NamedTempFile::new_in(&out_dir_norm)?;
+        // Request `0o666` on Unix so `open(2)` applies the process umask (matching
+        // `File::create`, typically yielding `0o644`) instead of `NamedTempFile`'s `0o600`.
+        let mut temp_builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            temp_builder.permissions(std::fs::Permissions::from_mode(0o666));
+        }
+        let temp_file = temp_builder.tempfile_in(&out_dir_norm)?;
         let enc = GzEncoder::new(BufWriter::new(temp_file), Compression::default());
         let mut tar = tar::Builder::new(enc);
         tar.mode(tar::HeaderMode::Deterministic);
@@ -379,5 +387,31 @@ mod tests {
             output.push_str(&chunk.escape_ascii().to_string());
         }
         Ok(output)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sdist_writer_respects_process_umask() -> anyhow::Result<()> {
+        use crate::module_writer::ModuleWriter as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let out_dir = TempDir::new()?;
+        let reference = out_dir.path().join("reference.txt");
+        fs::File::create(&reference)?;
+        let expected_mode = fs::metadata(&reference)?.permissions().mode() & 0o777;
+
+        let metadata = Metadata24::new("pkg".to_string(), Version::new([0, 1, 0]));
+        let mut writer = SDistWriter::new(out_dir.path(), &metadata, None)?;
+        writer.add_bytes(
+            "pkg-0.1.0/PKG-INFO",
+            None,
+            b"Metadata-Version: 2.4\n",
+            false,
+        )?;
+        let sdist = writer.finish()?;
+        let sdist_mode = fs::metadata(&sdist)?.permissions().mode() & 0o777;
+
+        assert_eq!(sdist_mode, expected_mode);
+        Ok(())
     }
 }

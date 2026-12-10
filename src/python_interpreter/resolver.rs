@@ -109,8 +109,9 @@ impl InterpreterSpec {
     /// Returns `None` for version-less names like `"pypy"` or `"python"`.
     /// Returns `Ok(None)` for file paths or unrecognized formats.
     fn parse(s: &str) -> Result<Option<Self>> {
-        // Strip `.exe` suffix case-insensitively (e.g. `python3.14t.exe`, `pypy3.11.exe`)
-        let s = if s.len() >= 4 && s[s.len() - 4..].eq_ignore_ascii_case(".exe") {
+        // Strip `.exe` suffix case-insensitively (e.g. `python3.14t.exe`, `pypy3.11.exe`).
+        // Compare as raw bytes first so non-ASCII strings cannot panic on a non-char boundary.
+        let s = if s.len() >= 4 && s.as_bytes()[s.len() - 4..].eq_ignore_ascii_case(b".exe") {
             &s[..s.len() - 4]
         } else {
             s
@@ -1157,6 +1158,12 @@ mod tests {
         // Windows executable names and bare "python3" without minor version
         assert!(InterpreterSpec::parse("python.exe").unwrap().is_none());
         assert!(InterpreterSpec::parse("python3").unwrap().is_none());
+        // Non-ASCII names whose byte length - 4 lands mid-codepoint must not panic
+        assert!(InterpreterSpec::parse("pythonéabc").unwrap().is_none());
+        assert!(InterpreterSpec::parse("é").unwrap().is_none());
+        assert!(InterpreterSpec::parse("é.exe").unwrap().is_none());
+        let spec = InterpreterSpec::parse("python3.12.EXE").unwrap().unwrap();
+        assert_eq!((spec.major, spec.minor), (3, 12));
     }
 
     #[test]

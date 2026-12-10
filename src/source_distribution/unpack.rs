@@ -23,6 +23,8 @@ pub struct UnpackedSdist {
 /// sdist root directory.
 pub fn unpack_sdist(sdist_path: &Path) -> Result<UnpackedSdist> {
     let tmp = tempfile::tempdir().context("Failed to create temporary directory")?;
+    let canonical_tmp = dunce::canonicalize(tmp.path())
+        .context("Failed to canonicalize temporary sdist unpack directory")?;
     let gz = flate2::read::GzDecoder::new(
         fs::File::open(sdist_path)
             .with_context(|| format!("Failed to open sdist {}", sdist_path.display()))?,
@@ -30,7 +32,10 @@ pub fn unpack_sdist(sdist_path: &Path) -> Result<UnpackedSdist> {
     let mut archive = tar::Archive::new(gz);
     // Unpack entries manually so symlink targets are validated too (`tar::Archive::unpack`
     // validates hard links, but creates symlinks verbatim without checking target containment).
+    // Defer directory entries until after descendants (matching `tar::Archive::unpack`) so
+    // read-only directory permissions (e.g. `0555`) do not block extracting their children.
     let mut saw_symlinks = false;
+    let mut directories = Vec::new();
     for entry in archive
         .entries()
         .context("Failed to read entries from source distribution")?
@@ -101,7 +106,23 @@ pub fn unpack_sdist(sdist_path: &Path) -> Result<UnpackedSdist> {
                 saw_symlinks = true;
             }
         }
-        entry.unpack_in(tmp.path()).with_context(|| {
+        if entry_type.is_dir() {
+            directories.push((entry_path, entry));
+        } else {
+            entry.unpack_in(&canonical_tmp).with_context(|| {
+                format!(
+                    "Failed to unpack `{}` from source distribution",
+                    entry_path.display()
+                )
+            })?;
+        }
+    }
+
+    // Apply directory entries in reverse path order so child directories are unpacked
+    // before more restrictive permissions are applied to their parent directories.
+    directories.sort_by(|a, b| b.1.path_bytes().cmp(&a.1.path_bytes()));
+    for (entry_path, mut dir) in directories {
+        dir.unpack_in(&canonical_tmp).with_context(|| {
             format!(
                 "Failed to unpack `{}` from source distribution",
                 entry_path.display()
@@ -109,8 +130,6 @@ pub fn unpack_sdist(sdist_path: &Path) -> Result<UnpackedSdist> {
         })?;
     }
 
-    let canonical_tmp = dunce::canonicalize(tmp.path())
-        .context("Failed to canonicalize temporary sdist unpack directory")?;
     if saw_symlinks {
         // Verify chained/relative symlinks cannot escape `canonical_tmp` once unpacked.
         for walk_entry in walkdir::WalkDir::new(&canonical_tmp) {
@@ -377,5 +396,47 @@ mod tests {
 
         let unpacked = unpack_sdist(tmp.path()).unwrap();
         assert!(unpacked.cargo_toml.is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unpack_sdist_handles_readonly_directory_entries() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let gz = GzEncoder::new(tmp.reopen().unwrap(), Compression::fast());
+        let mut tar = tar::Builder::new(gz);
+
+        let mut dir_header = tar::Header::new_gnu();
+        dir_header.set_entry_type(tar::EntryType::Directory);
+        dir_header.set_size(0);
+        dir_header.set_mode(0o555);
+        dir_header.set_cksum();
+        tar.append_data(&mut dir_header, "pkg-0.1.0/src/", std::io::empty())
+            .unwrap();
+
+        let lib_rs = b"pub fn hello() {}\n";
+        let mut file_header = tar::Header::new_gnu();
+        file_header.set_size(lib_rs.len() as u64);
+        file_header.set_mode(0o644);
+        file_header.set_cksum();
+        tar.append_data(&mut file_header, "pkg-0.1.0/src/lib.rs", &lib_rs[..])
+            .unwrap();
+
+        let cargo_toml = b"[package]\nname = \"pkg\"\nversion = \"0.1.0\"\n";
+        let mut cargo_header = tar::Header::new_gnu();
+        cargo_header.set_size(cargo_toml.len() as u64);
+        cargo_header.set_mode(0o644);
+        cargo_header.set_cksum();
+        tar.append_data(&mut cargo_header, "pkg-0.1.0/Cargo.toml", &cargo_toml[..])
+            .unwrap();
+
+        tar.into_inner().unwrap().finish().unwrap();
+
+        let unpacked = unpack_sdist(tmp.path()).unwrap();
+        let src_dir = unpacked.cargo_toml.parent().unwrap().join("src");
+        assert!(src_dir.join("lib.rs").is_file());
+        // Restore write permission so TempDir cleanup succeeds for non-root users.
+        fs_err::set_permissions(&src_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 }

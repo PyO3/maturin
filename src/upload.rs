@@ -23,9 +23,9 @@ use std::time::Duration;
 use thiserror::Error;
 use tracing::debug;
 
-/// An account with a registry, possibly incomplete
-#[derive(clap::Parser)]
-pub struct PublishOpt {
+/// Internal Clap argument definition for [`PublishOpt`].
+#[derive(clap::Args)]
+struct PublishOptArgs {
     /// The repository (package index) to upload the package to. Should be a section in the config file.
     ///
     /// Can also be set via MATURIN_REPOSITORY environment variable.
@@ -59,6 +59,135 @@ pub struct PublishOpt {
     #[arg(long, env = "MATURIN_NON_INTERACTIVE")]
     non_interactive: bool,
 }
+
+/// An account with a registry, possibly incomplete
+pub struct PublishOpt {
+    repository: String,
+    repository_url: Option<String>,
+    username: Option<String>,
+    password: Option<String>,
+    skip_existing: bool,
+    non_interactive: bool,
+    username_from_cli: bool,
+    password_from_cli: bool,
+}
+
+impl PublishOpt {
+    fn from_args_and_matches(args: PublishOptArgs, matches: &clap::ArgMatches) -> Self {
+        Self {
+            repository: args.repository,
+            repository_url: args.repository_url,
+            username: args.username,
+            password: args.password,
+            skip_existing: args.skip_existing,
+            non_interactive: args.non_interactive,
+            username_from_cli: matches.value_source("username")
+                == Some(clap::parser::ValueSource::CommandLine),
+            password_from_cli: matches.value_source("password")
+                == Some(clap::parser::ValueSource::CommandLine),
+        }
+    }
+}
+
+impl clap::FromArgMatches for PublishOpt {
+    fn from_arg_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
+        let args = PublishOptArgs::from_arg_matches(matches)?;
+        Ok(Self::from_args_and_matches(args, matches))
+    }
+
+    fn from_arg_matches_mut(matches: &mut clap::ArgMatches) -> Result<Self, clap::Error> {
+        let username_from_cli =
+            matches.value_source("username") == Some(clap::parser::ValueSource::CommandLine);
+        let password_from_cli =
+            matches.value_source("password") == Some(clap::parser::ValueSource::CommandLine);
+        let args = PublishOptArgs::from_arg_matches_mut(matches)?;
+        Ok(Self {
+            repository: args.repository,
+            repository_url: args.repository_url,
+            username: args.username,
+            password: args.password,
+            skip_existing: args.skip_existing,
+            non_interactive: args.non_interactive,
+            username_from_cli,
+            password_from_cli,
+        })
+    }
+
+    fn update_from_arg_matches(&mut self, matches: &clap::ArgMatches) -> Result<(), clap::Error> {
+        let username_from_cli =
+            matches.value_source("username") == Some(clap::parser::ValueSource::CommandLine);
+        let password_from_cli =
+            matches.value_source("password") == Some(clap::parser::ValueSource::CommandLine);
+        let mut args = PublishOptArgs {
+            repository: std::mem::take(&mut self.repository),
+            repository_url: self.repository_url.take(),
+            username: self.username.take(),
+            password: self.password.take(),
+            skip_existing: self.skip_existing,
+            non_interactive: self.non_interactive,
+        };
+        args.update_from_arg_matches(matches)?;
+        self.repository = args.repository;
+        self.repository_url = args.repository_url;
+        self.username = args.username;
+        self.password = args.password;
+        self.skip_existing = args.skip_existing;
+        self.non_interactive = args.non_interactive;
+        self.username_from_cli |= username_from_cli;
+        self.password_from_cli |= password_from_cli;
+        Ok(())
+    }
+
+    fn update_from_arg_matches_mut(
+        &mut self,
+        matches: &mut clap::ArgMatches,
+    ) -> Result<(), clap::Error> {
+        let username_from_cli =
+            matches.value_source("username") == Some(clap::parser::ValueSource::CommandLine);
+        let password_from_cli =
+            matches.value_source("password") == Some(clap::parser::ValueSource::CommandLine);
+        let mut args = PublishOptArgs {
+            repository: std::mem::take(&mut self.repository),
+            repository_url: self.repository_url.take(),
+            username: self.username.take(),
+            password: self.password.take(),
+            skip_existing: self.skip_existing,
+            non_interactive: self.non_interactive,
+        };
+        args.update_from_arg_matches_mut(matches)?;
+        self.repository = args.repository;
+        self.repository_url = args.repository_url;
+        self.username = args.username;
+        self.password = args.password;
+        self.skip_existing = args.skip_existing;
+        self.non_interactive = args.non_interactive;
+        self.username_from_cli |= username_from_cli;
+        self.password_from_cli |= password_from_cli;
+        Ok(())
+    }
+}
+
+impl clap::Args for PublishOpt {
+    fn augment_args(cmd: clap::Command) -> clap::Command {
+        PublishOptArgs::augment_args(cmd)
+    }
+
+    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
+        PublishOptArgs::augment_args_for_update(cmd)
+    }
+}
+
+impl clap::CommandFactory for PublishOpt {
+    fn command() -> clap::Command {
+        <Self as clap::Args>::augment_args(clap::Command::new(env!("CARGO_PKG_NAME")))
+    }
+
+    fn command_for_update() -> clap::Command {
+        <Self as clap::Args>::augment_args_for_update(clap::Command::new(env!("CARGO_PKG_NAME")))
+    }
+}
+
+impl clap::Parser for PublishOpt {}
 
 impl std::fmt::Debug for PublishOpt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -286,13 +415,12 @@ fn resolve_pypi_cred_with_env(
     registry_url: &str,
     env_var: impl Fn(&str) -> Option<String>,
 ) -> Result<(String, String, CredentialSource)> {
-    // clap fills `username`/`password` from either the flag or its environment variable.
-    // A value that differs from the environment variable must come from the command line;
-    // if it equals it, the source makes no difference, so treat it as the environment.
-    let from_command_line =
-        |value: &Option<String>, key: &str| value.is_some() && env_var(key) != *value;
-    let cli_username = from_command_line(&opt.username, "MATURIN_USERNAME");
-    let cli_password = from_command_line(&opt.password, "MATURIN_PASSWORD");
+    // Clap records whether `--username`/`--password` came from the command line or an
+    // environment variable (`ValueSource::CommandLine`), so explicit CLI credentials take
+    // precedence over `MATURIN_PYPI_TOKEN` even when their values equal `MATURIN_USERNAME`
+    // / `MATURIN_PASSWORD`.
+    let cli_username = opt.username_from_cli;
+    let cli_password = opt.password_from_cli;
     let has_cli_override = cli_username || cli_password;
     // Treat empty `MATURIN_USERNAME=""` / `MATURIN_PASSWORD=""` from the environment as
     // unset (e.g. GitHub Actions `MATURIN_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}` after
@@ -916,6 +1044,8 @@ mod tests {
             password: Some("cli_pass".to_string()),
             skip_existing: false,
             non_interactive: true,
+            username_from_cli: true,
+            password_from_cli: true,
         };
         let (user, pass, source) = resolve_pypi_cred_with_env(
             &opt,
@@ -930,7 +1060,12 @@ mod tests {
         assert_eq!(source, CredentialSource::Cli);
     }
 
-    fn opt_with_credentials(username: &str, password: &str) -> PublishOpt {
+    fn opt_with_credentials(
+        username: &str,
+        password: &str,
+        username_from_cli: bool,
+        password_from_cli: bool,
+    ) -> PublishOpt {
         PublishOpt {
             repository: "pypi".to_string(),
             repository_url: None,
@@ -938,6 +1073,8 @@ mod tests {
             password: Some(password.to_string()),
             skip_existing: false,
             non_interactive: true,
+            username_from_cli,
+            password_from_cli,
         }
     }
 
@@ -961,16 +1098,47 @@ mod tests {
 
     #[test]
     fn command_line_credentials_take_precedence_over_env_token() {
-        let opt = opt_with_credentials("cli_user", "cli_pass");
+        let opt = opt_with_credentials("cli_user", "cli_pass", true, true);
         let (user, pass, source) = resolve_with_env(&opt, &[("MATURIN_PYPI_TOKEN", "pypi-env")]);
         assert_eq!((user.as_str(), pass.as_str()), ("cli_user", "cli_pass"));
         assert_eq!(source, CredentialSource::Cli);
     }
 
     #[test]
+    fn command_line_credentials_win_even_when_equal_to_env_credentials() {
+        use clap::Parser as _;
+
+        #[derive(clap::Parser)]
+        struct FlattenedUpload {
+            #[command(flatten)]
+            publish: PublishOpt,
+        }
+
+        let parsed = FlattenedUpload::try_parse_from([
+            "upload",
+            "-u",
+            "same_user",
+            "-p",
+            "same_pass",
+            "--non-interactive",
+        ])
+        .unwrap();
+        let opt = parsed.publish;
+        assert!(opt.username_from_cli);
+        assert!(opt.password_from_cli);
+        let env = [
+            ("MATURIN_USERNAME", "same_user"),
+            ("MATURIN_PASSWORD", "same_pass"),
+            ("MATURIN_PYPI_TOKEN", "stale-env-token"),
+        ];
+        let (user, pass, source) = resolve_with_env(&opt, &env);
+        assert_eq!((user.as_str(), pass.as_str()), ("same_user", "same_pass"));
+        assert_eq!(source, CredentialSource::Cli);
+    }
+
+    #[test]
     fn env_token_takes_precedence_over_env_credentials() {
-        // `opt` values equal to the environment variables came from the environment
-        let opt = opt_with_credentials("env_user", "env_pass");
+        let opt = opt_with_credentials("env_user", "env_pass", false, false);
         let env = [
             ("MATURIN_USERNAME", "env_user"),
             ("MATURIN_PASSWORD", "env_pass"),
@@ -983,7 +1151,7 @@ mod tests {
 
     #[test]
     fn empty_env_token_is_ignored() {
-        let opt = opt_with_credentials("env_user", "env_pass");
+        let opt = opt_with_credentials("env_user", "env_pass", false, false);
         let env = [
             ("MATURIN_USERNAME", "env_user"),
             ("MATURIN_PASSWORD", "env_pass"),
@@ -995,8 +1163,8 @@ mod tests {
     }
 
     #[test]
-    fn cli_password_overrides_env_token_even_when_username_matches_env() {
-        let opt = opt_with_credentials("__token__", "cli-new-token");
+    fn cli_password_overrides_env_token_even_when_username_from_env() {
+        let opt = opt_with_credentials("__token__", "cli-new-token", false, true);
         let env = [
             ("MATURIN_USERNAME", "__token__"),
             ("MATURIN_PYPI_TOKEN", "old-env-token"),
@@ -1018,6 +1186,8 @@ mod tests {
             password: None,
             skip_existing: false,
             non_interactive: true,
+            username_from_cli: true,
+            password_from_cli: false,
         };
         let (user, pass, source) = resolve_with_env(&opt, &[("MATURIN_PYPI_TOKEN", "pypi-env")]);
         assert_eq!((user.as_str(), pass.as_str()), ("__token__", "pypi-env"));
@@ -1026,7 +1196,7 @@ mod tests {
 
     #[test]
     fn empty_env_password_is_not_used_as_credentials() {
-        let opt = opt_with_credentials("__token__", "");
+        let opt = opt_with_credentials("__token__", "", false, false);
         let env = [("MATURIN_USERNAME", "__token__"), ("MATURIN_PASSWORD", "")];
         let err = resolve_pypi_cred_with_env(
             &opt,
@@ -1048,7 +1218,7 @@ mod tests {
 
     #[test]
     fn publish_opt_debug_redacts_password() {
-        let opt = opt_with_credentials("alice", "top-secret-password");
+        let opt = opt_with_credentials("alice", "top-secret-password", true, true);
         let debug_str = format!("{opt:?}");
         assert!(!debug_str.contains("top-secret-password"));
         assert!(debug_str.contains("[REDACTED]"));

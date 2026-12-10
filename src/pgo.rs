@@ -328,7 +328,9 @@ impl PgoContext {
             .env("LLVM_PROFILE_FILE", &profraw_pattern)
             .env("PATH", &path_env)
             .env("VIRTUAL_ENV", venv_path)
-            .env("UV_PYTHON", venv_python);
+            .env("UV_PYTHON", venv_python)
+            .env_remove("MATURIN_PEP517_METADATA_DIR")
+            .env_remove("MATURIN_PEP517_RESULT_FILE");
 
         let status = cmd.status().with_context(|| {
             format!(

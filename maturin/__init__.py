@@ -268,7 +268,7 @@ def _run_maturin(command: list[str], env: dict[str, str] | None) -> str:
             sys.exit(result.returncode)
         if os.path.isfile(result_path):
             with open(result_path, encoding="utf-8") as fp:
-                value = fp.read().strip()
+                value = fp.read().rstrip("\r\n")
             if value:
                 return value
         output = result.stdout.decode(errors="replace").strip()
@@ -313,6 +313,11 @@ def _build_wheel(
     if metadata_directory is not None:
         env = dict(os.environ if env is None else env)
         env["MATURIN_PEP517_METADATA_DIR"] = metadata_directory
+    elif (env is not None and "MATURIN_PEP517_METADATA_DIR" in env) or (
+        env is None and "MATURIN_PEP517_METADATA_DIR" in os.environ
+    ):
+        env = dict(os.environ if env is None else env)
+        env.pop("MATURIN_PEP517_METADATA_DIR", None)
 
     command = [*base_command, *options]
 

@@ -1154,36 +1154,6 @@ fn add_license_files(
     Ok(())
 }
 
-/// Inspect the crate's declared dependencies (without resolving them) to check
-/// whether any local path dependencies exist.
-///
-/// Used by sdist builders to decide whether `--all-features` is needed so that
-/// optional path dependencies are included in the source distribution.
-pub fn has_path_dependencies(manifest_path: Option<&Path>) -> bool {
-    let checked_manifest = manifest_path.unwrap_or_else(|| Path::new("Cargo.toml"));
-    let cargo_program = env::var_os("CARGO")
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "cargo".into());
-    let cargo_metadata_result = cargo_metadata::MetadataCommand::new()
-        .cargo_path(cargo_program)
-        .manifest_path(checked_manifest)
-        .no_deps()
-        .verbose(true)
-        .exec();
-
-    cargo_metadata_result
-        .ok()
-        .and_then(|metadata| {
-            let checked_manifest = fs_err::canonicalize(checked_manifest).ok()?;
-            metadata.packages.into_iter().find(|package| {
-                fs_err::canonicalize(&package.manifest_path).ok().as_ref()
-                    == Some(&checked_manifest)
-            })
-        })
-        .map(|package| package.dependencies.iter().any(|dep| dep.path.is_some()))
-        .unwrap_or(false)
-}
-
 /// Creates a source distribution, packing the root crate and all local dependencies
 ///
 /// The source distribution format is specified in

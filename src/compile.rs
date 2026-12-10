@@ -505,6 +505,10 @@ fn cargo_build_command(
     configure_debuginfo_flags(&mut rustflags, target, context.artifact.include_debuginfo)?;
 
     let mut build_command = create_build_command(context, cargo_rustc, target_triple)?;
+    // Prevent PEP 517 IPC variables from leaking into build scripts or nested builds.
+    build_command
+        .env_remove("MATURIN_PEP517_METADATA_DIR")
+        .env_remove("MATURIN_PEP517_RESULT_FILE");
 
     if !rustflags.flags.is_empty() && rustflags.flags != original_rustflags {
         build_command.env("CARGO_ENCODED_RUSTFLAGS", rustflags.encode()?);

@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
+use clap::builder::{OsStringValueParser, TypedValueParser as _};
 use ignore::overrides::Override;
 use maturin::{
     BuildContext, BuildOptions, BuildOrchestrator, PathWriter, VirtualWriter, write_dist_info,
@@ -8,6 +9,17 @@ use std::path::PathBuf;
 use tracing::instrument;
 
 use crate::commands::StripOption;
+
+/// Parse an optional path argument while accepting an empty string (e.g.
+/// `MATURIN_PEP517_RESULT_FILE=""` in the ambient environment) so clap's
+/// `PathBufValueParser` does not reject it at CLI parse time.
+fn optional_env_path_parser() -> impl clap::builder::TypedValueParser<Value = PathBuf> {
+    OsStringValueParser::new().map(PathBuf::from)
+}
+
+fn non_empty_path(path: Option<PathBuf>) -> Option<PathBuf> {
+    path.filter(|p| !p.as_os_str().is_empty())
+}
 
 /// Backend for the PEP 517 integration. Not for human consumption
 ///
@@ -29,7 +41,11 @@ pub enum Pep517Command {
         #[arg(long, env = "MATURIN_PGO", value_parser = clap::builder::FalseyValueParser::new())]
         pgo: bool,
         /// Optional path to write the result filename to (structured PEP 517 IPC)
-        #[arg(long = "result-file", env = "MATURIN_PEP517_RESULT_FILE")]
+        #[arg(
+            long = "result-file",
+            env = "MATURIN_PEP517_RESULT_FILE",
+            value_parser = optional_env_path_parser()
+        )]
         result_file: Option<PathBuf>,
     },
     #[command(name = "build-wheel")]
@@ -46,10 +62,18 @@ pub enum Pep517Command {
         #[arg(long)]
         editable: bool,
         /// Pre-generated metadata directory from prepare_metadata_for_build_wheel
-        #[arg(long = "metadata-directory", env = "MATURIN_PEP517_METADATA_DIR")]
+        #[arg(
+            long = "metadata-directory",
+            env = "MATURIN_PEP517_METADATA_DIR",
+            value_parser = optional_env_path_parser()
+        )]
         metadata_directory: Option<PathBuf>,
         /// Optional path to write the built wheel path to (structured PEP 517 IPC)
-        #[arg(long = "result-file", env = "MATURIN_PEP517_RESULT_FILE")]
+        #[arg(
+            long = "result-file",
+            env = "MATURIN_PEP517_RESULT_FILE",
+            value_parser = optional_env_path_parser()
+        )]
         result_file: Option<PathBuf>,
     },
     /// The implementation of build_sdist
@@ -62,7 +86,11 @@ pub enum Pep517Command {
         /// The path to the Cargo.toml
         manifest_path: Option<PathBuf>,
         /// Optional path to write the built sdist filename to (structured PEP 517 IPC)
-        #[arg(long = "result-file", env = "MATURIN_PEP517_RESULT_FILE")]
+        #[arg(
+            long = "result-file",
+            env = "MATURIN_PEP517_RESULT_FILE",
+            value_parser = optional_env_path_parser()
+        )]
         result_file: Option<PathBuf>,
     },
 }
@@ -88,7 +116,9 @@ fn require_single_interpreter(opts: &mut BuildOptions, cmd: &str) -> Result<()> 
 
 /// Dispatches into the native implementations of the PEP 517 functions
 ///
-/// The last line of stdout is used as return value from the python part of the implementation
+/// The return value is written to `MATURIN_PEP517_RESULT_FILE` when set
+/// (and also printed as the last line of stdout for compatibility with older
+/// Python shims).
 #[instrument(skip_all)]
 pub fn pep517(subcommand: Pep517Command) -> Result<()> {
     // PEP 517 builds default to release profile.
@@ -134,6 +164,7 @@ pub fn pep517(subcommand: Pep517Command) -> Result<()> {
                 &orchestrator.tags_from_bridge()?,
             )?;
             writer.finish()?;
+            let result_file = non_empty_path(result_file);
             emit_result(&dist_info_dir.display().to_string(), result_file.as_deref())?;
         }
         Pep517Command::BuildWheel {
@@ -144,6 +175,8 @@ pub fn pep517(subcommand: Pep517Command) -> Result<()> {
             metadata_directory,
             result_file,
         } => {
+            let metadata_directory = non_empty_path(metadata_directory);
+            let result_file = non_empty_path(result_file);
             require_single_interpreter(&mut build_options, "build-wheel")?;
             let mut build_context = build_options
                 .into_build_context()
@@ -194,9 +227,62 @@ pub fn pep517(subcommand: Pep517Command) -> Result<()> {
                         sdist_path.display()
                     )
                 })?;
+            let result_file = non_empty_path(result_file);
             emit_result(filename, result_file.as_deref())?;
         }
     };
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Debug, Parser)]
+    struct TestCli {
+        #[command(subcommand)]
+        cmd: Pep517Command,
+    }
+
+    #[test]
+    fn pep517_accepts_empty_ipc_paths_as_none() {
+        let parsed = TestCli::try_parse_from([
+            "pep517",
+            "build-wheel",
+            "--metadata-directory",
+            "",
+            "--result-file",
+            "",
+        ])
+        .expect("empty IPC paths must not fail clap parsing");
+        match parsed.cmd {
+            Pep517Command::BuildWheel {
+                metadata_directory,
+                result_file,
+                ..
+            } => {
+                assert_eq!(non_empty_path(metadata_directory), None);
+                assert_eq!(non_empty_path(result_file), None);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let parsed = TestCli::try_parse_from([
+            "pep517",
+            "write-sdist",
+            "--sdist-directory",
+            "/tmp/sdist",
+            "--result-file",
+            "",
+        ])
+        .expect("empty --result-file on write-sdist must not fail clap parsing");
+        match parsed.cmd {
+            Pep517Command::WriteSDist { result_file, .. } => {
+                assert_eq!(non_empty_path(result_file), None);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
 }

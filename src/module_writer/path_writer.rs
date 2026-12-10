@@ -78,8 +78,22 @@ impl ModuleWriterInternal for PathWriter {
         .with_context(|| format!("Failed to create a file at {target:?}"))?;
 
         #[cfg(unix)]
-        fs::set_permissions(&target, std::fs::Permissions::from_mode(mode))
-            .with_context(|| format!("Failed to set permissions on {target:?}"))?;
+        if source.executable() {
+            // `OpenOptions::mode` only applies when creating a new file; if we
+            // overwrote an existing non-executable file with an executable
+            // entry, add execute bits matching its read bits without clobbering
+            // group/other write permissions or umask on non-executable writes.
+            let current_mode = file
+                .metadata()
+                .with_context(|| format!("Failed to read metadata for {target:?}"))?
+                .permissions()
+                .mode();
+            if current_mode & 0o100 == 0 {
+                let exec_mode = current_mode | ((current_mode & 0o444) >> 2);
+                file.set_permissions(std::fs::Permissions::from_mode(exec_mode))
+                    .with_context(|| format!("Failed to set permissions on {target:?}"))?;
+            }
+        }
 
         match source {
             ArchiveSource::Generated(source) => io::copy(&mut source.data.as_slice(), &mut file),
@@ -107,5 +121,60 @@ impl PathWriter {
         Self {
             base_path: path.as_ref().to_path_buf(),
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::archive_source::GeneratedSourceData;
+    use tempfile::TempDir;
+
+    #[test]
+    fn preserves_existing_permissions_on_non_executable_overwrite() -> Result<()> {
+        let dir = TempDir::new()?;
+        let mut writer = PathWriter::from_path(dir.path());
+        let file_path = dir.path().join("pkg").join("__init__.py");
+        fs::create_dir_all(file_path.parent().unwrap())?;
+        fs::write(&file_path, b"old")?;
+        fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o664))?;
+
+        writer.add_entry(
+            "pkg/__init__.py",
+            ArchiveSource::Generated(GeneratedSourceData {
+                data: b"new".to_vec(),
+                path: None,
+                executable: false,
+            }),
+        )?;
+
+        let mode = fs::metadata(&file_path)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o664);
+        assert_eq!(fs::read(&file_path)?, b"new");
+        Ok(())
+    }
+
+    #[test]
+    fn adds_execute_bit_without_dropping_group_write_on_executable_overwrite() -> Result<()> {
+        let dir = TempDir::new()?;
+        let mut writer = PathWriter::from_path(dir.path());
+        let file_path = dir.path().join("pkg").join("mod.so");
+        fs::create_dir_all(file_path.parent().unwrap())?;
+        fs::write(&file_path, b"old")?;
+        fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o664))?;
+
+        writer.add_entry(
+            "pkg/mod.so",
+            ArchiveSource::Generated(GeneratedSourceData {
+                data: b"new".to_vec(),
+                path: None,
+                executable: true,
+            }),
+        )?;
+
+        let mode = fs::metadata(&file_path)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o775);
+        assert_eq!(fs::read(&file_path)?, b"new");
+        Ok(())
     }
 }

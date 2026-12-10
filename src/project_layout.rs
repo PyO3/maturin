@@ -160,7 +160,7 @@ impl ProjectResolver {
         let pyproject = pyproject_toml.as_ref();
         let tool_maturin = pyproject.and_then(|p| p.maturin());
 
-        let merged_pyproject_options = if let Some(tool_maturin) = tool_maturin {
+        let mut merged_pyproject_options = if let Some(tool_maturin) = tool_maturin {
             cargo_options.merge_with_pyproject_toml(tool_maturin.clone(), editable_install)
         } else {
             crate::cargo_options::MergedPyProjectOptions::default()
@@ -174,6 +174,9 @@ impl ProjectResolver {
             && Self::has_path_dependencies(&manifest_file, &cargo_options)
         {
             cargo_options.all_features = true;
+            merged_pyproject_options
+                .applied
+                .retain(|opt| *opt != "all-features");
         }
 
         let cargo_metadata = Self::resolve_cargo_metadata(&manifest_file, &cargo_options)?;
@@ -402,6 +405,15 @@ impl ProjectResolver {
 
     fn no_deps_extra_args(cargo_options: &CargoOptions) -> Vec<String> {
         let mut args = Vec::new();
+        if cargo_options.frozen {
+            args.push("--frozen".to_string());
+        }
+        if cargo_options.locked {
+            args.push("--locked".to_string());
+        }
+        if cargo_options.offline {
+            args.push("--offline".to_string());
+        }
         for flag in &cargo_options.unstable_flags {
             args.push("-Z".to_string());
             args.push(flag.clone());
@@ -445,16 +457,17 @@ impl ProjectResolver {
         else {
             return false;
         };
-        let canonical_manifest = dunce::canonicalize(manifest_path).ok();
-        metadata.workspace_packages().into_iter().any(|package| {
-            let is_root = canonical_manifest.as_ref().is_some_and(|root| {
-                dunce::canonicalize(&package.manifest_path).ok().as_ref() == Some(root)
-            });
-            package
-                .dependencies
-                .iter()
-                .any(|dep| dep.path.is_some() && (is_root || dep.optional))
-        })
+        let Ok(canonical_manifest) = dunce::canonicalize(manifest_path) else {
+            return false;
+        };
+        metadata
+            .workspace_packages()
+            .into_iter()
+            .find(|package| {
+                dunce::canonicalize(&package.manifest_path).ok().as_ref()
+                    == Some(&canonical_manifest)
+            })
+            .is_some_and(|root| root.dependencies.iter().any(|dep| dep.path.is_some()))
     }
 
     #[instrument(skip_all)]
@@ -633,5 +646,110 @@ impl ProjectLayout {
                 data,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fs_err as fs;
+
+    #[test]
+    fn test_no_deps_extra_args_forwards_lock_and_offline_flags() {
+        let cargo_options = CargoOptions {
+            frozen: true,
+            locked: true,
+            offline: true,
+            unstable_flags: vec!["bindeps".to_string()],
+            config: vec!["net.offline=true".to_string()],
+            ..Default::default()
+        };
+        let args = ProjectResolver::no_deps_extra_args(&cargo_options);
+        assert_eq!(
+            args,
+            vec![
+                "--frozen",
+                "--locked",
+                "--offline",
+                "-Z",
+                "bindeps",
+                "--config",
+                "net.offline=true",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_has_path_dependencies_scopes_to_root_workspace_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crate_no_path\", \"crate_with_path\", \"helper\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+
+        for name in ["crate_no_path", "crate_with_path", "helper"] {
+            fs::create_dir_all(root.join(name).join("src")).unwrap();
+            fs::write(root.join(name).join("src/lib.rs"), "").unwrap();
+        }
+        fs::write(
+            root.join("helper/Cargo.toml"),
+            "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crate_no_path/Cargo.toml"),
+            "[package]\nname = \"crate_no_path\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crate_with_path/Cargo.toml"),
+            "[package]\nname = \"crate_with_path\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\nhelper = { path = \"../helper\", optional = true }\n",
+        )
+        .unwrap();
+
+        let cargo_options = CargoOptions::default();
+        assert!(
+            !ProjectResolver::has_path_dependencies(
+                &root.join("crate_no_path/Cargo.toml"),
+                &cargo_options
+            ),
+            "unrelated workspace member's optional path dependency must not trigger --all-features"
+        );
+        assert!(ProjectResolver::has_path_dependencies(
+            &root.join("crate_with_path/Cargo.toml"),
+            &cargo_options
+        ));
+
+        // When `all-features = false` in pyproject.toml is overridden to `true`
+        // for standalone sdist path-dep resolution, don't log `all-features` as
+        // having been applied from pyproject.toml.
+        fs::write(
+            root.join("crate_with_path/pyproject.toml"),
+            "[build-system]\nrequires = [\"maturin>=1.0,<2.0\"]\nbuild-backend = \"maturin\"\n\
+             [project]\nname = \"crate_with_path\"\nversion = \"0.1.0\"\n\
+             [tool.maturin]\nall-features = false\n",
+        )
+        .unwrap();
+        let resolved = ProjectResolver::resolve(
+            Some(root.join("crate_with_path/Cargo.toml")),
+            CargoOptions::default(),
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(resolved.cargo_options.all_features);
+        assert!(
+            !resolved
+                .merged_pyproject_options
+                .applied
+                .contains(&"all-features"),
+            "overridden all-features=false must not be reported as applied from pyproject.toml: {:?}",
+            resolved.merged_pyproject_options.applied
+        );
     }
 }

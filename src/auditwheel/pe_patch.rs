@@ -34,15 +34,21 @@ use fs_err as fs;
 // -- Byte reading/writing helpers --
 
 fn read_u16_le(data: &[u8], offset: usize) -> Result<u16> {
+    let end = offset
+        .checked_add(2)
+        .ok_or_else(|| anyhow::anyhow!("PE read offset overflow at {offset}"))?;
     let bytes = data
-        .get(offset..offset + 2)
+        .get(offset..end)
         .ok_or_else(|| anyhow::anyhow!("PE read out of bounds at offset {offset}"))?;
     Ok(u16::from_le_bytes(bytes.try_into().unwrap()))
 }
 
 fn read_u32_le(data: &[u8], offset: usize) -> Result<u32> {
+    let end = offset
+        .checked_add(4)
+        .ok_or_else(|| anyhow::anyhow!("PE read offset overflow at {offset}"))?;
     let bytes = data
-        .get(offset..offset + 4)
+        .get(offset..end)
         .ok_or_else(|| anyhow::anyhow!("PE read out of bounds at offset {offset}"))?;
     Ok(u32::from_le_bytes(bytes.try_into().unwrap()))
 }
@@ -222,8 +228,8 @@ fn rva_to_offset(rva: u32, sections: &[SectionTable]) -> Option<usize> {
             let delta = rva - s.virtual_address;
             // Only return a file offset if within the raw data on disk.
             // RVAs in the zero-fill/BSS tail have no file backing.
-            if delta < s.size_of_raw_data {
-                return Some((s.pointer_to_raw_data + delta) as usize);
+            if delta < s.size_of_raw_data && s.pointer_to_raw_data != 0 {
+                return s.pointer_to_raw_data.checked_add(delta).map(|o| o as usize);
             } else {
                 return None;
             }
@@ -345,7 +351,10 @@ fn find_padding_slots(
             break;
         }
         let section = &entry.table;
-        if !is_section_writable(section) || section.virtual_size >= section.size_of_raw_data {
+        if !is_section_writable(section)
+            || section.pointer_to_raw_data == 0
+            || section.virtual_size >= section.size_of_raw_data
+        {
             continue;
         }
         let Some(raw_end) =
@@ -425,11 +434,12 @@ fn pe_checksum(data: &[u8], checksum_offset: usize) -> u32 {
     (sum as u32) + (len as u32)
 }
 
-fn round_up(size: u32, alignment: u32) -> u32 {
+fn round_up(size: u32, alignment: u32) -> Result<u32> {
     if alignment == 0 {
-        size
+        Ok(size)
     } else {
-        size.next_multiple_of(alignment)
+        size.checked_next_multiple_of(alignment)
+            .ok_or_else(|| anyhow::anyhow!("PE alignment rounding overflow"))
     }
 }
 
@@ -540,7 +550,7 @@ fn finalize_pe_mutation(data: &mut Vec<u8>, layout: &PeLayout, file_path: &Path)
 // -- Internal helpers --
 
 fn clear_dependent_load_flags_in_data(data: &mut [u8], layout: &PeLayout) -> Result<bool> {
-    let Some((lc_rva, lc_size)) = get_data_dir(data, layout, DD_LOAD_CONFIG)? else {
+    let Some((lc_rva, _lc_size)) = get_data_dir(data, layout, DD_LOAD_CONFIG)? else {
         return Ok(false);
     };
     let sections: Vec<_> = layout.section_tables().cloned().collect();
@@ -552,11 +562,20 @@ fn clear_dependent_load_flags_in_data(data: &mut [u8], layout: &PeLayout) -> Res
     // PE32+: 78, PE32: 54
     let dlf_offset_in_struct: usize = if layout.is_64bit { 78 } else { 54 };
 
-    if (lc_size as usize) < dlf_offset_in_struct + 2 {
+    // Use IMAGE_LOAD_CONFIG_DIRECTORY.Size (first u32 at lc_offset) rather than
+    // the data directory size, since older MSVC PE32+ linkers set DD size to 0x40
+    // even when the struct contains DependentLoadFlags at offset 78.
+    let struct_size = read_u32_le(data, lc_offset)? as usize;
+    if struct_size < dlf_offset_in_struct + 2 {
         return Ok(false);
     }
-    let dlf_file_offset = lc_offset + dlf_offset_in_struct;
-    if dlf_file_offset + 2 > data.len() {
+    let Some(dlf_file_offset) = lc_offset.checked_add(dlf_offset_in_struct) else {
+        return Ok(false);
+    };
+    if dlf_file_offset
+        .checked_add(2)
+        .is_none_or(|end| end > data.len())
+    {
         return Ok(false);
     }
 
@@ -570,15 +589,19 @@ fn clear_dependent_load_flags_in_data(data: &mut [u8], layout: &PeLayout) -> Res
     }
 }
 
-fn clear_certificate_table(data: &mut [u8], layout: &PeLayout) -> Result<()> {
-    if DD_SECURITY < layout.num_data_dirs as usize {
-        let off = layout.data_dirs_offset + DD_SECURITY * 8;
+fn clear_data_dir(data: &mut [u8], layout: &PeLayout, index: usize) -> Result<()> {
+    if index < layout.num_data_dirs as usize {
+        let off = layout.data_dirs_offset + index * 8;
         if off + 8 <= data.len() {
             write_u32_le(data, off, 0)?;
             write_u32_le(data, off + 4, 0)?;
         }
     }
     Ok(())
+}
+
+fn clear_certificate_table(data: &mut [u8], layout: &PeLayout) -> Result<()> {
+    clear_data_dir(data, layout, DD_SECURITY)
 }
 
 fn remove_authenticode(data: &mut Vec<u8>, layout: &PeLayout) -> Result<()> {
@@ -593,12 +616,15 @@ fn remove_authenticode(data: &mut Vec<u8>, layout: &PeLayout) -> Result<()> {
         .max()
         .unwrap_or(0);
 
-    let cert_start = round_up(pe_size as u32, 8) as usize;
+    let cert_start = round_up(pe_size as u32, 8)? as usize;
     if cert_file_offset as usize == cert_start
         && cert_file_offset.saturating_add(cert_size) as usize == data.len()
     {
         data.truncate(pe_size);
     }
+    // Clear DD_SECURITY immediately so any subsequent goblin re-parse does not
+    // follow a stale certificate table offset past EOF or into appended sections.
+    clear_certificate_table(data, layout)?;
     Ok(())
 }
 
@@ -610,12 +636,19 @@ fn update_section_virtual_sizes(
 ) -> Result<()> {
     // Update each section's VirtualSize if we wrote past it
     for (name_bytes, &(_file_off, rva)) in new_names.iter().zip(slots) {
-        let name_len = name_bytes.len() as u32 + 1;
+        let name_len = u32::try_from(name_bytes.len())
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| anyhow::anyhow!("PE DLL name length overflow"))?;
         for entry in &layout.sections {
-            if rva >= entry.table.virtual_address
-                && rva < entry.table.virtual_address + entry.table.size_of_raw_data
-            {
-                let new_end = (rva - entry.table.virtual_address) + name_len;
+            let raw_end = entry
+                .table
+                .virtual_address
+                .saturating_add(entry.table.size_of_raw_data);
+            if rva >= entry.table.virtual_address && rva < raw_end {
+                let new_end = (rva - entry.table.virtual_address)
+                    .checked_add(name_len)
+                    .ok_or_else(|| anyhow::anyhow!("PE section VirtualSize overflow"))?;
                 let current_vs = read_u32_le(data, entry.header_offset + 8)?;
                 if new_end > current_vs {
                     write_u32_le(data, entry.header_offset + 8, new_end)?;
@@ -633,7 +666,7 @@ fn update_section_virtual_sizes(
         if entry.table.characteristics & IMAGE_SCN_CNT_INITIALIZED_DATA != 0 {
             // Use max of SizeOfRawData and aligned VirtualSize
             let vs = read_u32_le(data, entry.header_offset + 8)?;
-            let aligned_vs = round_up(vs, layout.file_alignment);
+            let aligned_vs = round_up(vs, layout.file_alignment)?;
             size_of_init_data = size_of_init_data
                 .checked_add(entry.table.size_of_raw_data.max(aligned_vs))
                 .ok_or_else(|| anyhow::anyhow!("PE SizeOfInitializedData overflow"))?;
@@ -645,10 +678,11 @@ fn update_section_virtual_sizes(
     let mut max_va_end = 0u32;
     for entry in &layout.sections {
         let vs = read_u32_le(data, entry.header_offset + 8)?;
-        let va_end = entry.table.virtual_address.saturating_add(vs);
+        let span = vs.max(entry.table.size_of_raw_data);
+        let va_end = entry.table.virtual_address.saturating_add(span);
         max_va_end = max_va_end.max(va_end);
     }
-    let new_size_of_image = round_up(max_va_end, layout.section_alignment);
+    let new_size_of_image = round_up(max_va_end, layout.section_alignment)?;
     write_u32_le(data, layout.size_of_image_offset, new_size_of_image)?;
 
     Ok(())
@@ -670,7 +704,7 @@ fn add_new_section_with_names(
 
     let section_data_size =
         u32::try_from(section_data.len()).context("PE new section data exceeds u32")?;
-    let section_data_padded = round_up(section_data_size, layout.file_alignment);
+    let section_data_padded = round_up(section_data_size, layout.file_alignment)?;
 
     let new_section_rva = layout
         .section_tables()
@@ -680,7 +714,7 @@ fn add_new_section_with_names(
                 .virtual_address
                 .checked_add(span)
                 .ok_or_else(|| anyhow::anyhow!("PE section virtual address overflow"))?;
-            Ok(acc.max(round_up(end, layout.section_alignment)))
+            Ok(acc.max(round_up(end, layout.section_alignment)?))
         })?;
 
     let section_table_end = layout
@@ -702,7 +736,7 @@ fn add_new_section_with_names(
         if (size_of_headers as usize).saturating_sub(section_table_end) >= SECTION_HEADER_SIZE {
             0u32
         } else {
-            round_up(SECTION_HEADER_SIZE as u32, layout.file_alignment)
+            round_up(SECTION_HEADER_SIZE as u32, layout.file_alignment)?
         };
 
     let pe_data_end =
@@ -731,15 +765,24 @@ fn add_new_section_with_names(
         );
     }
 
+    // Bound import table resides in the header gap immediately after the section
+    // table; writing a new section header (or expanding headers) would overwrite or
+    // invalidate it. Zero the optional DD_BOUND_IMPORT directory entry so the loader
+    // falls back cleanly to the normal import table (matching delvewheel/pefile).
+    clear_data_dir(data, layout, DD_BOUND_IMPORT)?;
+
     if header_space_needed > 0 {
-        // Bound import table resides in the header gap between the section table
-        // and SizeOfHeaders; shifting headers would corrupt it.
-        if let Some((bound_rva, bound_size)) = get_data_dir(data, layout, DD_BOUND_IMPORT)?
-            && bound_rva != 0
-            && bound_size != 0
-        {
+        let new_size_of_headers = size_of_headers
+            .checked_add(header_space_needed)
+            .ok_or_else(|| anyhow::anyhow!("PE SizeOfHeaders overflow"))?;
+        let min_section_va = layout
+            .section_tables()
+            .map(|s| s.virtual_address)
+            .min()
+            .unwrap_or(u32::MAX);
+        if new_size_of_headers > min_section_va {
             bail!(
-                "Cannot expand PE headers to append a new section because the PE contains a Bound Import directory"
+                "Cannot expand PE headers to {new_size_of_headers:#x} because first section starts at VA {min_section_va:#x}"
             );
         }
 
@@ -804,16 +847,17 @@ fn add_new_section_with_names(
             }
         }
 
-        let new_size_of_headers = size_of_headers
-            .checked_add(header_space_needed)
-            .ok_or_else(|| anyhow::anyhow!("PE SizeOfHeaders overflow"))?;
         write_u32_le(data, layout.size_of_headers_offset, new_size_of_headers)?;
     }
 
     // PointerToRawData for the new section accounts for any header expansion
-    let new_section_file_offset = pe_data_end
-        .checked_add(header_space_needed)
-        .ok_or_else(|| anyhow::anyhow!("PE new section file offset overflow"))?;
+    // and must be aligned to FileAlignment.
+    let new_section_file_offset = round_up(
+        pe_data_end
+            .checked_add(header_space_needed)
+            .ok_or_else(|| anyhow::anyhow!("PE new section file offset overflow"))?,
+        layout.file_alignment,
+    )?;
 
     // Build the section header (40 bytes)
     let mut header = [0u8; SECTION_HEADER_SIZE];
@@ -852,7 +896,7 @@ fn add_new_section_with_names(
             .checked_add(section_data_size)
             .ok_or_else(|| anyhow::anyhow!("PE SizeOfImage overflow"))?,
         layout.section_alignment,
-    );
+    )?;
     write_u32_le(data, layout.size_of_image_offset, new_size_of_image)?;
 
     let current_init_data = read_u32_le(data, layout.size_of_init_data_offset)?;
@@ -906,7 +950,7 @@ mod tests {
         let section_table_offset = opt_hdr_offset + opt_hdr_size;
         let num_sections = 1;
         let headers_end = section_table_offset + num_sections * SECTION_HEADER_SIZE;
-        let headers_size = round_up(headers_end as u32, 0x200);
+        let headers_size = round_up(headers_end as u32, 0x200).unwrap();
 
         let section_rva: u32 = 0x1000;
         let section_file_offset = headers_size;
@@ -924,7 +968,7 @@ mod tests {
             current_offset += name.len() + 1;
         }
         let section_virtual_size = current_offset as u32;
-        let section_raw_size = round_up(section_virtual_size + 64, file_alignment);
+        let section_raw_size = round_up(section_virtual_size + 64, file_alignment).unwrap();
 
         let file_size = section_file_offset + section_raw_size;
         let mut data = vec![0u8; file_size as usize];
@@ -947,7 +991,8 @@ mod tests {
         data[opt_hdr_offset + 2] = 14; // MajorLinkerVersion
         data[opt_hdr_offset + 3] = 30; // MinorLinkerVersion
 
-        let size_of_image = round_up(section_rva + section_virtual_size, section_alignment);
+        let size_of_image =
+            round_up(section_rva + section_virtual_size, section_alignment).unwrap();
         write_u32_le(&mut data, opt_hdr_offset + 56, size_of_image).unwrap();
         write_u32_le(&mut data, opt_hdr_offset + 60, headers_size).unwrap();
         write_u32_le(&mut data, opt_hdr_offset + 64, 0).unwrap(); // CheckSum
@@ -1085,7 +1130,7 @@ mod tests {
     fn test_replace_needed_noop_preserves_authenticode() {
         let mut data = make_test_pe(&["kernel32.dll", "foo.dll"]);
         let layout = parse_pe_layout(&data).unwrap();
-        let cert_off = round_up(data.len() as u32, 8);
+        let cert_off = round_up(data.len() as u32, 8).unwrap();
         data.resize(cert_off as usize + 16, 0);
         // Valid WIN_CERTIFICATE header: dwLength=16, wRevision=0x0200, wCertificateType=0x0002
         write_u32_le(&mut data, cert_off as usize, 16).unwrap();
@@ -1135,6 +1180,95 @@ mod tests {
         assert_eq!(
             imports[1].dll_name,
             "foo-very-long-hashed-name-12345678.dll"
+        );
+    }
+
+    fn attach_fake_authenticode(data: &mut Vec<u8>) {
+        let layout = parse_pe_layout(data).unwrap();
+        let cert_off = round_up(data.len() as u32, 8).unwrap();
+        // Use a multi-KB signature so it exceeds a 512-byte dlvwhl section too.
+        let cert_size: u32 = 2048;
+        data.resize(cert_off as usize + cert_size as usize, 0);
+        write_u32_le(data, cert_off as usize, cert_size).unwrap();
+        write_u16_le(data, cert_off as usize + 4, 0x0200).unwrap();
+        write_u16_le(data, cert_off as usize + 6, 0x0002).unwrap();
+        write_u32_le(data, layout.data_dirs_offset + DD_SECURITY * 8, cert_off).unwrap();
+        write_u32_le(
+            data,
+            layout.data_dirs_offset + DD_SECURITY * 8 + 4,
+            cert_size,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn test_replace_needed_signed_pe_with_padding() {
+        let mut data = make_test_pe(&["kernel32.dll", "foo.dll"]);
+        attach_fake_authenticode(&mut data);
+
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        fs::write(tmp.path(), &data).unwrap();
+
+        replace_needed(tmp.path(), &[("foo.dll", "foo-ab12cd34.dll")]).unwrap();
+
+        let patched = fs::read(tmp.path()).unwrap();
+        let layout = parse_pe_layout(&patched).unwrap();
+        let imports = parse_imports(&patched, &layout).unwrap();
+        assert_eq!(imports[1].dll_name, "foo-ab12cd34.dll");
+        assert!(
+            get_data_dir(&patched, &layout, DD_SECURITY)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_replace_needed_signed_pe_appends_new_section() {
+        let mut data = make_test_pe(&["kernel32.dll", "foo.dll"]);
+        let layout = parse_pe_layout(&data).unwrap();
+        let raw_size = layout.sections[0].table.size_of_raw_data;
+        write_u32_le(&mut data, layout.sections[0].header_offset + 8, raw_size).unwrap();
+        // Also populate DD_BOUND_IMPORT to ensure appending a section clears it.
+        write_u32_le(
+            &mut data,
+            layout.data_dirs_offset + DD_BOUND_IMPORT * 8,
+            0x180,
+        )
+        .unwrap();
+        write_u32_le(
+            &mut data,
+            layout.data_dirs_offset + DD_BOUND_IMPORT * 8 + 4,
+            32,
+        )
+        .unwrap();
+        attach_fake_authenticode(&mut data);
+
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        fs::write(tmp.path(), &data).unwrap();
+
+        replace_needed(
+            tmp.path(),
+            &[("foo.dll", "foo-very-long-hashed-name-12345678.dll")],
+        )
+        .unwrap();
+
+        let patched = fs::read(tmp.path()).unwrap();
+        let new_layout = parse_pe_layout(&patched).unwrap();
+        assert_eq!(new_layout.sections.len(), 2);
+        let imports = parse_imports(&patched, &new_layout).unwrap();
+        assert_eq!(
+            imports[1].dll_name,
+            "foo-very-long-hashed-name-12345678.dll"
+        );
+        assert!(
+            get_data_dir(&patched, &new_layout, DD_SECURITY)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            get_data_dir(&patched, &new_layout, DD_BOUND_IMPORT)
+                .unwrap()
+                .is_none()
         );
     }
 }

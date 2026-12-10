@@ -160,9 +160,13 @@ fn generate_script_shim(binary_path: &str, libs_dir_name: &str) -> String {
          \x20   libs_dir = os.path.join(platlib, {libs_dir_lit})\n\
          \x20   if sys.platform == \"win32\":\n\
          \x20       if os.path.isdir(libs_dir):\n\
-         \x20           os.add_dll_directory(libs_dir)\n\
          \x20           os.environ[\"PATH\"] = libs_dir + os.pathsep + os.environ.get(\"PATH\", \"\")\n\
-         \x20       sys.exit(subprocess.call([exe] + sys.argv[1:]))\n\
+         \x20       proc = subprocess.Popen([exe] + sys.argv[1:])\n\
+         \x20       while True:\n\
+         \x20           try:\n\
+         \x20               sys.exit(proc.wait())\n\
+         \x20           except KeyboardInterrupt:\n\
+         \x20               pass\n\
          \x20   os.execv(exe, [exe] + sys.argv[1:])\n"
     )
 }

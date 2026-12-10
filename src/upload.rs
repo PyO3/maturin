@@ -24,7 +24,7 @@ use thiserror::Error;
 use tracing::debug;
 
 /// An account with a registry, possibly incomplete
-#[derive(Debug, clap::Parser)]
+#[derive(clap::Parser)]
 pub struct PublishOpt {
     /// The repository (package index) to upload the package to. Should be a section in the config file.
     ///
@@ -58,6 +58,19 @@ pub struct PublishOpt {
     /// Can also be set via MATURIN_NON_INTERACTIVE environment variable.
     #[arg(long, env = "MATURIN_NON_INTERACTIVE")]
     non_interactive: bool,
+}
+
+impl std::fmt::Debug for PublishOpt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PublishOpt")
+            .field("repository", &self.repository)
+            .field("repository_url", &self.repository_url)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("skip_existing", &self.skip_existing)
+            .field("non_interactive", &self.non_interactive)
+            .finish()
+    }
 }
 
 impl PublishOpt {
@@ -267,17 +280,16 @@ fn resolve_pypi_cred_with_env(
     // if it equals it, the source makes no difference, so treat it as the environment.
     let from_command_line =
         |value: &Option<String>, key: &str| value.is_some() && env_var(key) != *value;
+    let has_cli_override = from_command_line(&opt.username, "MATURIN_USERNAME")
+        || from_command_line(&opt.password, "MATURIN_PASSWORD");
 
-    // 1. Command-line arguments override all environment variables
-    if from_command_line(&opt.username, "MATURIN_USERNAME")
-        && from_command_line(&opt.password, "MATURIN_PASSWORD")
-        && let (Some(username), Some(password)) = (opt.username.clone(), opt.password.clone())
-    {
-        return Ok((username, password, CredentialSource::Cli));
-    }
-
-    // 2. Non-empty API token from environment variable
-    if let Some(token) = env_var("MATURIN_PYPI_TOKEN").filter(|token| !token.is_empty()) {
+    // 1. Command-line arguments override all environment variables (including MATURIN_PYPI_TOKEN)
+    if has_cli_override {
+        if let (Some(username), Some(password)) = (opt.username.clone(), opt.password.clone()) {
+            return Ok((username, password, CredentialSource::Cli));
+        }
+    } else if let Some(token) = env_var("MATURIN_PYPI_TOKEN").filter(|token| !token.is_empty()) {
+        // 2. Non-empty API token from environment variable
         return Ok(("__token__".to_string(), token, CredentialSource::EnvToken));
     }
 
@@ -357,10 +369,7 @@ fn build_oidc_endpoint(registry_url: &url::Url, oidc_subpath: &str) -> url::Url 
     endpoint.set_query(None);
     endpoint.set_fragment(None);
     let path = endpoint.path().trim_end_matches('/');
-    let base_path = path
-        .strip_suffix("/legacy")
-        .or_else(|| (path == "/legacy").then_some(""))
-        .unwrap_or(path);
+    let base_path = path.strip_suffix("/legacy").unwrap_or(path);
     let joined = if base_path.is_empty() {
         format!("/{oidc_subpath}")
     } else {
@@ -543,6 +552,10 @@ fn tls_config() -> Result<ureq::tls::TlsConfig, UploadError> {
 }
 
 fn http_agent(timeout: Option<Duration>) -> Result<ureq::Agent, UploadError> {
+    #[cfg_attr(
+        not(any(feature = "rustls", feature = "native-tls")),
+        allow(unused_mut)
+    )]
     let mut builder = ureq::Agent::config_builder()
         .proxy(ureq::Proxy::try_from_env())
         .http_status_as_error(false)
@@ -937,5 +950,28 @@ mod tests {
         let (user, _, source) = resolve_with_env(&opt, &env);
         assert_eq!(user, "env_user");
         assert_eq!(source, CredentialSource::Cli);
+    }
+
+    #[test]
+    fn cli_password_overrides_env_token_even_when_username_matches_env() {
+        let opt = opt_with_credentials("__token__", "cli-new-token");
+        let env = [
+            ("MATURIN_USERNAME", "__token__"),
+            ("MATURIN_PYPI_TOKEN", "old-env-token"),
+        ];
+        let (user, pass, source) = resolve_with_env(&opt, &env);
+        assert_eq!(
+            (user.as_str(), pass.as_str()),
+            ("__token__", "cli-new-token")
+        );
+        assert_eq!(source, CredentialSource::Cli);
+    }
+
+    #[test]
+    fn publish_opt_debug_redacts_password() {
+        let opt = opt_with_credentials("alice", "top-secret-password");
+        let debug_str = format!("{opt:?}");
+        assert!(!debug_str.contains("top-secret-password"));
+        assert!(debug_str.contains("[REDACTED]"));
     }
 }

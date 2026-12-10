@@ -31,7 +31,7 @@ const SDIST_DETERMINISTIC_TIMESTAMP: u64 = 1153704088;
 
 /// Creates a .tar.gz archive containing the source distribution
 pub struct SDistWriter {
-    tar: tar::Builder<GzEncoder<BufWriter<File>>>,
+    tar: tar::Builder<GzEncoder<BufWriter<tempfile::NamedTempFile>>>,
     path: PathBuf,
     mtime: u64,
     pax_header_index: u64,
@@ -87,17 +87,17 @@ impl SDistWriter {
     ) -> Result<Self, io::Error> {
         let out_dir = out_dir.as_ref();
         fs::create_dir_all(out_dir)?;
-        let path = out_dir
-            .normalize()?
-            .join(format!(
-                "{}-{}.tar.gz",
-                metadata24.get_distribution_escaped(),
-                metadata24.get_version_escaped()
-            ))
-            .into_path_buf();
+        let out_dir_norm = out_dir.normalize()?.into_path_buf();
+        let path = out_dir_norm.join(format!(
+            "{}-{}.tar.gz",
+            metadata24.get_distribution_escaped(),
+            metadata24.get_version_escaped()
+        ));
 
-        let file = File::create(&path)?;
-        let enc = GzEncoder::new(BufWriter::new(file), Compression::default());
+        // Stream into a temporary file in the same directory and persist atomically in
+        // `finish()` so an error never leaves a truncated/corrupt archive behind.
+        let temp_file = tempfile::NamedTempFile::new_in(&out_dir_norm)?;
+        let enc = GzEncoder::new(BufWriter::new(temp_file), Compression::default());
         let mut tar = tar::Builder::new(enc);
         tar.mode(tar::HeaderMode::Deterministic);
 
@@ -189,6 +189,10 @@ impl SDistWriter {
         let gz = self.tar.into_inner()?;
         let mut buf_writer = gz.finish()?;
         buf_writer.flush()?;
+        let temp_file = buf_writer
+            .into_inner()
+            .map_err(io::IntoInnerError::into_error)?;
+        temp_file.persist(&self.path).map_err(|err| err.error)?;
         Ok(self.path)
     }
 }

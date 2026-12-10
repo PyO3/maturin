@@ -1,17 +1,30 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 import sysconfig
 from pathlib import Path
 
+from . import _find_maturin_script_in_distribution
+
 
 def get_maturin_path() -> Path | None:
     exe_name = "maturin.exe" if sys.platform == "win32" else "maturin"
+
+    # Prefer the script installed by this package's own distribution, then PATH,
+    # and only then sysconfig scripts directories (pip's isolated build env exposes
+    # build requirements via PATH while sysconfig points at the outer environment).
+    from_dist = _find_maturin_script_in_distribution(exe_name)
+    if from_dist:
+        return Path(from_dist)
+
+    on_path = shutil.which("maturin")
+    if on_path:
+        return Path(on_path)
+
     seen: set[str] = set()
     candidate_dirs: list[str] = []
-
-    # Check the active scheme's scripts directory first, then fall back to all schemes.
     active_scripts = sysconfig.get_path("scripts")
     if active_scripts:
         candidate_dirs.append(active_scripts)

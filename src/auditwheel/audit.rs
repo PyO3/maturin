@@ -37,17 +37,18 @@ impl fmt::Display for AuditWheelMode {
 pub fn get_sysroot_path(target: &Target) -> Result<PathBuf> {
     use std::process::{Command, Stdio};
 
-    if let Some(sysroot) = std::env::var_os("TARGET_SYSROOT") {
+    if let Some(sysroot) = std::env::var_os("TARGET_SYSROOT").filter(|v| !v.is_empty()) {
         return Ok(PathBuf::from(sysroot));
-    }
-    if (target.is_macos() || target.is_ios())
-        && let Some(sdkroot) = std::env::var_os("SDKROOT")
-    {
-        return Ok(PathBuf::from(sdkroot));
     }
 
     let host_triple = target.host_triple();
     let target_triple = target.target_triple();
+    if host_triple != target_triple
+        && (target.is_macos() || target.is_ios())
+        && let Some(sdkroot) = std::env::var_os("SDKROOT").filter(|v| !v.is_empty())
+    {
+        return Ok(PathBuf::from(sdkroot));
+    }
     if host_triple != target_triple {
         let mut build = cc::Build::new();
         build

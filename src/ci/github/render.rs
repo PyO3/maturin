@@ -226,7 +226,7 @@ fn emit_platform_job(
         );
     }
 
-    emit_upload_wheels_step(&mut y, platform);
+    emit_upload_wheels_step(&mut y, platform, has_duplicate_targets(targets));
 
     if context.resolved.pytest {
         let chdir = pytest_chdir_prefix(context.cli);
@@ -240,10 +240,26 @@ fn emit_platform_job(
     }
 }
 
+fn has_duplicate_targets(targets: &[ResolvedTarget]) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    targets.iter().any(|t| !seen.insert(t.target.as_str()))
+}
+
 fn emit_target_matrix(y: &mut Yaml, targets: &[ResolvedTarget]) {
     if targets.is_empty() {
         return;
     }
+
+    let duplicate_targets = has_duplicate_targets(targets);
+    let mut target_totals: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::new();
+    if duplicate_targets {
+        for target in targets {
+            *target_totals.entry(target.target.as_str()).or_insert(0) += 1;
+        }
+    }
+    let mut target_indices: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::new();
 
     y.line("strategy:")
         .indent()
@@ -254,6 +270,20 @@ fn emit_target_matrix(y: &mut Yaml, targets: &[ResolvedTarget]) {
     for target in targets {
         y.list_field("runner", &target.runner).indent();
         y.field("target", &target.target);
+        if duplicate_targets {
+            let total = target_totals
+                .get(target.target.as_str())
+                .copied()
+                .unwrap_or(1);
+            let artifact_name = if total > 1 {
+                let idx = target_indices.entry(target.target.as_str()).or_insert(0);
+                *idx += 1;
+                format!("{}-{idx}", target.target)
+            } else {
+                target.target.clone()
+            };
+            y.field("artifact_name", &artifact_name);
+        }
         if let Some(python_arch) = &target.python_arch {
             y.field("python_arch", python_arch);
         }
@@ -444,8 +474,13 @@ fn pytest_chdir_prefix(cli: &GenerateCI) -> String {
         .unwrap_or_default()
 }
 
-fn emit_upload_wheels_step(y: &mut Yaml, platform: Platform) {
-    let artifact_name = format!("wheels-{platform}-{}", gha_expr("matrix.platform.target"));
+fn emit_upload_wheels_step(y: &mut Yaml, platform: Platform, duplicate_targets: bool) {
+    let suffix_expr = if duplicate_targets {
+        "matrix.platform.artifact_name"
+    } else {
+        "matrix.platform.target"
+    };
+    let artifact_name = format!("wheels-{platform}-{}", gha_expr(suffix_expr));
 
     y.line("- name: Upload wheels")
         .indent()
@@ -475,7 +510,7 @@ fn emit_sdist_job(conf: &mut String, cli: &GenerateCI) {
         .line("with:")
         .indent()
         .line("command: sdist")
-        .line(format!("args: --out dist{manifest_args}"))
+        .field("args", &format!("--out dist{manifest_args}"))
         .dedent_by(2)
         .line("- name: Upload sdist")
         .indent()
@@ -712,7 +747,9 @@ fn emit_musllinux_pytest(y: &mut Yaml, project_name: &str, chdir: &str) {
         "  pip install {project_name} --no-index --no-deps --find-links dist --force-reinstall"
     ));
     y.line(format!("  pip install {project_name} pytest"));
-    y.line(format!("  {chdir}pytest"));
+    // Escape any single quotes in `chdir` for the outer `sh -c '...'` string.
+    let chdir_in_sh_c = chdir.replace('\'', "'\\''");
+    y.line(format!("  {chdir_in_sh_c}pytest"));
     y.line("'")
         .dedent_by(2)
         .line("- name: pytest")
@@ -812,7 +849,7 @@ fn emit_build_step(
     y.line(format!("target: {}", gha_expr(MATRIX_TARGET)));
     y.field(
         "args",
-        &format!("--release --out dist{maturin_args}{extra_args_suffix}{extra_suffix}"),
+        &format!("--release --out dist{maturin_args}{extra_suffix}{extra_args_suffix}"),
     );
     y.line(format!(
         "sccache: {}",

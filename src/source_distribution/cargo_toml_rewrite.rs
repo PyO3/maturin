@@ -45,18 +45,36 @@ pub(super) fn rewrite_cargo_toml(
         } else {
             // Build a set of normalized relative directory paths (from this workspace
             // manifest's directory) for all known path dependencies in this workspace.
+            // Use `relative_path` so out-of-tree workspace members (e.g. `../sibling`)
+            // and symlink-mismatched paths are matched accurately.
             let manifest_dir = manifest_path.parent().unwrap_or_else(|| Path::new(""));
             let norm_manifest_dir = normalize_path(manifest_dir);
+            let canon_manifest_dir = dunce::canonicalize(manifest_dir).ok();
             let relative_dep_dirs: HashSet<String> = known_path_deps
                 .values()
                 .filter_map(|path_dep| {
-                    let norm_dep_manifest = normalize_path(&path_dep.manifest_path);
-                    let manifest_rel = norm_dep_manifest
-                        .strip_prefix(&norm_manifest_dir)
-                        .or_else(|_| path_dep.manifest_path.strip_prefix(manifest_dir))
-                        .ok()?;
-                    // Strip the trailing `Cargo.toml` to get the directory
-                    manifest_rel.parent().and_then(|p| p.to_slash()).map(|s| {
+                    let dep_workspace_matches = normalize_path(&path_dep.workspace_root)
+                        == norm_manifest_dir
+                        || canon_manifest_dir.as_ref().is_some_and(|cm| {
+                            dunce::canonicalize(&path_dep.workspace_root)
+                                .map(|cw| cw == *cm)
+                                .unwrap_or(false)
+                        });
+                    if !dep_workspace_matches {
+                        return None;
+                    }
+                    let dep_dir = path_dep.manifest_path.parent()?;
+                    let rel =
+                        if let Ok(r) = normalize_path(dep_dir).strip_prefix(&norm_manifest_dir) {
+                            r.to_path_buf()
+                        } else if let (Some(cm), Ok(cd)) =
+                            (canon_manifest_dir.as_ref(), dunce::canonicalize(dep_dir))
+                        {
+                            relative_path(cm, &cd)
+                        } else {
+                            relative_path(&norm_manifest_dir, dep_dir)
+                        };
+                    rel.to_slash().map(|s| {
                         if s.is_empty() {
                             ".".into()
                         } else {
@@ -623,6 +641,7 @@ fn merge_registry_workspace_dependency(
         table.remove("optional");
     }
     if !dep.default_features {
+        table.remove("default_features");
         table.insert("default-features", toml_edit::value(false));
     } else {
         table.remove("default-features");

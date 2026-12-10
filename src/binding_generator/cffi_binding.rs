@@ -71,8 +71,14 @@ impl<'a> BindingGenerator for CffiBindingGenerator<'a> {
             }),
         );
 
+        let manifest_dir = context.project.manifest_path.parent().with_context(|| {
+            format!(
+                "Cargo.toml path `{}` has no parent directory",
+                context.project.manifest_path.display()
+            )
+        })?;
         let declarations = generate_cffi_declarations(
-            context.project.manifest_path.parent().unwrap(),
+            manifest_dir,
             &context.project.target_dir,
             &self.interpreter.executable,
             &self.tempdir,

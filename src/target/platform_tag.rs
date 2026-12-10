@@ -285,21 +285,37 @@ fn python_macosx_target_version(version: (u16, u16)) -> (u16, u16) {
 /// the cargo build, so it has `pub(crate)` visibility.
 pub(crate) fn rustc_macosx_target_version(target: &str) -> (u16, u16) {
     use std::collections::HashMap;
+    use std::ffi::OsString;
     use std::process::{Command, Stdio};
     use std::sync::{Mutex, OnceLock};
     use target_lexicon::OperatingSystem;
 
-    static CACHE: OnceLock<Mutex<HashMap<String, (u16, u16)>>> = OnceLock::new();
+    type CacheKey = (String, Option<OsString>, Option<OsString>, Option<OsString>);
+    static CACHE: OnceLock<Mutex<HashMap<CacheKey, (u16, u16)>>> = OnceLock::new();
+    let rustc_env = env::var_os("RUSTC").filter(|v| !v.is_empty());
+    let key = (
+        target.to_string(),
+        rustc_env.clone(),
+        env::var_os("RUSTUP_TOOLCHAIN"),
+        env::var_os("PATH"),
+    );
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock()
-        && let Some(&cached) = guard.get(target)
+        && let Some(&cached) = guard.get(&key)
     {
         return cached;
     }
 
-    let resolved = (|| -> (u16, u16) {
+    let rustc_bin = rustc_env.unwrap_or_else(|| OsString::from("rustc"));
+    let fallback_version = if target == "aarch64-apple-darwin" {
+        (11, 0)
+    } else {
+        (10, 7)
+    };
+
+    let probed = (|| -> Option<(u16, u16)> {
         // On rustc 1.71.0+ we can use `rustc --print deployment-target`
-        if let Ok(output) = Command::new("rustc")
+        if let Ok(output) = Command::new(&rustc_bin)
             .stderr(Stdio::piped())
             .stdout(Stdio::piped())
             .env_remove("MACOSX_DEPLOYMENT_TARGET")
@@ -314,55 +330,41 @@ pub(crate) fn rustc_macosx_target_version(target: &str) -> (u16, u16) {
                 .and_then(|v| v.trim().split_once('.'))
             && let (Ok(major), Ok(minor)) = (major.parse::<u16>(), minor.parse::<u16>())
         {
-            return (major, minor);
+            return Some((major, minor));
         }
 
-        let fallback_version = if target == "aarch64-apple-darwin" {
-            (11, 0)
-        } else {
-            (10, 7)
-        };
-
-        let rustc_target_version = || -> Result<(u16, u16)> {
-            let cmd = Command::new("rustc")
-                .arg("-Z")
-                .arg("unstable-options")
-                .arg("--print")
-                .arg("target-spec-json")
-                .arg("--target")
-                .arg(target)
-                .env("RUSTC_BOOTSTRAP", "1")
-                .env_remove("MACOSX_DEPLOYMENT_TARGET")
-                .output()
-                .context("Failed to run rustc to get the target spec")?;
-            let stdout =
-                String::from_utf8(cmd.stdout).context("rustc output is not valid utf-8")?;
-            let spec: serde_json::Value =
-                serde_json::from_str(&stdout).context("rustc output is not valid json")?;
-            let llvm_target = spec
-                .as_object()
-                .context("rustc output is not a json object")?
-                .get("llvm-target")
-                .context("rustc output does not contain llvm-target")?
-                .as_str()
-                .context("llvm-target is not a string")?;
-            let triple = llvm_target.parse::<target_lexicon::Triple>();
-            let (major, minor) = match triple.map(|t| t.operating_system) {
-                Ok(
-                    OperatingSystem::MacOSX(Some(deployment_target))
-                    | OperatingSystem::Darwin(Some(deployment_target)),
-                ) => (deployment_target.major, u16::from(deployment_target.minor)),
-                _ => fallback_version,
-            };
-            Ok((major, minor))
-        };
-        rustc_target_version().unwrap_or(fallback_version)
+        let cmd = Command::new(&rustc_bin)
+            .arg("-Z")
+            .arg("unstable-options")
+            .arg("--print")
+            .arg("target-spec-json")
+            .arg("--target")
+            .arg(target)
+            .env("RUSTC_BOOTSTRAP", "1")
+            .env_remove("MACOSX_DEPLOYMENT_TARGET")
+            .output()
+            .ok()?;
+        let stdout = String::from_utf8(cmd.stdout).ok()?;
+        let spec: serde_json::Value = serde_json::from_str(&stdout).ok()?;
+        let llvm_target = spec.as_object()?.get("llvm-target")?.as_str()?;
+        let triple = llvm_target.parse::<target_lexicon::Triple>().ok()?;
+        match triple.operating_system {
+            OperatingSystem::MacOSX(Some(deployment_target))
+            | OperatingSystem::Darwin(Some(deployment_target)) => {
+                Some((deployment_target.major, u16::from(deployment_target.minor)))
+            }
+            _ => None,
+        }
     })();
 
-    if let Ok(mut guard) = cache.lock() {
-        guard.insert(target.to_string(), resolved);
+    if let Some(resolved) = probed {
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(key, resolved);
+        }
+        resolved
+    } else {
+        fallback_version
     }
-    resolved
 }
 
 /// Resolve the platform tag for `wasm32-unknown-emscripten`.

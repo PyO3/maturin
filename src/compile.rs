@@ -276,15 +276,23 @@ fn compile_universal2(
                 anyhow!("Cargo didn't build a x86_64 bin.")
             }
         })?;
-        // Create an universal dylib without clobbering either thin binary,
-        // working identically across Unix and Windows path separators.
-        let mut output_path: PathBuf = aarch64_artifact
+        // Create a universal2 dylib without clobbering either thin binary.
+        // Only strip `aarch64-apple-darwin` within `target_dir` so an ancestor
+        // directory sharing that name is never stripped.
+        let mut output_path = aarch64_artifact
             .path
-            .components()
-            .filter(
-                |c| !matches!(c, std::path::Component::Normal(s) if *s == "aarch64-apple-darwin"),
-            )
-            .collect();
+            .strip_prefix(&context.project.target_dir)
+            .ok()
+            .and_then(|rel| {
+                let mut comps = rel.components();
+                match comps.next() {
+                    Some(std::path::Component::Normal(s)) if s == "aarch64-apple-darwin" => {
+                        Some(context.project.target_dir.join(comps.as_path()))
+                    }
+                    _ => None,
+                }
+            })
+            .unwrap_or_else(|| aarch64_artifact.path.clone());
         if output_path == aarch64_artifact.path {
             let file_name = aarch64_artifact
                 .path
@@ -1148,15 +1156,9 @@ fn compile_target(
     let mut out_dirs: HashMap<String, PathBuf> = HashMap::new();
 
     let remap_cross_path = |filename: cargo_metadata::camino::Utf8PathBuf| -> PathBuf {
-        if using_cross && let Some(rel) = filename.as_str().strip_prefix("/target") {
+        if using_cross && let Ok(rel) = Path::new(filename.as_str()).strip_prefix("/target") {
             // Convert cross target path in docker back to path on host
-            let rel = rel.trim_start_matches('/');
-            context
-                .project
-                .cargo_metadata
-                .target_directory
-                .join(rel)
-                .into_std_path_buf()
+            context.project.target_dir.join(rel)
         } else {
             filename.into()
         }

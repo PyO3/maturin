@@ -355,7 +355,7 @@ impl InterpreterConfig {
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
-            let (key, value) = line
+            let (key, value) = trimmed
                 .split_once('=')
                 .with_context(|| format!("expected key=value pair on line {}", i + 1))?;
             match key {

@@ -542,3 +542,64 @@ fn test_generate_emscripten_pytest_uses_hidden_emsdk_cache() {
     assert!(!conf.contains("actions-cache-folder: emsdk-cache\n"));
     assert!(conf.contains("python -m pytest\n"));
 }
+
+#[test]
+fn test_generate_github_duplicate_arch_disambiguates_artifact_names() {
+    let mut first = target("x86_64");
+    first.overrides.manylinux = Some("2_17".to_string());
+    let mut second = target("x86_64");
+    second.overrides.manylinux = Some("2_28".to_string());
+
+    let github_config = GitHubCIConfig {
+        linux: Some(PlatformCIConfig {
+            target: Some(vec![first, second]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let conf = render_with_config(
+        &GenerateCI::default(),
+        Some(&github_config),
+        &pyo3_bridge(None),
+        false,
+    );
+    assert!(conf.contains("artifact_name: x86_64-1"));
+    assert!(conf.contains("artifact_name: x86_64-2"));
+    assert!(conf.contains("name: wheels-linux-${{ matrix.platform.artifact_name }}"));
+}
+
+#[test]
+fn test_generate_github_quotes_numeric_toolchain_and_escapes_musllinux_chdir() {
+    let github_config = GitHubCIConfig {
+        musllinux: Some(PlatformCIConfig {
+            overrides: CIConfigOverrides {
+                rust_toolchain: Some("1.80".to_string()),
+                args: Some("-- -C target-cpu=native".to_string()),
+                ..Default::default()
+            },
+            targets: Some(vec!["x86_64".to_string()]),
+            ..Default::default()
+        }),
+        pytest: Some(true),
+        ..Default::default()
+    };
+    let cli = GenerateCI {
+        manifest_path: Some(std::path::PathBuf::from("my project/Cargo.toml")),
+        ..Default::default()
+    };
+    let abi3_bridge = pyo3_bridge(Some(StableAbi::from_abi3_version(3, 9)));
+    let conf = render_with_config(&cli, Some(&github_config), &abi3_bridge, false);
+    assert!(
+        conf.contains("rust-toolchain: '1.80'"),
+        "numeric rust-toolchain must be quoted:\n{conf}"
+    );
+    assert!(
+        conf.contains("cd '\\''my project'\\'' && pytest"),
+        "musllinux sh -c must escape inner single quotes:\n{conf}"
+    );
+    assert!(
+        conf.contains("args: --release --out dist --manifest-path my project/Cargo.toml -i python3.14t -- -C target-cpu=native"),
+        "free-threaded -i flag must precede user extra_args with --:\n{conf}"
+    );
+}

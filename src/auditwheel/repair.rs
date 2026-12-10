@@ -282,15 +282,29 @@ pub fn prepare_grafted_libs(
                     existing.needed.push(needed.clone());
                 }
             }
+            for rpath in &lib.rpath {
+                if !existing.rpath.contains(rpath) {
+                    existing.rpath.push(rpath.clone());
+                }
+            }
             continue;
         }
 
         let new_name = hashed_lib_name(&lib.name, &source_path)?;
+        let new_name_key = if new_name
+            .rsplit('.')
+            .next()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
+        {
+            new_name.to_ascii_lowercase()
+        } else {
+            new_name.clone()
+        };
 
         // Identical-content libraries at different paths share the same hashed `new_name`.
         // Merge into the existing GraftedLib rather than overwriting `dest_path` and
         // emitting duplicate entries into the wheel.
-        if let Some(&idx) = new_name_to_idx.get(&new_name) {
+        if let Some(&idx) = new_name_to_idx.get(&new_name_key) {
             let existing: &mut GraftedLib = &mut grafted[idx];
             if lib.name != existing.original_name && !existing.aliases.contains(&lib.name) {
                 existing.aliases.push(lib.name.clone());
@@ -298,6 +312,11 @@ pub fn prepare_grafted_libs(
             for needed in &lib.needed {
                 if !existing.needed.contains(needed) {
                     existing.needed.push(needed.clone());
+                }
+            }
+            for rpath in &lib.rpath {
+                if !existing.rpath.contains(rpath) {
+                    existing.rpath.push(rpath.clone());
                 }
             }
             if let Some(reqs) = arch_requirements.and_then(|reqs| reqs.get(&source_path)) {
@@ -318,7 +337,7 @@ pub fn prepare_grafted_libs(
 
         let idx = grafted.len();
         realpath_to_idx.insert(source_path.clone(), idx);
-        new_name_to_idx.insert(new_name.clone(), idx);
+        new_name_to_idx.insert(new_name_key, idx);
         libs_copied.insert(source_path.clone());
 
         // Get required architectures for this library (universal2 only).

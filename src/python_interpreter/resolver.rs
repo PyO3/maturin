@@ -767,10 +767,11 @@ impl<'a> InterpreterResolver<'a> {
 
     /// Find a host Python interpreter for cross-compilation.
     fn find_host_python(&self) -> Result<PythonInterpreter> {
+        let host_target = Target::from_target_triple(None)?;
         let interpreters = if !self.user_interpreters.is_empty() {
-            super::discovery::check_executables(self.user_interpreters, self.target, self.bridge)?
+            super::discovery::check_executables(self.user_interpreters, &host_target, self.bridge)?
         } else {
-            super::discovery::find_all(self.target, self.bridge, self.requires_python)
+            super::discovery::find_all(&host_target, self.bridge, self.requires_python)
                 .context("Finding python interpreters failed")?
         };
 
@@ -866,7 +867,10 @@ impl<'a> InterpreterResolver<'a> {
             .get("EXT_SUFFIX")
             .context("sysconfig didn't define an `EXT_SUFFIX` ಠ_ಠ")?;
         let soabi = data.get("SOABI");
-        let soabi_platform = data.get("SOABI_PLATFORM").cloned();
+        let soabi_platform = data
+            .get("SOABI_PLATFORM")
+            .filter(|s| !s.is_empty())
+            .cloned();
         let interpreter_kind = soabi
             .and_then(|tag| {
                 if tag.starts_with("pypy") {

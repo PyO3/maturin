@@ -299,13 +299,24 @@ fn redact_sensitive_args(args: impl IntoIterator<Item = String>) -> Vec<String> 
             redact_next = false;
             continue;
         }
-        if arg == "--password" || arg == "-p" {
+        if arg == "--password" {
             redacted.push(arg);
             redact_next = true;
         } else if arg.starts_with("--password=") {
             redacted.push("--password=[REDACTED]".to_string());
-        } else if arg.starts_with("-p") && arg.len() > 2 {
-            redacted.push("-p[REDACTED]".to_string());
+        } else if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+            let flags = &arg[1..];
+            if let Some(p_idx) = flags.find('p') {
+                let prefix = &arg[..1 + p_idx + 1];
+                if p_idx + 1 == flags.len() {
+                    redacted.push(arg);
+                    redact_next = true;
+                } else {
+                    redacted.push(format!("{prefix}[REDACTED]"));
+                }
+            } else {
+                redacted.push(arg);
+            }
         } else {
             redacted.push(arg);
         }
@@ -326,7 +337,11 @@ fn setup_panic_hook() {
         eprintln!();
         eprintln!("Platform: {} {}", env::consts::OS, env::consts::ARCH);
         eprintln!("Version: {}", env!("CARGO_PKG_VERSION"));
-        eprintln!("Args: {}", redact_sensitive_args(env::args()).join(" "));
+        eprintln!(
+            "Args: {}",
+            redact_sensitive_args(env::args_os().map(|a| a.to_string_lossy().into_owned()))
+                .join(" ")
+        );
         eprintln!();
         default_hook(panic_info);
         // Rust set exit code to 101 when the process panicked,
@@ -396,6 +411,9 @@ mod tests {
             "secret2".into(),
             "--password=secret3".into(),
             "-psecret4".into(),
+            "-vp".into(),
+            "secret5".into(),
+            "-vvpsecret6".into(),
         ];
         let redacted = redact_sensitive_args(args);
         assert_eq!(
@@ -411,6 +429,9 @@ mod tests {
                 "[REDACTED]",
                 "--password=[REDACTED]",
                 "-p[REDACTED]",
+                "-vp",
+                "[REDACTED]",
+                "-vvp[REDACTED]",
             ]
         );
     }

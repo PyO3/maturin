@@ -29,20 +29,64 @@ def _is_truthy_env(name: str) -> bool:
     return value not in {"", "0", "false", "no", "off"}
 
 
+def _split_windows_args(value: str) -> list[str]:
+    """Tokenize Windows CLI arguments while supporting mid-token quoting (e.g. `--flag="a b"`)."""
+    args: list[str] = []
+    current: list[str] = []
+    in_token = False
+    quote: str | None = None
+    i = 0
+    n = len(value)
+    while i < n:
+        ch = value[i]
+        if quote is None:
+            if ch.isspace():
+                if in_token:
+                    args.append("".join(current))
+                    current = []
+                    in_token = False
+                i += 1
+                continue
+            if ch in ('"', "'"):
+                quote = ch
+                in_token = True
+                i += 1
+                continue
+        elif ch == quote:
+            quote = None
+            i += 1
+            continue
+        if ch == "\\":
+            bs = 0
+            while i < n and value[i] == "\\":
+                bs += 1
+                i += 1
+            if i < n and value[i] == '"' and (quote is None or quote == '"'):
+                current.append("\\" * (bs // 2))
+                if bs % 2 == 1:
+                    current.append('"')
+                    in_token = True
+                    i += 1
+            else:
+                current.append("\\" * bs)
+                in_token = True
+            continue
+        current.append(ch)
+        in_token = True
+        i += 1
+    if quote is not None:
+        raise ValueError("No closing quotation")
+    if in_token:
+        args.append("".join(current))
+    return args
+
+
 def _split_args(value: str) -> list[str]:
     if not value:
         return []
-    posix = os.name != "nt"
-    parts = shlex.split(value, posix=posix)
-    if not posix:
-        unquoted: list[str] = []
-        for part in parts:
-            if len(part) >= 2 and part[0] == part[-1] and part[0] in ('"', "'"):
-                unquoted.append(part[1:-1])
-            else:
-                unquoted.append(part)
-        return unquoted
-    return parts
+    if os.name == "nt":
+        return _split_windows_args(value)
+    return shlex.split(value, posix=True)
 
 
 def _find_maturin_script_in_distribution(exe_name: str) -> str | None:
@@ -56,7 +100,9 @@ def _find_maturin_script_in_distribution(exe_name: str) -> str | None:
     except metadata.PackageNotFoundError:
         return None
     # Only trust the distribution that actually provides this module.
-    if os.path.realpath(str(dist.locate_file("maturin/__init__.py"))) != os.path.realpath(__file__):
+    if os.path.normcase(os.path.realpath(str(dist.locate_file("maturin/__init__.py")))) != os.path.normcase(
+        os.path.realpath(__file__)
+    ):
         return None
     for file in dist.files or []:
         if file.name == exe_name and file.parent.name in ("bin", "Scripts"):
@@ -139,6 +185,8 @@ def _additional_pep517_args() -> list[str]:
 def _has_interpreter_arg(args: list[str]) -> bool:
     """Return True if `args` already contains an interpreter selection flag."""
     for arg in args:
+        if arg == "--":
+            break
         if (
             arg in ("--interpreter", "-i", "--find-interpreter")
             or arg.startswith("--interpreter=")
@@ -151,6 +199,8 @@ def _has_interpreter_arg(args: list[str]) -> bool:
 def _has_compatibility_arg(args: list[str]) -> bool:
     """Return True if `args` already contains a `--compatibility` / `--manylinux` flag."""
     for arg in args:
+        if arg == "--":
+            break
         if arg in ("--compatibility", "--manylinux") or arg.startswith(("--compatibility=", "--manylinux=")):
             return True
     return False
@@ -159,6 +209,8 @@ def _has_compatibility_arg(args: list[str]) -> bool:
 def _has_out_arg(args: list[str]) -> bool:
     """Return True if `args` already contains an `--out` / `-o` flag."""
     for arg in args:
+        if arg == "--":
+            break
         if arg in ("--out", "-o") or arg.startswith("--out=") or (arg.startswith("-o") and len(arg) > 2):
             return True
     return False
@@ -170,6 +222,8 @@ def _extract_manifest_path_args(args: list[str]) -> list[str]:
     idx = 0
     while idx < len(args):
         arg = args[idx]
+        if arg == "--":
+            break
         if arg in ("--manifest-path", "-m"):
             if idx + 1 < len(args):
                 extracted.extend(["--manifest-path", args[idx + 1]])
@@ -254,7 +308,7 @@ def _build_wheel(
     wheel_path = _run_maturin(command, env)
     filename = os.path.basename(wheel_path)
     dest_path = os.path.join(wheel_directory, filename)
-    if os.path.abspath(wheel_path) != os.path.abspath(dest_path):
+    if not (os.path.exists(dest_path) and os.path.samefile(wheel_path, dest_path)):
         shutil.copy2(wheel_path, dest_path)
     return filename
 

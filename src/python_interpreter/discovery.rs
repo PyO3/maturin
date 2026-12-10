@@ -157,6 +157,14 @@ impl<'a> WindowsInterpreterFinder<'a> {
 /// foo2                  *  C:\Users\<user-name>\Anaconda3\envs\foo2
 /// ```
 ///
+/// Parse a single line of `py --list-paths` output and return the executable path.
+fn parse_py_list_paths_line(line: &str) -> Option<&str> {
+    static RE: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"^\s+-(?:V:)?\S+\s+(?:\*\s+)?(.+?)\s*$").unwrap());
+    let path = RE.captures(line)?.get(1)?.as_str().trim();
+    (!path.is_empty() && path != "*").then_some(path)
+}
+
 /// The information required can either by obtained by parsing this output directly or
 /// by invoking the interpreters to obtain the information.
 ///
@@ -180,19 +188,11 @@ fn find_all_windows(
     if let Ok(output) = execution {
         // x86_64: ' -3.10-64 * C:\Users\xxx\AppData\Local\Programs\Python\Python310\python.exe'
         // x86_64: ' -3.11 * C:\Users\xxx\AppData\Local\Programs\Python\Python310\python.exe'
-        // arm64:  ' -V:3.11-arm64 * C:\Users\xxx\AppData\Local\Programs\Python\Python311-arm64\python.exe
-        let expr = {
-            static RE: Lazy<Regex> =
-                Lazy::new(|| Regex::new(r" -(V:)?(\d)\.(\d+)-?(arm)?(\d*)\s*\*?\s*(.*)?").unwrap());
-            &*RE
-        };
+        // arm64:  ' -V:3.11-arm64 * C:\Users\xxx\AppData\Local\Programs\Python\Python311-arm64\python.exe'
+        // ft:     ' -V:3.14t-64 * C:\Users\xxx\AppData\Local\Programs\Python\Python314\python3.14t.exe'
         let stdout = String::from_utf8_lossy(&output.stdout);
         for line in stdout.lines() {
-            if let Some(capture) = expr.captures(line) {
-                let executable = capture.get(6).map(|m| m.as_str().trim()).unwrap_or("");
-                if executable.is_empty() {
-                    continue;
-                }
+            if let Some(executable) = parse_py_list_paths_line(line) {
                 let executable_path = Path::new(executable);
                 // Skip non-existing paths
                 if !executable_path.exists() {
@@ -217,7 +217,7 @@ fn find_all_windows(
         // and the full path (which may contain spaces on Windows).
         let re = {
             static RE: Lazy<Regex> =
-                Lazy::new(|| Regex::new(r"^([^#\s]\S*?)\s+\*?\s+(.+?)\s*$").unwrap());
+                Lazy::new(|| Regex::new(r"^([^#\s]\S*?)\s+(?:\*\s+)?(.+?)\s*$").unwrap());
             &*RE
         };
         let mut paths = vec![];
@@ -344,11 +344,11 @@ pub(super) fn check_executable(
             if err.kind() == io::ErrorKind::NotFound {
                 if cfg!(windows) {
                     if let Some(python) = executable.as_ref().to_str() {
-                        let ver = if python.starts_with("python") {
-                            python.strip_prefix("python").unwrap_or(python)
-                        } else {
-                            python
-                        };
+                        let ver = python.strip_prefix("python").unwrap_or(python);
+                        let ver = ver
+                            .strip_suffix(".exe")
+                            .or_else(|| ver.strip_suffix(".EXE"))
+                            .unwrap_or(ver);
                         // Try py -x.y on Windows
                         let mut metadata_py = tempfile::NamedTempFile::new()?;
                         write!(metadata_py, "{GET_INTERPRETER_METADATA}")?;
@@ -1355,5 +1355,42 @@ mod tests {
         // Valid UTF-8 output is decoded unchanged.
         let stdout = String::from_utf8_lossy(b" -3.10-64 * C:\\Python\\python.exe");
         assert_eq!(stdout, " -3.10-64 * C:\\Python\\python.exe");
+    }
+
+    #[test]
+    fn test_parse_py_list_paths_line() {
+        assert_eq!(
+            parse_py_list_paths_line(
+                r" -3.10-64 * C:\Users\xxx\AppData\Local\Programs\Python\Python310\python.exe"
+            ),
+            Some(r"C:\Users\xxx\AppData\Local\Programs\Python\Python310\python.exe")
+        );
+        assert_eq!(
+            parse_py_list_paths_line(r" -3.11 * C:\Python311\python.exe"),
+            Some(r"C:\Python311\python.exe")
+        );
+        assert_eq!(
+            parse_py_list_paths_line(r" -V:3.11-arm64 * C:\Python311-arm64\python.exe"),
+            Some(r"C:\Python311-arm64\python.exe")
+        );
+        assert_eq!(
+            parse_py_list_paths_line(
+                r" -V:3.14t          C:\Program Files\Python314\python3.14t.exe"
+            ),
+            Some(r"C:\Program Files\Python314\python3.14t.exe")
+        );
+        assert_eq!(
+            parse_py_list_paths_line(r" -V:3.14t-64 *     C:\Python314\python3.14t.exe"),
+            Some(r"C:\Python314\python3.14t.exe")
+        );
+        assert_eq!(
+            parse_py_list_paths_line(r" -V:3.14t-arm64    C:\Python314-arm64\python3.14t.exe"),
+            Some(r"C:\Python314-arm64\python3.14t.exe")
+        );
+        assert_eq!(parse_py_list_paths_line(" -3.12-64 *"), None);
+        assert_eq!(
+            parse_py_list_paths_line("Installed Pythons found by py Launcher:"),
+            None
+        );
     }
 }

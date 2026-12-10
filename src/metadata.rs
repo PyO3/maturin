@@ -167,19 +167,30 @@ fn resolve_pyproject_metadata_file(
         );
     }
     let source = pyproject_dir.join(path);
-    // Always normalize and check containment (even when `path` has no literal `..`)
-    // so an in-tree symlink cannot escape `allowed_metadata_root`.
-    let normalized_source = source.normalize()?.into_path_buf();
-    let allowed_metadata_root = allowed_metadata_root.normalize()?.into_path_buf();
-    if !normalized_source.starts_with(&allowed_metadata_root) {
+    // Always canonicalize and check containment (even when `path` has no literal `..`)
+    // so an in-tree symlink or Windows NTFS junction cannot escape `allowed_metadata_root`.
+    let canonical_source = dunce::canonicalize(&source).with_context(|| {
+        format!(
+            "Failed to resolve `{field}` path `{}` (expected at `{}`)",
+            path.display(),
+            source.display()
+        )
+    })?;
+    let canonical_allowed_root = dunce::canonicalize(allowed_metadata_root).with_context(|| {
+        format!(
+            "Failed to resolve allowed metadata root `{}`",
+            allowed_metadata_root.display()
+        )
+    })?;
+    if !canonical_source.starts_with(&canonical_allowed_root) {
         bail!(
             "`{field}` path `{}` resolves outside allowed metadata root `{}`",
             path.display(),
-            allowed_metadata_root.display()
+            canonical_allowed_root.display()
         );
     }
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
-        Ok(normalized_source)
+        Ok(canonical_source)
     } else {
         Ok(source)
     }
@@ -943,12 +954,15 @@ fn single_line_summary(text: &str) -> String {
 /// Fold long header field according to RFC 5322 section 2.2.3
 /// https://datatracker.ietf.org/doc/html/rfc5322#section-2.2.3
 fn fold_header(text: &str) -> String {
-    let mut result = String::with_capacity(text.len());
+    // Normalize CRLF and bare CR to LF before wrapping so raw `\r` cannot pass
+    // through `textwrap::wrap` (which only splits on `\n`) and forge RFC 822 headers.
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut result = String::with_capacity(normalized.len());
 
     let options = textwrap::Options::new(78)
         .initial_indent("")
         .subsequent_indent("\t");
-    for (i, line) in textwrap::wrap(text, options).iter().enumerate() {
+    for (i, line) in textwrap::wrap(&normalized, options).iter().enumerate() {
         if i > 0 {
             result.push('\n');
         }
@@ -1971,5 +1985,15 @@ A test project
             metadata.project_url.get("Source Code"),
             Some(&"https://github.com/example/repo".to_string())
         );
+    }
+
+    #[test]
+    fn test_fold_header_neutralizes_bare_cr() {
+        let folded = fold_header("MIT\rRequires-Dist: evil-pkg\r\rBody");
+        assert!(
+            !folded.contains('\r'),
+            "folded header contained bare CR: {folded:?}"
+        );
+        assert!(folded.contains("\n\tRequires-Dist: evil-pkg"));
     }
 }

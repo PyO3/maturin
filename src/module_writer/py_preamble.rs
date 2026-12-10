@@ -98,6 +98,15 @@ fn scan_docstring_end(content: &[u8], trimmed_start: usize) -> Option<usize> {
     while i < content.len() {
         let b = content[i];
         if !is_triple && (b == b'\n' || b == b'\r') {
+            if !is_raw && backslashes % 2 == 1 {
+                backslashes = 0;
+                if b == b'\r' && content.get(i + 1) == Some(&b'\n') {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
             // Unterminated single-line string literal
             return None;
         }
@@ -116,9 +125,6 @@ fn scan_docstring_end(content: &[u8], trimmed_start: usize) -> Option<usize> {
                     && content[i + 1] == quote_char
                     && content[i + 2] == quote_char
                 {
-                    // In raw strings, a quote preceded by an odd number of backslashes
-                    // is still escaped (already handled by `escaped` above).
-                    let _ = is_raw;
                     return Some(i + 3);
                 }
             } else if b == quote_char {
@@ -153,13 +159,22 @@ pub(super) fn find_python_insertion_point(content: &[u8]) -> usize {
         pos = 3;
     }
 
-    // Helper to find end of current line (including `\r\n` or `\n`)
+    // Helper to find end of current line (including `\r\n`, `\n`, or standalone `\r`)
     let find_line_end = |start: usize| -> usize {
-        content[start..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map(|i| start + i + 1)
-            .unwrap_or(content.len())
+        let bytes = &content[start..];
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'\n' {
+                return start + i + 1;
+            }
+            if b == b'\r' {
+                return if bytes.get(i + 1) == Some(&b'\n') {
+                    start + i + 2
+                } else {
+                    start + i + 1
+                };
+            }
+        }
+        content.len()
     };
 
     // Helper to check if a line is a comment or blank
@@ -216,6 +231,11 @@ pub(super) fn find_python_insertion_point(content: &[u8]) -> usize {
             pos = line_end;
             break;
         }
+        // Per PEP 263, line 2 is only inspected for an encoding cookie if line 1
+        // is a comment or blank line; never advance past code or a docstring start.
+        if !is_comment_or_blank(line) {
+            break;
+        }
         scan_pos = line_end;
     }
 
@@ -242,7 +262,34 @@ pub(super) fn find_python_insertion_point(content: &[u8]) -> usize {
             .map(|i| pos + i)
             .unwrap_or(pos);
 
-        if let Some(end_idx) = scan_docstring_end(content, trimmed_start) {
+        if let Some(mut end_idx) = scan_docstring_end(content, trimmed_start) {
+            // Support implicitly concatenated string literals in a docstring
+            // (e.g. `"Line 1 " "Line 2"` or `"Line 1 " \\\n"Line 2"`).
+            loop {
+                let mut next = end_idx;
+                while next < content.len() && matches!(content[next], b' ' | b'\t') {
+                    next += 1;
+                }
+                if content.get(next) == Some(&b'\\') {
+                    if content.get(next + 1) == Some(&b'\r')
+                        && content.get(next + 2) == Some(&b'\n')
+                    {
+                        next += 3;
+                    } else if matches!(content.get(next + 1), Some(b'\n' | b'\r')) {
+                        next += 2;
+                    } else {
+                        break;
+                    }
+                    while next < content.len() && matches!(content[next], b' ' | b'\t') {
+                        next += 1;
+                    }
+                }
+                if let Some(next_end) = scan_docstring_end(content, next) {
+                    end_idx = next_end;
+                } else {
+                    break;
+                }
+            }
             // Only treat it as a standalone docstring statement if the remainder of
             // its closing line is whitespace / comment (not e.g. `"a" + "b"`).
             let line_end = find_line_end(end_idx);
@@ -395,6 +442,36 @@ mod tests {
         assert_eq!(
             find_python_insertion_point(content),
             "\"Single-line docstring.\"\nfrom __future__ import annotations\n".len()
+        );
+
+        // PEP 263 line-2 scan must not advance past non-comment line 1 (docstring or code)
+        let content = b"\"\"\"\n# encoding: utf-8\n\"\"\"\nfrom ._ext import foo\n";
+        assert_eq!(
+            find_python_insertion_point(content),
+            "\"\"\"\n# encoding: utf-8\n\"\"\"\n".len()
+        );
+        let content = b"from ._ext import foo\n# encoding: note\n";
+        assert_eq!(find_python_insertion_point(content), 0);
+
+        // Single-quoted docstring with backslash line continuation
+        let content = b"\"Module \\\ndocstring\"\nfrom __future__ import annotations\nimport os\n";
+        assert_eq!(
+            find_python_insertion_point(content),
+            "\"Module \\\ndocstring\"\nfrom __future__ import annotations\n".len()
+        );
+
+        // Implicitly concatenated docstring
+        let content = b"\"Line 1 \" \"Line 2\"\nfrom __future__ import annotations\nimport os\n";
+        assert_eq!(
+            find_python_insertion_point(content),
+            "\"Line 1 \" \"Line 2\"\nfrom __future__ import annotations\n".len()
+        );
+
+        // CR-only line endings (PEP 278)
+        let content = b"from __future__ import annotations\rimport os\r";
+        assert_eq!(
+            find_python_insertion_point(content),
+            "from __future__ import annotations\r".len()
         );
     }
 }

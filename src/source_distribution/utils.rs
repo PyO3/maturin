@@ -8,7 +8,7 @@ pub(super) fn is_compiled_artifact(path: &Path) -> bool {
         .is_some_and(|ext| {
             matches!(
                 ext.to_ascii_lowercase().as_str(),
-                "pyc" | "pyo" | "pyd" | "so" | "dylib" | "dll"
+                "pyc" | "pyo" | "pyd" | "so"
             )
         })
 }
@@ -27,7 +27,7 @@ pub(super) fn normalize_path(path: &Path) -> PathBuf {
                     Some(Component::Normal(_)) => {
                         components.pop();
                     }
-                    Some(Component::RootDir | Component::Prefix(_)) => {}
+                    Some(Component::RootDir) => {}
                     _ => {
                         // Keep the ParentDir if path is empty or last is also ParentDir
                         components.push(component);

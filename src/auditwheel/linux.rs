@@ -305,16 +305,14 @@ fn policy_is_satisfied(
 
 fn get_default_platform_policies(target: &Target) -> Vec<Policy> {
     if target.is_musl_libc() {
-        if let Some((major, minor)) = host_musl_version() {
-            return MUSLLINUX_POLICIES
-                .iter()
-                .filter(|policy| {
-                    policy.name == "linux" || policy.name == format!("musllinux_{major}_{minor}")
-                })
-                .cloned()
-                .collect();
-        }
-        return MUSLLINUX_POLICIES.clone();
+        let (major, minor) = host_musl_version().unwrap_or((1, 2));
+        return MUSLLINUX_POLICIES
+            .iter()
+            .filter(|policy| {
+                policy.name == "linux" || policy.name == format!("musllinux_{major}_{minor}")
+            })
+            .cloned()
+            .collect();
     }
     MANYLINUX_POLICIES.clone()
 }
@@ -349,6 +347,18 @@ fn auditwheel_rs(
     // This returns essentially the same as ldd
     let deps: Vec<String> = elf.libraries.iter().map(ToString::to_string).collect();
     let versioned_libraries = find_versioned_libraries(&elf);
+
+    // Always reject libpython upfront when not allowed so it cannot be masked
+    // by unsupported-architecture, blacklisted-symbol, or too-new-symbol
+    // downgrades falling through to `Policy::default()`.
+    if !allow_linking_libpython
+        && let Some(lib) = deps
+            .iter()
+            .chain(versioned_libraries.iter().map(|l| &l.name))
+            .find(|lib| IS_LIBPYTHON.is_match(lib))
+    {
+        return Err(AuditWheelError::LinksLibPythonError(lib.clone()));
+    }
 
     // Find the highest possible policy, if any
     let platform_policies = match platform_tag {

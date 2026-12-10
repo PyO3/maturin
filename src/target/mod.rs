@@ -513,7 +513,13 @@ impl Target {
         }
         let soabi_platform = interpreter
             .filter(|interp| !self.cross_compiling || !interp.runnable)
-            .and_then(|interp| interp.soabi_platform.clone())
+            .and_then(|interp| {
+                interp
+                    .soabi_platform
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
             .or_else(|| self.get_soabi_platform());
         match soabi_platform {
             Some(platform) => format!(".{kind}-{platform}.so"),
@@ -840,24 +846,41 @@ fn venv_bin_dir(venv: &Path, windows: bool) -> PathBuf {
 }
 
 fn rustc_version_meta() -> Result<VersionMeta> {
-    use std::sync::OnceLock;
-    static META: OnceLock<Result<VersionMeta, String>> = OnceLock::new();
-    match META.get_or_init(|| {
-        rustc_version::version_meta().map_err(|err| match err {
-            rustc_version::Error::CouldNotExecuteCommand(e)
-                if e.kind() == std::io::ErrorKind::NotFound =>
-            {
+    use std::collections::HashMap;
+    use std::ffi::OsString;
+    use std::sync::{Mutex, OnceLock};
+
+    type CacheKey = (Option<OsString>, Option<OsString>, Option<OsString>);
+    static META: OnceLock<Mutex<HashMap<CacheKey, VersionMeta>>> = OnceLock::new();
+    let key = (
+        env::var_os("RUSTC"),
+        env::var_os("RUSTUP_TOOLCHAIN"),
+        env::var_os("PATH"),
+    );
+    let cache = META.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(meta) = guard.get(&key)
+    {
+        return Ok(meta.clone());
+    }
+
+    let meta = rustc_version::version_meta().map_err(|err| match err {
+        rustc_version::Error::CouldNotExecuteCommand(e)
+            if e.kind() == std::io::ErrorKind::NotFound =>
+        {
+            anyhow::anyhow!(
                 "rustc, the rust compiler, is not installed or not in PATH. \
                  This package requires Rust and Cargo to compile extensions. \
                  Install it through the system's package manager or via https://rustup.rs/."
-                    .to_string()
-            }
-            err => format!("Failed to run rustc to get the host target: {err}"),
-        })
-    }) {
-        Ok(meta) => Ok(meta.clone()),
-        Err(msg) => bail!("{msg}"),
+            )
+        }
+        err => anyhow::anyhow!("Failed to run rustc to get the host target: {err}"),
+    })?;
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, meta.clone());
     }
+    Ok(meta)
 }
 
 pub(crate) fn detect_arch_from_python(python: &Path, target: &Target) -> Option<TargetTriple> {

@@ -40,7 +40,7 @@ impl WheelRepairer for MacOSRepairer {
         // lddtree can only analyze one arch at a time from a fat binary.
         if !artifact.thin_artifacts.is_empty() {
             let mut all_libs: Vec<Library> = Vec::new();
-            let mut seen_lib_keys: HashSet<(PathBuf, String)> = HashSet::new();
+            let mut seen_lib_keys: HashMap<(PathBuf, String), usize> = HashMap::new();
             let mut arch_requirements: HashMap<PathBuf, HashSet<String>> = HashMap::new();
 
             for thin in &artifact.thin_artifacts {
@@ -56,8 +56,23 @@ impl WheelRepairer for MacOSRepairer {
 
                         // Deduplicate by (realpath, install_name) so alternate install names
                         // referenced by another slice are preserved as aliases in
-                        // `prepare_grafted_libs`.
-                        if seen_lib_keys.insert((realpath.clone(), lib.name.clone())) {
+                        // `prepare_grafted_libs`, while merging slice-specific needed/rpath.
+                        let key = (realpath.clone(), lib.name.clone());
+                        if let Some(&idx) = seen_lib_keys.get(&key) {
+                            let existing = &mut all_libs[idx];
+                            for needed in lib.needed {
+                                if !existing.needed.contains(&needed) {
+                                    existing.needed.push(needed);
+                                }
+                            }
+                            for rpath in lib.rpath {
+                                if !existing.rpath.contains(&rpath) {
+                                    existing.rpath.push(rpath);
+                                }
+                            }
+                        } else {
+                            let idx = all_libs.len();
+                            seen_lib_keys.insert(key, idx);
                             all_libs.push(lib);
                         }
                     } else {
@@ -289,11 +304,12 @@ fn verify_universal_archs(
 /// sysroot (e.g., `/opt/osxcross/SDK/MacOSX.sdk/usr/lib/…`). The `sysroot`
 /// parameter is stripped before checking.
 fn is_system_library(path: &Path, sysroot: &Path) -> bool {
+    use path_slash::PathExt as _;
     let effective = path
         .strip_prefix(sysroot)
         .map(|p| Path::new("/").join(p))
         .unwrap_or_else(|_| path.to_path_buf());
-    let s = effective.to_string_lossy();
+    let s = effective.to_slash_lossy();
     s.starts_with("/usr/lib/") || s.starts_with("/System/")
 }
 

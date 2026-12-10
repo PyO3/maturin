@@ -172,21 +172,59 @@ pub fn write_python_part(
         }
         python_packages.push(package_path);
     }
+    // Deduplicate nested packages (e.g. `["pkg", "pkg/sub"]`) so files in
+    // subdirectories are never visited twice.
+    let all_packages = python_packages.clone();
+    python_packages.retain(|pkg| {
+        !all_packages
+            .iter()
+            .any(|other| other != pkg && pkg.starts_with(other))
+    });
 
     // Walk each Python package directory directly rather than walking all of `project_root`.
     // This supports `python-source` directories located outside `project_root` (e.g. `../python`)
     // and avoids scanning unrelated project trees (such as `node_modules` or sibling crates).
-    let root_gitignore = project_layout.project_root.join(".gitignore");
+    // Keep `.parents(false)` so ancestor ignore files above `project_root` (e.g. a monorepo
+    // `.gitignore` ignoring `vendor/`) cannot silently exclude this project's Python sources;
+    // instead, apply ignore files only from `project_root` down to `package_root.parent()`.
+    let in_git_repo = project_layout
+        .project_root
+        .ancestors()
+        .any(|dir| dir.join(".git").exists());
     for package_root in &python_packages {
         let mut builder = WalkBuilder::new(package_root);
         builder
             .hidden(false)
-            .parents(true)
+            .parents(false)
             .git_global(false)
             .git_exclude(false)
             .filter_entry(skip_build_dirs(target_dir, &python_packages));
-        if root_gitignore.is_file() && !package_root.starts_with(&project_layout.project_root) {
-            builder.add_ignore(&root_gitignore);
+        let mut ignore_dirs = Vec::new();
+        if let Ok(rel) = package_root.strip_prefix(&project_layout.project_root) {
+            let mut cur = project_layout.project_root.clone();
+            if rel.components().next().is_some() {
+                ignore_dirs.push(cur.clone());
+                if let Some(parent_rel) = rel.parent() {
+                    for comp in parent_rel.components() {
+                        cur.push(comp);
+                        ignore_dirs.push(cur.clone());
+                    }
+                }
+            }
+        } else {
+            ignore_dirs.push(project_layout.project_root.clone());
+        }
+        for dir in ignore_dirs {
+            let ignore_file = dir.join(".ignore");
+            if ignore_file.is_file() {
+                builder.add_ignore(&ignore_file);
+            }
+            if in_git_repo {
+                let gitignore = dir.join(".gitignore");
+                if gitignore.is_file() {
+                    builder.add_ignore(&gitignore);
+                }
+            }
         }
         for entry in builder.build() {
             let absolute = entry?.into_path();
@@ -280,6 +318,7 @@ fn add_data_subdir(
 ) -> Result<()> {
     for file in WalkBuilder::new(subdir_path)
         .standard_filters(false)
+        .follow_links(true)
         .build()
     {
         let file = file?;
@@ -292,44 +331,11 @@ fn add_data_subdir(
         })?;
         let relative = metadata24.get_data_dir().join(relative_path);
 
-        if file.path_is_symlink() {
-            // Copy the actual file contents, not the link, so that you can create a
-            // data directory by joining different data sources
-            let link_target = fs::read_link(file.path())?;
-            let source = if link_target.is_absolute() {
-                link_target
-            } else {
-                file.path()
-                    .parent()
-                    .with_context(|| {
-                        format!(
-                            "Data symlink {} has no parent directory",
-                            file.path().display()
-                        )
-                    })?
-                    .join(link_target)
-            };
-            if source.is_dir() {
-                for sub in WalkBuilder::new(&source).standard_filters(false).build() {
-                    let sub = sub?;
-                    if sub.path().is_file() {
-                        let sub_rel = sub.path().strip_prefix(&source)?;
-                        let mode = file_permission_mode(sub.path())?;
-                        writer.add_file(
-                            relative.join(sub_rel),
-                            sub.path(),
-                            permission_is_executable(mode),
-                        )?;
-                    }
-                }
-            } else {
-                let mode = file_permission_mode(&source)?;
-                writer.add_file(relative, source, permission_is_executable(mode))?;
-            }
-        } else if file.path().is_file() {
+        let file_type = file.file_type();
+        if file_type.is_some_and(|ft| ft.is_file()) {
             let mode = file_permission_mode(file.path())?;
             writer.add_file(relative, file.path(), permission_is_executable(mode))?;
-        } else if file.path().is_dir() {
+        } else if file_type.is_some_and(|ft| ft.is_dir()) {
             // Intentionally ignored
         } else {
             bail!("Can't handle data dir entry {}", file.path().display());
@@ -577,7 +583,7 @@ fn matches_extension_stem(name: &str, extension_name: &str) -> bool {
     check(name) || name.strip_prefix("lib").is_some_and(check)
 }
 
-fn is_develop_build_artifact(relative_path: &Path, extension_name: &str) -> bool {
+pub(crate) fn is_develop_build_artifact(relative_path: &Path, extension_name: &str) -> bool {
     let Some(file_name) = relative_path.file_name() else {
         return false;
     };
@@ -591,7 +597,7 @@ fn is_develop_build_artifact(relative_path: &Path, extension_name: &str) -> bool
         .map(|c| c.as_os_str().to_string_lossy())
         .find(|c| c.ends_with(".dSYM"));
     if let Some(bundle) = dsym_bundle {
-        let bundle = bundle.trim_end_matches(".dSYM");
+        let bundle = bundle.strip_suffix(".dSYM").unwrap_or(&bundle);
         return matches_extension_stem(bundle, extension_name);
     }
 
@@ -599,8 +605,10 @@ fn is_develop_build_artifact(relative_path: &Path, extension_name: &str) -> bool
         || file_name.ends_with(".pyd")
         || file_name.ends_with(".dll")
         || file_name.ends_with(".dylib");
+    let is_import_lib = file_name.ends_with(".dll.lib") || file_name.ends_with(".dll.a");
     let is_debuginfo = file_name.ends_with(".pdb") || file_name.ends_with(".dwp");
-    (is_native_ext || is_debuginfo) && matches_extension_stem(&file_name, extension_name)
+    (is_native_ext || is_import_lib || is_debuginfo)
+        && matches_extension_stem(&file_name, extension_name)
 }
 
 fn wheel_file(tags: &[WheelTag]) -> Result<String> {

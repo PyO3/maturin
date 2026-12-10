@@ -36,8 +36,11 @@ pub fn is_cross_compiling(target: &Target) -> Result<bool> {
         // Windows arm64 can run x86-64 binaries natively
         return Ok(false);
     }
-    if target_triple.ends_with("windows-gnu") && host.ends_with("windows-msvc") {
-        // Not cross-compiling to compile for Windows GNU from Windows MSVC host
+    if target_triple.ends_with("windows-gnu")
+        && host.ends_with("windows-msvc")
+        && target_triple.split('-').next() == host.split('-').next()
+    {
+        // Not cross-compiling to compile for Windows GNU from same-arch Windows MSVC host
         return Ok(false);
     }
 
@@ -184,10 +187,8 @@ fn search_lib_dir(
     pypy_version_pat: &str,
     visited: &mut std::collections::HashSet<PathBuf>,
 ) -> Result<Vec<PathBuf>> {
-    let canonical = path
-        .as_ref()
-        .normalize()
-        .map(|p| p.into_path_buf())
+    let canonical = fs::canonicalize(path.as_ref())
+        .or_else(|_| path.as_ref().normalize().map(|p| p.into_path_buf()))
         .unwrap_or_else(|_| path.as_ref().to_path_buf());
     if !visited.insert(canonical) {
         return Ok(Vec::new());
@@ -203,7 +204,7 @@ fn search_lib_dir(
                 pypy_version_pat,
                 visited,
             )?,
-            Ok(f) if starts_with(f, "lib.") => {
+            Ok(f) if starts_with(f, "lib.") && f.path().is_dir() => {
                 let name = f.file_name();
                 // check if right target os
                 if !name.to_string_lossy().contains(target.get_python_os()) {
@@ -224,7 +225,7 @@ fn search_lib_dir(
                     visited,
                 )?
             }
-            Ok(f) if starts_with(f, cpython_version_pat) => search_lib_dir(
+            Ok(f) if starts_with(f, cpython_version_pat) && f.path().is_dir() => search_lib_dir(
                 f.path(),
                 target,
                 cpython_version_pat,
@@ -232,7 +233,7 @@ fn search_lib_dir(
                 visited,
             )?,
             // PyPy 3.7: /opt/python/pp37-pypy37_pp73/lib_pypy/_sysconfigdata__linux_x86_64-linux-gnu.py
-            Ok(f) if starts_with(f, "lib_pypy") => search_lib_dir(
+            Ok(f) if starts_with(f, "lib_pypy") && f.path().is_dir() => search_lib_dir(
                 f.path(),
                 target,
                 cpython_version_pat,
@@ -240,7 +241,7 @@ fn search_lib_dir(
                 visited,
             )?,
             // PyPy 3.8: /opt/python/pp38-pypy38_pp73/lib/pypy3.8/_sysconfigdata__linux_x86_64-linux-gnu.py
-            Ok(f) if starts_with(f, pypy_version_pat) => search_lib_dir(
+            Ok(f) if starts_with(f, pypy_version_pat) && f.path().is_dir() => search_lib_dir(
                 f.path(),
                 target,
                 cpython_version_pat,
@@ -327,9 +328,8 @@ fn find_build_details_inner(
     version_pat: &str,
     visited: &mut std::collections::HashSet<PathBuf>,
 ) -> Result<Option<PathBuf>> {
-    let canonical = path
-        .normalize()
-        .map(|p| p.into_path_buf())
+    let canonical = fs::canonicalize(path)
+        .or_else(|_| path.normalize().map(|p| p.into_path_buf()))
         .unwrap_or_else(|_| path.to_path_buf());
     if !visited.insert(canonical) {
         return Ok(None);

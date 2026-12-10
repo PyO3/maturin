@@ -207,7 +207,7 @@ pub fn init_project(path: Option<String>, options: GenerateProjectOptions) -> Re
     let raw_path: std::path::PathBuf = path
         .map(Into::into)
         .map_or_else(std::env::current_dir, Ok)?;
-    let project_path = fs::canonicalize(&raw_path).unwrap_or(raw_path);
+    let project_path = dunce::canonicalize(&raw_path).unwrap_or(raw_path);
     if project_path.join("pyproject.toml").exists()
         || project_path.join("Cargo.toml").exists()
         || project_path.join("rust").join("Cargo.toml").exists()

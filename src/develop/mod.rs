@@ -389,11 +389,6 @@ pub fn develop(develop_options: DevelopOptions, venv_dir: &Path) -> Result<()> {
     if release {
         cargo_options.profile = Some("release".to_string());
     }
-    // PGO-optimizing a debug build makes no sense, so `--pgo` implies the
-    // release profile unless another profile was requested explicitly
-    if pgo && cargo_options.profile.is_none() {
-        cargo_options.profile = Some("release".to_string());
-    }
 
     let mut target_triple = cargo_options.target.clone();
     let mut target = Target::from_target_triple(cargo_options.target.as_ref())?;

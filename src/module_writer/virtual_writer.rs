@@ -198,11 +198,11 @@ impl<W: ModuleWriterInternal> VirtualWriter<W> {
         &mut self,
         target: impl AsRef<Path>,
         source: Option<&Path>,
-        bytes: impl AsRef<[u8]>,
+        bytes: impl Into<Vec<u8>>,
         executable: bool,
     ) -> Result<()> {
         let source = ArchiveSource::Generated(GeneratedSourceData {
-            data: bytes.as_ref().to_vec(),
+            data: bytes.into(),
             path: source.map(Path::to_path_buf),
             executable,
         });
@@ -283,8 +283,11 @@ impl<W: ModuleWriterInternal> VirtualWriter<W> {
                 0
             };
 
-            let needs_leading_newline =
-                is_python && insert_pos > 0 && file_content[insert_pos - 1] != b'\n';
+            let is_bom_end = insert_pos == 3 && file_content.starts_with(b"\xef\xbb\xbf");
+            let needs_leading_newline = is_python
+                && insert_pos > 0
+                && !is_bom_end
+                && !matches!(file_content[insert_pos - 1], b'\n' | b'\r');
             let mut new_data = Vec::with_capacity(
                 file_content.len() + prepend_data.len() + usize::from(needs_leading_newline),
             );

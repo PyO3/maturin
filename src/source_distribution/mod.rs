@@ -133,7 +133,9 @@ fn cargo_package_file_list(
         package_name,
         "--manifest-path",
     ];
-    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let cargo = env::var_os("CARGO")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "cargo".into());
     let output = Command::new(&cargo)
         .args(args)
         .arg(manifest_path)
@@ -499,7 +501,7 @@ fn build_workspace_manifest_cache(
     Ok(cache)
 }
 
-fn strip_prefix_with_fallback(path: &Path, prefix: &Path) -> Result<PathBuf> {
+pub(super) fn strip_prefix_with_fallback(path: &Path, prefix: &Path) -> Result<PathBuf> {
     if let Ok(rel) = path.strip_prefix(prefix) {
         return Ok(rel.to_path_buf());
     }
@@ -658,7 +660,7 @@ fn add_path_dep(
         has_different_workspace.then(|| path_dep.workspace_root.join("Cargo.toml"));
     let workspace_outside_sdist = path_dep_workspace_manifest
         .as_ref()
-        .is_some_and(|m| m.strip_prefix(&ctx.sdist_root).is_err());
+        .is_some_and(|m| strip_prefix_with_fallback(m, &ctx.sdist_root).is_err());
 
     let package_metadata = path_dep
         .resolved_package
@@ -710,7 +712,7 @@ fn add_path_dep(
     // Handle different workspace manifest
     if let Some(path_dep_workspace_manifest) = path_dep_workspace_manifest {
         if let Ok(relative_path_dep_workspace_manifest) =
-            path_dep_workspace_manifest.strip_prefix(&ctx.sdist_root)
+            strip_prefix_with_fallback(&path_dep_workspace_manifest, &ctx.sdist_root)
         {
             writer.add_file(
                 ctx.root_dir.join(relative_path_dep_workspace_manifest),
@@ -834,7 +836,9 @@ impl SdistCargoLock {
         let lockfile_path = temp_dir.path().join(&self.path);
         let original_lockfile = lockfile::parse(&fs_err::read_to_string(&lockfile_path)?)
             .context("Failed to read the source distribution lockfile")?;
-        let cargo_bin = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let cargo_bin = env::var_os("CARGO")
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "cargo".into());
         let cargo_version = cargo_config2::Config::load_with_options(
             env::current_dir()?,
             cargo_config2::ResolveOptions::default().cargo(&cargo_bin),
@@ -929,7 +933,7 @@ fn add_cargo_lock(
     let cargo_lock_required = ctx.project.cargo_options.locked || ctx.project.cargo_options.frozen;
 
     if cargo_lock_path.is_file() {
-        let relative_cargo_lock = cargo_lock_path.strip_prefix(&ctx.project_root).unwrap();
+        let relative_cargo_lock = strip_prefix_with_fallback(&cargo_lock_path, &ctx.project_root)?;
         let path = ctx.root_dir.join(relative_cargo_lock);
         writer.add_file(&path, &cargo_lock_path, false)?;
 
@@ -986,7 +990,9 @@ fn add_workspace_manifest(
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| ctx.abs_manifest_dir.clone());
-    let is_in_workspace = ctx.workspace_root.as_std_path() != logical_manifest_dir;
+    let is_in_workspace = ctx.workspace_root.as_std_path() != logical_manifest_dir
+        && !same_file::is_same_file(ctx.workspace_root.as_std_path(), &logical_manifest_dir)
+            .unwrap_or(false);
     if !is_in_workspace {
         return Ok(());
     }
@@ -997,17 +1003,17 @@ fn add_workspace_manifest(
     // Collect all crates that must remain in `workspace.members`:
     // the known path dependencies plus the main Python binding crate itself.
     let mut deps_to_keep = ctx.known_path_deps.clone();
-    let main_member_name = logical_manifest_dir
-        .strip_prefix(ctx.workspace_root)
-        .with_context(|| {
-            format!(
-                "Failed to strip workspace root `{}` from manifest dir `{}`",
-                ctx.workspace_root,
-                logical_manifest_dir.display()
-            )
-        })?
-        .to_string_lossy()
-        .into_owned();
+    let main_member_name =
+        strip_prefix_with_fallback(&logical_manifest_dir, ctx.workspace_root.as_std_path())
+            .with_context(|| {
+                format!(
+                    "Failed to strip workspace root `{}` from manifest dir `{}`",
+                    ctx.workspace_root,
+                    logical_manifest_dir.display()
+                )
+            })?
+            .to_string_lossy()
+            .into_owned();
     deps_to_keep.insert(
         main_member_name,
         PathDependency {

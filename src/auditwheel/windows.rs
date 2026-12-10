@@ -16,7 +16,7 @@
 use super::repair::{AuditResult, AuditedArtifact, GraftedLib, PatchKind, WheelRepairer};
 use crate::compile::BuildArtifact;
 use anyhow::{Context, Result, bail};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// Windows wheel repairer (delvewheel equivalent).
@@ -76,7 +76,7 @@ impl WheelRepairer for WindowsRepairer {
         // file even when no entries match, polluting cargo's incremental
         // cache (#2969). DLL names are case-insensitive on Windows.
         for aa in audited {
-            let artifact_deps: HashSet<String> = aa
+            let artifact_deps: std::collections::BTreeSet<String> = aa
                 .external_libs
                 .iter()
                 .map(|lib| lib.name.to_ascii_lowercase())
@@ -93,6 +93,8 @@ impl WheelRepairer for WindowsRepairer {
                             aa.artifact.path.display()
                         )
                     })?;
+            } else if !aa.external_libs.is_empty() {
+                super::pe_patch::clear_dependent_load_flags(&aa.artifact.path)?;
             }
         }
 

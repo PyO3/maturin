@@ -123,8 +123,8 @@ fn uniffi_bindgen_command(
     let root_pkg = match cargo_metadata.root_package() {
         Some(pkg) => Some(pkg),
         None => cargo_metadata
-            .packages
-            .iter()
+            .workspace_packages()
+            .into_iter()
             .find(|&p| p.manifest_path == manifest_path),
     };
 
@@ -133,12 +133,16 @@ fn uniffi_bindgen_command(
             .iter()
             .find(|&target| target.name == "uniffi-bindgen" && target.is_bin())
     });
-    let uniffi_bindgen_workspace_target = cargo_metadata.packages.iter().find_map(|pkg| {
-        pkg.targets
-            .iter()
-            .find(|&target| target.name == "uniffi-bindgen" && target.is_bin())
-            .map(|target| (pkg, target))
-    });
+    let uniffi_bindgen_workspace_target =
+        cargo_metadata
+            .workspace_packages()
+            .into_iter()
+            .find_map(|pkg| {
+                pkg.targets
+                    .iter()
+                    .find(|&target| target.name == "uniffi-bindgen" && target.is_bin())
+                    .map(|target| (pkg, target))
+            });
 
     let command = if let Some(target) = uniffi_bindgen_target {
         let mut command = Command::new("cargo");

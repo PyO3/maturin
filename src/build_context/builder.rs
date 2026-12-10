@@ -324,32 +324,17 @@ impl BuildContextBuilder {
         crate_deps: &CrateDependencies,
     ) -> Result<(Vec<PythonInterpreter>, Option<PathBuf>)> {
         let has_import_lib_support = has_windows_import_lib_support(cargo_metadata, crate_deps)?;
-        #[cfg(test)]
-        let skip_for_sdist_only = sdist_only && env::var_os("MATURIN_TEST_PYTHON").is_none();
-        #[cfg(not(test))]
-        let skip_for_sdist_only = sdist_only;
-        if skip_for_sdist_only {
+        if sdist_only {
             return Ok((Vec::new(), None));
         }
 
-        let user_interpreters = build_options.python.interpreter.clone();
-        #[cfg(test)]
-        let user_interpreters = {
-            let mut user_interpreters = user_interpreters;
-            if user_interpreters.is_empty()
-                && !build_options.python.find_interpreter
-                && let Some(python) = env::var_os("MATURIN_TEST_PYTHON")
-            {
-                user_interpreters = vec![python.into()];
-            }
-            user_interpreters
-        };
+        let user_interpreters = &build_options.python.interpreter;
 
         let resolver = InterpreterResolver::new(
             target,
             bridge,
             metadata24.requires_python.as_ref(),
-            &user_interpreters,
+            user_interpreters,
             build_options.python.find_interpreter,
             has_import_lib_support,
         );

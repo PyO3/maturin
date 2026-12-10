@@ -82,6 +82,15 @@ impl ProjectResolver {
                     )
                 })?
                 .into_path_buf();
+            let pyproject_path = pyproject_path
+                .normalize()
+                .with_context(|| {
+                    format!(
+                        "pyproject.toml path `{}` does not exist or is invalid",
+                        pyproject_path.display()
+                    )
+                })?
+                .into_path_buf();
             (cargo_toml, pyproject_path)
         } else {
             Self::resolve_manifest_paths(cargo_manifest_path, &cargo_options)?

@@ -195,9 +195,20 @@ fn keyring_service(registry_url: &str) -> String {
 #[cfg(feature = "keyring")]
 fn get_password_from_keyring(registry_url: &str, username: &str) -> Option<String> {
     let service = keyring_service(registry_url);
-    keyring::Entry::new(&service, username)
-        .and_then(|entry| entry.get_password())
-        .ok()
+    if let Ok(password) =
+        keyring::Entry::new(&service, username).and_then(|entry| entry.get_password())
+    {
+        return Some(password);
+    }
+    // Fall back read-only to the legacy unscoped `"maturin"` entry for default PyPI
+    // so existing keyring users don't lose stored credentials on upgrade, without
+    // risking sending a PyPI token to TestPyPI or another custom registry.
+    if registry_url.trim_end_matches('/') == PublishOpt::DEFAULT_REPOSITORY_URL {
+        return keyring::Entry::new(env!("CARGO_PKG_NAME"), username)
+            .and_then(|entry| entry.get_password())
+            .ok();
+    }
+    None
 }
 
 /// Prompt interactively for the password.
@@ -280,26 +291,55 @@ fn resolve_pypi_cred_with_env(
     // if it equals it, the source makes no difference, so treat it as the environment.
     let from_command_line =
         |value: &Option<String>, key: &str| value.is_some() && env_var(key) != *value;
-    let has_cli_override = from_command_line(&opt.username, "MATURIN_USERNAME")
-        || from_command_line(&opt.password, "MATURIN_PASSWORD");
+    let cli_username = from_command_line(&opt.username, "MATURIN_USERNAME");
+    let cli_password = from_command_line(&opt.password, "MATURIN_PASSWORD");
+    let has_cli_override = cli_username || cli_password;
+    // Treat empty `MATURIN_USERNAME=""` / `MATURIN_PASSWORD=""` from the environment as
+    // unset (e.g. GitHub Actions `MATURIN_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}` after
+    // migrating to Trusted Publishing), while keeping explicit CLI args intact.
+    let effective_username = opt
+        .username
+        .clone()
+        .filter(|u| cli_username || !u.is_empty());
+    let effective_password = opt
+        .password
+        .clone()
+        .filter(|p| cli_password || !p.is_empty());
 
     // 1. Command-line arguments override all environment variables (including MATURIN_PYPI_TOKEN)
-    if has_cli_override {
-        if let (Some(username), Some(password)) = (opt.username.clone(), opt.password.clone()) {
-            return Ok((username, password, CredentialSource::Cli));
-        }
-    } else if let Some(token) = env_var("MATURIN_PYPI_TOKEN").filter(|token| !token.is_empty()) {
-        // 2. Non-empty API token from environment variable
-        return Ok(("__token__".to_string(), token, CredentialSource::EnvToken));
-    }
-
-    // 3. `MATURIN_USERNAME` + `MATURIN_PASSWORD` take precedence over OIDC/.pypirc
-    if let (Some(username), Some(password)) = (opt.username.clone(), opt.password.clone()) {
+    if has_cli_override
+        && let (Some(username), Some(password)) =
+            (effective_username.clone(), effective_password.clone())
+    {
         return Ok((username, password, CredentialSource::Cli));
     }
 
-    // 4. Try to get a token via OIDC exchange (only when no explicit CLI username/password was set)
-    if opt.username.is_none() && opt.password.is_none() {
+    // 2. Non-empty API token from environment variable (unless CLI explicitly specified
+    //    a password or a non-`__token__` username).
+    if !cli_password
+        && (!cli_username || effective_username.as_deref() == Some("__token__"))
+        && let Some(token) = env_var("MATURIN_PYPI_TOKEN").filter(|token| !token.is_empty())
+    {
+        return Ok(("__token__".to_string(), token, CredentialSource::EnvToken));
+    }
+
+    // 3. `MATURIN_USERNAME` + `MATURIN_PASSWORD` (both non-empty) take precedence over OIDC/.pypirc
+    if let (Some(username), Some(password)) =
+        (effective_username.clone(), effective_password.clone())
+    {
+        return Ok((username, password, CredentialSource::Cli));
+    }
+
+    // 4. Try to get a token via OIDC exchange (only when no explicit password or
+    //    non-`__token__` username was set; leftover `MATURIN_USERNAME=__token__` or
+    //    empty `MATURIN_PASSWORD=""` in CI must not block Trusted Publishing).
+    if !cli_username
+        && !cli_password
+        && effective_password.is_none()
+        && effective_username
+            .as_deref()
+            .is_none_or(|u| u == "__token__")
+    {
         match resolve_pypi_token_via_oidc(registry_url) {
             Ok(Some(token)) => {
                 eprintln!("🔐 Using trusted publisher for upload");
@@ -308,18 +348,20 @@ fn resolve_pypi_cred_with_env(
             Ok(None) => {}
             Err(e) => eprintln!("⚠️ Warning: Failed to resolve PyPI token via OIDC: {e}"),
         }
+    }
 
-        // 5. .pypirc config file
-        if let Some((username, password)) =
+    // 5. .pypirc config file (when no username/password was set via CLI or non-empty env)
+    if effective_username.is_none()
+        && effective_password.is_none()
+        && let Some((username, password)) =
             registry_name.and_then(|name| load_pypi_cred_from_config(config, name))
-        {
-            eprintln!("🔐 Using credential in pypirc for upload");
-            return Ok((username, password, CredentialSource::PyPiRc));
-        }
+    {
+        eprintln!("🔐 Using credential in pypirc for upload");
+        return Ok((username, password, CredentialSource::PyPiRc));
     }
 
     // 6. Resolve username (CLI or prompt)
-    let username = match opt.username.clone() {
+    let username = match effective_username {
         Some(username) => username,
         None => {
             if opt.non_interactive {
@@ -330,7 +372,7 @@ fn resolve_pypi_cred_with_env(
     };
 
     // 7. Resolve password (CLI -> keyring -> interactive prompt)
-    if let Some(password) = opt.password.clone() {
+    if let Some(password) = effective_password {
         return Ok((username, password, CredentialSource::Cli));
     }
 
@@ -965,6 +1007,43 @@ mod tests {
             ("__token__", "cli-new-token")
         );
         assert_eq!(source, CredentialSource::Cli);
+    }
+
+    #[test]
+    fn cli_token_username_flag_still_uses_env_token() {
+        let opt = PublishOpt {
+            repository: "pypi".to_string(),
+            repository_url: None,
+            username: Some("__token__".to_string()),
+            password: None,
+            skip_existing: false,
+            non_interactive: true,
+        };
+        let (user, pass, source) = resolve_with_env(&opt, &[("MATURIN_PYPI_TOKEN", "pypi-env")]);
+        assert_eq!((user.as_str(), pass.as_str()), ("__token__", "pypi-env"));
+        assert_eq!(source, CredentialSource::EnvToken);
+    }
+
+    #[test]
+    fn empty_env_password_is_not_used_as_credentials() {
+        let opt = opt_with_credentials("__token__", "");
+        let env = [("MATURIN_USERNAME", "__token__"), ("MATURIN_PASSWORD", "")];
+        let err = resolve_pypi_cred_with_env(
+            &opt,
+            &Ini::new(),
+            Some("pypi"),
+            "https://upload.pypi.org/legacy/",
+            |key| {
+                env.iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| v.to_string())
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("non-interactive"),
+            "unexpected error: {err:#}"
+        );
     }
 
     #[test]

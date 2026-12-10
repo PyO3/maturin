@@ -116,17 +116,64 @@ pub fn unpack_sdist(sdist_path: &Path) -> Result<UnpackedSdist> {
         for walk_entry in walkdir::WalkDir::new(&canonical_tmp) {
             let walk_entry = walk_entry.context("Failed to inspect unpacked sdist entries")?;
             if walk_entry.path_is_symlink() {
-                let target = dunce::canonicalize(walk_entry.path()).with_context(|| {
-                    format!(
-                        "Failed to resolve symlink `{}` in unpacked source distribution",
-                        walk_entry.path().display()
-                    )
-                })?;
-                if !target.starts_with(&canonical_tmp) {
-                    bail!(
-                        "Symlink `{}` resolves outside the unpacked source distribution root",
-                        walk_entry.path().display()
-                    );
+                match dunce::canonicalize(walk_entry.path()) {
+                    Ok(target) => {
+                        if !target.starts_with(&canonical_tmp) {
+                            bail!(
+                                "Symlink `{}` resolves outside the unpacked source distribution root",
+                                walk_entry.path().display()
+                            );
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        // Allow harmless dangling relative symlinks (e.g. test fixtures)
+                        // as long as their parent and lexically normalized target stay
+                        // inside `canonical_tmp`.
+                        let link_target = fs::read_link(walk_entry.path()).with_context(|| {
+                            format!(
+                                "Failed to inspect dangling symlink `{}` in unpacked source distribution",
+                                walk_entry.path().display()
+                            )
+                        })?;
+                        if link_target.is_absolute()
+                            || link_target.components().any(|c| {
+                                matches!(
+                                    c,
+                                    std::path::Component::RootDir | std::path::Component::Prefix(_)
+                                )
+                            })
+                        {
+                            bail!(
+                                "Symlink `{}` resolves outside the unpacked source distribution root",
+                                walk_entry.path().display()
+                            );
+                        }
+                        let parent = walk_entry
+                            .path()
+                            .parent()
+                            .and_then(|p| dunce::canonicalize(p).ok())
+                            .with_context(|| {
+                                format!(
+                                    "Failed to resolve parent of symlink `{}` in unpacked source distribution",
+                                    walk_entry.path().display()
+                                )
+                            })?;
+                        let resolved = super::utils::normalize_path(&parent.join(&link_target));
+                        if !resolved.starts_with(&canonical_tmp) {
+                            bail!(
+                                "Symlink `{}` resolves outside the unpacked source distribution root",
+                                walk_entry.path().display()
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!(
+                                "Failed to resolve symlink `{}` in unpacked source distribution",
+                                walk_entry.path().display()
+                            )
+                        });
+                    }
                 }
             }
         }
@@ -302,5 +349,33 @@ mod tests {
             err.to_string().contains("Invalid link target"),
             "unexpected error: {err:#}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unpack_sdist_allows_dangling_relative_symlink_inside_root() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let gz = GzEncoder::new(tmp.reopen().unwrap(), Compression::fast());
+        let mut tar = tar::Builder::new(gz);
+
+        let cargo_toml = b"[package]\nname = \"pkg\"\nversion = \"0.1.0\"\n";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(cargo_toml.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        tar.append_data(&mut header, "pkg-0.1.0/Cargo.toml", &cargo_toml[..])
+            .unwrap();
+
+        let mut link_header = tar::Header::new_gnu();
+        link_header.set_entry_type(tar::EntryType::Symlink);
+        link_header.set_size(0);
+        link_header.set_mode(0o777);
+        link_header.set_cksum();
+        tar.append_link(&mut link_header, "pkg-0.1.0/tests/broken", "nonexistent")
+            .unwrap();
+        tar.into_inner().unwrap().finish().unwrap();
+
+        let unpacked = unpack_sdist(tmp.path()).unwrap();
+        assert!(unpacked.cargo_toml.is_file());
     }
 }

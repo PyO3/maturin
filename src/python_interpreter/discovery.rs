@@ -212,23 +212,7 @@ fn find_all_windows(
     let conda_info = Command::new("conda").arg("info").arg("-e").output();
     if let Ok(output) = conda_info {
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let lines = stdout.lines();
-        // The regex has two captures: environment name (skipping `#` comments)
-        // and the full path (which may contain spaces on Windows).
-        let re = {
-            static RE: Lazy<Regex> =
-                Lazy::new(|| Regex::new(r"^([^#\s]\S*?)\s+(?:\*\s+)?(.+?)\s*$").unwrap());
-            &*RE
-        };
-        let mut paths = vec![];
-        for i in lines {
-            if let Some(capture) = re.captures(i) {
-                if &capture[1] == "base" {
-                    continue;
-                }
-                paths.push(String::from(&capture[2]));
-            }
-        }
+        let paths = parse_conda_env_paths(&stdout);
 
         for path in paths {
             let executable_win = Path::new(&path).join("python.exe");
@@ -735,6 +719,44 @@ fn from_metadata_message(
         soabi_platform: message.soabi_platform,
         lib_dir: message.libdir,
     }))
+}
+
+/// Parse environment paths from `conda info -e` output, skipping comments,
+/// empty lines, and the `base` environment while supporting both named envs
+/// and unnamed prefix envs (lines starting with whitespace) as well as spaces
+/// in paths.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_conda_env_paths(stdout: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let rest = if line.starts_with(char::is_whitespace) {
+            // Unnamed / prefix conda env (e.g. `conda create -p C:\proj\.conda`):
+            // `                         C:\Users\alice\proj\.conda`
+            // `                      *  C:\Users\alice\proj\.conda`
+            trimmed
+        } else {
+            let Some((name, after_name)) = line.split_once(char::is_whitespace) else {
+                continue;
+            };
+            if name == "base" {
+                continue;
+            }
+            after_name.trim()
+        };
+        let path = rest
+            .strip_prefix('*')
+            .and_then(|after_star| after_star.strip_prefix(char::is_whitespace))
+            .map(str::trim_start)
+            .unwrap_or(rest);
+        if !path.is_empty() {
+            paths.push(path.to_string());
+        }
+    }
+    paths
 }
 
 #[cfg(test)]
@@ -1355,6 +1377,28 @@ mod tests {
         // Valid UTF-8 output is decoded unchanged.
         let stdout = String::from_utf8_lossy(b" -3.10-64 * C:\\Python\\python.exe");
         assert_eq!(stdout, " -3.10-64 * C:\\Python\\python.exe");
+    }
+
+    #[test]
+    fn test_parse_conda_env_paths() {
+        let sample = "\
+# conda environments:
+#
+base                     C:\\Users\\alice\\Anaconda3
+foo1                  *  C:\\Users\\alice\\Anaconda3\\envs\\foo1
+with-space               C:\\Program Files\\Conda Envs\\py312
+                         C:\\Users\\alice\\proj\\.conda
+                      *  C:\\Users\\alice\\My Project\\.conda
+";
+        assert_eq!(
+            parse_conda_env_paths(sample),
+            vec![
+                r"C:\Users\alice\Anaconda3\envs\foo1",
+                r"C:\Program Files\Conda Envs\py312",
+                r"C:\Users\alice\proj\.conda",
+                r"C:\Users\alice\My Project\.conda",
+            ]
+        );
     }
 
     #[test]

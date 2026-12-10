@@ -153,6 +153,40 @@ fn has_cachedir_tag(dir: &Path) -> bool {
         .is_ok_and(|()| signature == CACHEDIR_TAG_SIGNATURE)
 }
 
+fn build_dir_gitignore(dir: &Path, in_git_repo: bool) -> Option<ignore::gitignore::Gitignore> {
+    let mut gb = ignore::gitignore::GitignoreBuilder::new(dir);
+    let mut added = false;
+    if in_git_repo {
+        let gitignore = dir.join(".gitignore");
+        if gitignore.is_file() {
+            if let Some(err) = gb.add(&gitignore) {
+                debug!("Ignoring error in {}: {err}", gitignore.display());
+            }
+            added = true;
+        }
+    }
+    let ignore_file = dir.join(".ignore");
+    if ignore_file.is_file() {
+        if let Some(err) = gb.add(&ignore_file) {
+            debug!("Ignoring error in {}: {err}", ignore_file.display());
+        }
+        added = true;
+    }
+    if !added {
+        return None;
+    }
+    match gb.build() {
+        Ok(gi) => Some(gi),
+        Err(err) => {
+            debug!(
+                "Failed to build ignore matcher for {}: {err}",
+                dir.display()
+            );
+            None
+        }
+    }
+}
+
 /// Adds the python part of a mixed project to the writer,
 pub fn write_python_part(
     writer: &mut VirtualWriter<WheelWriter>,
@@ -190,7 +224,7 @@ pub fn write_python_part(
     let in_git_repo = project_layout
         .project_root
         .ancestors()
-        .any(|dir| dir.join(".git").exists());
+        .any(|dir| dir.join(".git").exists() || dir.join(".jj").exists());
     for package_root in &python_packages {
         let mut ignore_dirs = Vec::new();
         if let Ok(rel) = package_root.strip_prefix(&project_layout.project_root) {
@@ -209,36 +243,14 @@ pub fn write_python_part(
         // between `project_root` and `package_root.parent()` so anchored patterns
         // like `pkg/sub` in `project_root/.gitignore` resolve relative to `project_root`
         // rather than `package_root` (unlike `WalkBuilder::add_ignore`).
-        let mut ancestor_ignores = Vec::new();
-        for dir in ignore_dirs {
-            let mut gb = ignore::gitignore::GitignoreBuilder::new(&dir);
-            let mut added = false;
-            if in_git_repo {
-                let gitignore = dir.join(".gitignore");
-                if gitignore.is_file() {
-                    if let Some(err) = gb.add(&gitignore) {
-                        debug!("Ignoring error in {}: {err}", gitignore.display());
-                    }
-                    added = true;
-                }
-            }
-            let ignore_file = dir.join(".ignore");
-            if ignore_file.is_file() {
-                if let Some(err) = gb.add(&ignore_file) {
-                    debug!("Ignoring error in {}: {err}", ignore_file.display());
-                }
-                added = true;
-            }
-            if added {
-                match gb.build() {
-                    Ok(gi) => ancestor_ignores.push(gi),
-                    Err(err) => debug!(
-                        "Failed to build ignore matcher for {}: {err}",
-                        dir.display()
-                    ),
-                }
-            }
-        }
+        let ancestor_ignores: Vec<_> = ignore_dirs
+            .iter()
+            .filter_map(|dir| build_dir_gitignore(dir, in_git_repo))
+            .collect();
+        let pkg_root_owned = package_root.clone();
+        let child_ignore_cache: std::sync::Mutex<
+            std::collections::HashMap<PathBuf, Option<ignore::gitignore::Gitignore>>,
+        > = std::sync::Mutex::new(std::collections::HashMap::new());
         let skip_build = skip_build_dirs(target_dir, &python_packages);
         let mut builder = WalkBuilder::new(package_root);
         builder
@@ -250,15 +262,45 @@ pub fn write_python_part(
                 if !skip_build(entry) {
                     return false;
                 }
-                let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
-                for gi in ancestor_ignores.iter().rev() {
-                    match gi.matched_path_or_any_parents(entry.path(), is_dir) {
-                        ignore::Match::Ignore(_) => return false,
-                        ignore::Match::Whitelist(_) => return true,
-                        ignore::Match::None => {}
-                    }
+                if ancestor_ignores.is_empty() {
+                    return true;
                 }
-                true
+                let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+                let ancestor_ignored = ancestor_ignores.iter().rev().find_map(|gi| {
+                    match gi.matched_path_or_any_parents(entry.path(), is_dir) {
+                        ignore::Match::Ignore(_) => Some(true),
+                        ignore::Match::Whitelist(_) => Some(false),
+                        ignore::Match::None => None,
+                    }
+                });
+                if ancestor_ignored != Some(true) {
+                    return true;
+                }
+                // Before honoring an ancestor ignore rule, check whether any `.gitignore`
+                // / `.ignore` inside `package_root` overrides it with a `!negation` rule
+                // (preserving git's child-before-parent precedence).
+                let mut cache = child_ignore_cache.lock().unwrap();
+                let mut dir = entry.path().parent();
+                while let Some(d) = dir {
+                    if !d.starts_with(&pkg_root_owned) {
+                        break;
+                    }
+                    let matcher = cache
+                        .entry(d.to_path_buf())
+                        .or_insert_with(|| build_dir_gitignore(d, in_git_repo));
+                    if let Some(gi) = matcher {
+                        match gi.matched_path_or_any_parents(entry.path(), is_dir) {
+                            ignore::Match::Whitelist(_) => return true,
+                            ignore::Match::Ignore(_) => return false,
+                            ignore::Match::None => {}
+                        }
+                    }
+                    if d == pkg_root_owned {
+                        break;
+                    }
+                    dir = d.parent();
+                }
+                false
             });
         for entry in builder.build() {
             let absolute = entry?.into_path();
@@ -871,8 +913,17 @@ Tag: cp315-abi3t-manylinux_2_17_x86_64
         let generated_dir = pkg_dir.join("my_pkg");
         fs::create_dir_all(&generated_dir)?;
         // Anchored pattern relative to `project_root` (mirrors cffi-mixed / uniffi-mixed).
-        fs::write(project_root.join(".gitignore"), "my_pkg/my_pkg\n")?;
+        fs::write(
+            project_root.join(".gitignore"),
+            "my_pkg/my_pkg\n*.generated.py\n",
+        )?;
+        fs::write(pkg_dir.join(".gitignore"), "!keep.generated.py\n")?;
         fs::write(pkg_dir.join("__init__.py"), "# kept\n")?;
+        fs::write(
+            pkg_dir.join("keep.generated.py"),
+            "# whitelisted by child\n",
+        )?;
+        fs::write(pkg_dir.join("drop.generated.py"), "# ignored by project\n")?;
         fs::write(
             generated_dir.join("math.py"),
             "# ignored generated binding\n",
@@ -918,6 +969,14 @@ Tag: cp315-abi3t-manylinux_2_17_x86_64
         assert!(
             wheel.by_name("my_pkg/my_pkg/math.py").is_err(),
             "anchored `my_pkg/my_pkg` in project_root/.gitignore must exclude generated dir"
+        );
+        assert!(
+            wheel.by_name("my_pkg/keep.generated.py").is_ok(),
+            "child `.gitignore` negation `!keep.generated.py` must override project_root/.gitignore"
+        );
+        assert!(
+            wheel.by_name("my_pkg/drop.generated.py").is_err(),
+            "`*.generated.py` in project_root/.gitignore must exclude non-negated files"
         );
         Ok(())
     }

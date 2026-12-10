@@ -655,7 +655,14 @@ impl ElfRepairer {
                 continue;
             }
             if !patchelf_verified {
-                patchelf::verify_patchelf()?;
+                if let Err(err) = patchelf::verify_patchelf() {
+                    eprintln!(
+                        "⚠️ Warning: Failed to set rpath for {}: {}",
+                        aa.artifact.path.display(),
+                        err
+                    );
+                    return Ok(());
+                }
                 patchelf_verified = true;
             }
             let new_rpath = new_rpaths.join(":");

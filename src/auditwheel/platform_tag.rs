@@ -91,6 +91,25 @@ impl fmt::Display for PlatformTag {
     }
 }
 
+fn is_known_linux_arch(arch: &str) -> bool {
+    matches!(
+        arch,
+        "x86_64"
+            | "i686"
+            | "aarch64"
+            | "armv7l"
+            | "armv6l"
+            | "ppc64le"
+            | "ppc64"
+            | "s390x"
+            | "riscv64"
+            | "loongarch64"
+            | "mips64"
+            | "mips64el"
+            | "sparc64"
+    )
+}
+
 impl FromStr for PlatformTag {
     type Err = &'static str;
 
@@ -112,7 +131,8 @@ impl FromStr for PlatformTag {
                         .next()
                         .and_then(|minor| minor.parse::<u16>().ok())
                         .ok_or("invalid musllinux option")?;
-                    if parts.next().is_some() {
+                    let rest: Vec<&str> = parts.collect();
+                    if !rest.is_empty() && !is_known_linux_arch(&rest.join("_")) {
                         return Err("invalid musllinux option");
                     }
                     Ok(PlatformTag::Musllinux { major, minor })
@@ -127,7 +147,8 @@ impl FromStr for PlatformTag {
                         .next()
                         .and_then(|minor| minor.parse::<u16>().ok())
                         .ok_or("invalid manylinux option")?;
-                    if parts.next().is_some() {
+                    let rest: Vec<&str> = parts.collect();
+                    if !rest.is_empty() && !is_known_linux_arch(&rest.join("_")) {
                         return Err("invalid manylinux option");
                     }
                     Ok(PlatformTag::Manylinux { major, minor })
@@ -280,5 +301,29 @@ mod tests {
             CompatibilityTag::from(PlatformTag::Linux).into_platform_tag(),
             Some(PlatformTag::Linux)
         );
+    }
+
+    #[test]
+    fn platform_tag_parses_optional_arch_suffix_and_rejects_junk() {
+        assert_eq!(
+            PlatformTag::from_str("manylinux_2_28_x86_64"),
+            Ok(PlatformTag::Manylinux {
+                major: 2,
+                minor: 28
+            })
+        );
+        assert_eq!(
+            PlatformTag::from_str("manylinux_2_28_aarch64"),
+            Ok(PlatformTag::Manylinux {
+                major: 2,
+                minor: 28
+            })
+        );
+        assert_eq!(
+            PlatformTag::from_str("musllinux_1_2_x86_64"),
+            Ok(PlatformTag::Musllinux { major: 1, minor: 2 })
+        );
+        assert!(PlatformTag::from_str("manylinux_2_28_foo").is_err());
+        assert!(PlatformTag::from_str("musllinux_1_2_bogus").is_err());
     }
 }

@@ -167,29 +167,32 @@ fn resolve_pyproject_metadata_file(
         );
     }
     let source = pyproject_dir.join(path);
-    // Always canonicalize and check containment (even when `path` has no literal `..`)
-    // so an in-tree symlink or Windows NTFS junction cannot escape `allowed_metadata_root`.
-    let canonical_source = dunce::canonicalize(&source).with_context(|| {
-        format!(
-            "Failed to resolve `{field}` path `{}` (expected at `{}`)",
-            path.display(),
-            source.display()
-        )
-    })?;
-    let canonical_allowed_root = dunce::canonicalize(allowed_metadata_root).with_context(|| {
-        format!(
-            "Failed to resolve allowed metadata root `{}`",
-            allowed_metadata_root.display()
-        )
-    })?;
-    if !canonical_source.starts_with(&canonical_allowed_root) {
-        bail!(
-            "`{field}` path `{}` resolves outside allowed metadata root `{}`",
-            path.display(),
-            canonical_allowed_root.display()
-        );
-    }
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        // Canonicalize both paths when `..` is used so relative/symlink escapes
+        // outside `allowed_metadata_root` are rejected while Windows 8.3 short
+        // paths match cleanly. In-tree paths without `..` (e.g. `README.md` or
+        // `LICENSE` symlinked to a workspace root or Nix store) are allowed.
+        let canonical_source = dunce::canonicalize(&source).with_context(|| {
+            format!(
+                "Failed to resolve `{field}` path `{}` (expected at `{}`)",
+                path.display(),
+                source.display()
+            )
+        })?;
+        let canonical_allowed_root =
+            dunce::canonicalize(allowed_metadata_root).with_context(|| {
+                format!(
+                    "Failed to resolve allowed metadata root `{}`",
+                    allowed_metadata_root.display()
+                )
+            })?;
+        if !canonical_source.starts_with(&canonical_allowed_root) {
+            bail!(
+                "`{field}` path `{}` resolves outside allowed metadata root `{}`",
+                path.display(),
+                canonical_allowed_root.display()
+            );
+        }
         Ok(canonical_source)
     } else {
         Ok(source)

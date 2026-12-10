@@ -74,8 +74,8 @@ pub fn find_bridge_with_deps(
                 BridgeModel::Bin(bindings)
             }
             Bindings::PyO3 => {
-                let bindings = find_pyo3_bindings(cargo_metadata, deps, Some(PyO3Crate::PyO3))?
-                    .context("`--bindings pyo3` specified, but `pyo3` was not found in Cargo dependencies")?;
+                let bindings = find_pyo3_bindings(cargo_metadata, deps, None)?
+                    .context("`--bindings pyo3` specified, but neither `pyo3` nor `pyo3-ffi` was found in Cargo dependencies")?;
                 BridgeModel::PyO3(bindings)
             }
             Bindings::PyO3Ffi => {

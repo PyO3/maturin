@@ -80,26 +80,25 @@ pub(super) fn add_pyproject_metadata_files(
     for (field, field_name, path) in project_metadata_paths(project) {
         let mut source = ctx.pyproject_dir.join(path);
         let mut target_relative = path.to_path_buf();
-        let has_parent_dir = parent_relative_metadata_path(field_name, path)?;
-        let canonical_source = dunce::canonicalize(&source).with_context(|| {
-            format!(
-                "Failed to resolve `{field_name}` path `{}` (expected at `{}`)",
-                path.display(),
-                source.display()
-            )
-        })?;
-        if !canonical_source.starts_with(&allowed_metadata_root) {
-            bail!(
-                "`{field_name}` path `{}` resolves outside allowed metadata root `{}`",
-                path.display(),
-                allowed_metadata_root.display()
-            );
-        }
-        if has_parent_dir {
+        if parent_relative_metadata_path(field_name, path)? {
             if ctx.pyproject_dir == ctx.sdist_root {
                 bail!(
                     "`{field_name}` path `{}` must not contain `..` when pyproject.toml is already at the sdist root",
                     path.display()
+                );
+            }
+            let canonical_source = dunce::canonicalize(&source).with_context(|| {
+                format!(
+                    "Failed to resolve `{field_name}` path `{}` (expected at `{}`)",
+                    path.display(),
+                    source.display()
+                )
+            })?;
+            if !canonical_source.starts_with(&allowed_metadata_root) {
+                bail!(
+                    "`{field_name}` path `{}` resolves outside allowed metadata root `{}`",
+                    path.display(),
+                    allowed_metadata_root.display()
                 );
             }
             source = canonical_source;

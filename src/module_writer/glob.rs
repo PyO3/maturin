@@ -108,8 +108,17 @@ fn glob_files<'a>(root: &'a Path, pattern: &str) -> Result<Vec<(PathBuf, &'a Pat
     for entry in glob::glob(&full_pattern.to_string_lossy())
         .with_context(|| format!("Invalid glob pattern: {pattern}"))?
     {
-        let source =
-            entry.with_context(|| format!("Failed to read path matching glob: {pattern}"))?;
+        let source = match entry {
+            Ok(source) => source,
+            Err(err) if err.error().kind() == std::io::ErrorKind::PermissionDenied => {
+                tracing::warn!("Skipping unreadable path matching glob `{pattern}`: {err}");
+                continue;
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("Failed to read path matching glob: {pattern}"));
+            }
+        };
         if source.is_dir() {
             continue;
         }

@@ -369,9 +369,20 @@ fn should_bundle_library(lib: &Library, sysroot: &Path) -> Result<bool> {
 /// needs it).
 fn find_external_libs(
     artifact: impl AsRef<Path>,
-    ld_paths: Vec<PathBuf>,
+    mut ld_paths: Vec<PathBuf>,
     sysroot: &Path,
 ) -> Result<Vec<Library>> {
+    // When analyzing on a macOS host with a non-root `SDKROOT` (e.g. cross-compiling
+    // x86_64 on arm64), `lddtree::DependencyAnalyzer::new(sysroot)` rewrites its default
+    // fallback paths to `$SDKROOT/usr/local/lib`. Preserve `/usr/local/lib` as a fallback
+    // search path on macOS hosts so Intel Homebrew dylibs referenced via `@rpath` or
+    // relative install names are still located.
+    if cfg!(target_os = "macos") && sysroot != Path::new("/") {
+        let usr_local_lib = PathBuf::from("/usr/local/lib");
+        if !ld_paths.contains(&usr_local_lib) {
+            ld_paths.push(usr_local_lib);
+        }
+    }
     let analyzer = lddtree::DependencyAnalyzer::new(sysroot.to_path_buf());
     let analyzer = if ld_paths.is_empty() {
         analyzer

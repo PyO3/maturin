@@ -395,8 +395,13 @@ impl Metadata24 {
                         file,
                     )?;
                     let target = if file.components().any(|c| matches!(c, Component::ParentDir)) {
-                        let allowed_metadata_root =
-                            allowed_metadata_root.normalize()?.into_path_buf();
+                        let allowed_metadata_root = dunce::canonicalize(allowed_metadata_root)
+                            .with_context(|| {
+                                format!(
+                                    "Failed to resolve allowed metadata root `{}`",
+                                    allowed_metadata_root.display()
+                                )
+                            })?;
                         source
                             .strip_prefix(&allowed_metadata_root)
                             .with_context(|| {

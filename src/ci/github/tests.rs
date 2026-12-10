@@ -451,3 +451,23 @@ fn test_generate_github_min_python_minor() {
     assert!(conf_abi3.contains("python-version: \"3.15\""));
     assert!(conf_abi3.contains("python-version: \"3.15t\""));
 }
+
+#[test]
+fn test_generate_emscripten_pytest_uses_hidden_emsdk_cache() {
+    let github_config = GitHubCIConfig {
+        pytest: Some(true),
+        emscripten: Some(PlatformCIConfig::default()),
+        ..Default::default()
+    };
+
+    let conf = render_with_config(
+        &GenerateCI::default(),
+        Some(&github_config),
+        &pyo3_bridge(None),
+        false,
+    );
+
+    assert!(conf.contains("actions-cache-folder: .emsdk-cache\n"));
+    assert!(!conf.contains("actions-cache-folder: emsdk-cache\n"));
+    assert!(conf.contains("python -m pytest\n"));
+}

@@ -453,20 +453,24 @@ pub fn develop(develop_options: DevelopOptions, venv_dir: &Path) -> Result<()> {
     let install_backend = if skip_install {
         None
     } else {
-        let interpreter_executable = if let Some(interp) = build_context.python.interpreter.first()
-        {
-            interp.executable.clone()
+        let checked_interpreter;
+        let interp = if let Some(interp) = build_context.python.interpreter.first() {
+            interp
         } else {
-            PythonInterpreter::check_executable(
+            checked_interpreter = PythonInterpreter::check_executable(
                 &python,
                 &build_context.project.target,
                 build_context.project.bridge(),
             )?
             .ok_or_else(|| {
                 anyhow!("Expected `python` to be a python interpreter inside a virtualenv ಠ_ಠ")
-            })?
-            .executable
+            })?;
+            &checked_interpreter
         };
+        let interpreter_executable = interp
+            .executable()
+            .with_context(|| format!("Cannot install into a virtualenv with {interp}"))?
+            .to_path_buf();
 
         let uv_info = match uv_discovery(uv, is_uv_venv(venv_dir), is_pixi_venv(venv_dir)) {
             UvDiscovery::RequiredGlobal => {

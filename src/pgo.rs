@@ -149,9 +149,10 @@ impl PgoContext {
         let venv_path = venv_dir.path();
 
         // Detect uv: try the binary first, then the Python module
-        let uv = find_uv_python(&python.executable)
-            .or_else(|_| find_uv_bin())
-            .ok();
+        let uv = python
+            .executable()
+            .and_then(|executable| find_uv_python(executable).ok())
+            .or_else(|| find_uv_bin().ok());
 
         // Create venv
         if let Some((uv_path, uv_args)) = &uv {
@@ -166,8 +167,8 @@ impl PgoContext {
             if !status.success() {
                 bail!("Failed to create virtual environment with uv (exit status: {status})");
             }
-        } else if python.runnable {
-            let status = Command::new(&python.executable)
+        } else if let Some(executable) = python.executable() {
+            let status = Command::new(executable)
                 .args(["-m", "venv"])
                 .arg(venv_path)
                 .status()
@@ -178,7 +179,7 @@ impl PgoContext {
         } else {
             bail!(
                 "Python interpreter {} is not runnable, cannot create virtual environment for PGO instrumentation",
-                python.executable.display()
+                python
             );
         }
         debug!("Created temporary venv at {}", venv_path.display());

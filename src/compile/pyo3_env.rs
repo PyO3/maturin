@@ -43,7 +43,9 @@ pub(super) fn should_generate_pyo3_config(
         .stable_abi_for_interpreter(interpreter)
         .is_some()
         && pyo3_version(bridge_model) >= PYO3_TARGET_ABI_PARAMETER_VERSION;
-    bridge_model.is_pyo3() && (force_target_abi || !interpreter.runnable) && !user_pyo3_config_file
+    bridge_model.is_pyo3()
+        && (force_target_abi || !interpreter.runnable())
+        && !user_pyo3_config_file
 }
 
 /// Configure PyO3-related environment variables on the build command.
@@ -82,22 +84,17 @@ pub(super) fn configure_pyo3_env(
     // Setup `PYO3_CONFIG_FILE` if we are cross compiling for pyo3 bindings
     if let Some(interpreter) = python_interpreter {
         // Target python interpreter isn't runnable when cross compiling
-        if interpreter.runnable {
+        if let Some(executable) = interpreter.executable() {
             if bridge_model.is_pyo3() {
-                debug!(
-                    "Setting PYO3_PYTHON to {}",
-                    interpreter.executable.display()
+                debug!("Setting PYO3_PYTHON to {}", executable.display());
+                build_command.env("PYO3_PYTHON", executable).env(
+                    "PYO3_ENVIRONMENT_SIGNATURE",
+                    interpreter.environment_signature(target),
                 );
-                build_command
-                    .env("PYO3_PYTHON", &interpreter.executable)
-                    .env(
-                        "PYO3_ENVIRONMENT_SIGNATURE",
-                        interpreter.environment_signature(),
-                    );
             }
 
             // and legacy pyo3 versions
-            build_command.env("PYTHON_SYS_EXECUTABLE", &interpreter.executable);
+            build_command.env("PYTHON_SYS_EXECUTABLE", executable);
         } else if let Some(host_python) = context.python.host_python.as_ref() {
             if bridge_model.is_pyo3() {
                 debug!(

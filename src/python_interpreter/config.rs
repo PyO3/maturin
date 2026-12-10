@@ -74,7 +74,7 @@ pub(crate) fn python_target_env(
 /// Synthesize the Python extension suffix (`EXT_SUFFIX`) for a target platform,
 /// interpreter implementation, `(major, minor)` version, and ABI tag.
 ///
-/// Shared by [`InterpreterConfig::lookup_one`] and [`InterpreterConfig::from_pyo3_config`]
+/// Shared by [`TargetPythonAbi::lookup_one`] and [`TargetPythonAbi::from_pyo3_config`]
 /// so both paths stay consistent across all OS/interpreter combinations.
 fn synthesize_ext_suffix(
     target: &Target,
@@ -162,9 +162,17 @@ fn synthesize_ext_suffix(
     }
 }
 
-/// Some of the sysconfigdata of Python interpreter we care about
+/// The Python ABI that an extension module is built against: everything PyO3's
+/// config file and the wheel's file names need to know about the *target*
+/// Python.
+///
+/// Values come from the target's sysconfigdata (cross compiling), a
+/// `PYO3_CONFIG_FILE`, maturin's bundled sysconfigs, or a probed interpreter
+/// whose facts were checked against the target during discovery. Properties that
+/// follow from the Rust target alone, such as the pointer width, are deliberately
+/// absent: derive them from [`Target`] so a host interpreter can never supply them.
 #[derive(Debug, Clone, Deserialize, Eq, PartialEq)]
-pub struct InterpreterConfig {
+pub struct TargetPythonAbi {
     /// Python's major version
     pub major: usize,
     /// Python's minor version
@@ -177,13 +185,11 @@ pub struct InterpreterConfig {
     pub abiflags: String,
     /// Suffix to use for extension modules as given by sysconfig.
     pub ext_suffix: String,
-    /// Pointer width
-    pub pointer_width: Option<usize>,
     /// Is GIL disabled, i.e. free-threaded build
     pub gil_disabled: bool,
 }
 
-impl InterpreterConfig {
+impl TargetPythonAbi {
     /// Derive SOABI from an extension suffix.
     ///
     /// For example, `.cpython-314-x86_64-linux-gnu.so` becomes
@@ -263,7 +269,6 @@ impl InterpreterConfig {
             interpreter_kind: python_impl,
             abiflags: normalized_abiflags,
             ext_suffix,
-            pointer_width: Some(target.pointer_width()),
             gil_disabled,
         })
     }
@@ -297,7 +302,7 @@ impl InterpreterConfig {
         configs
     }
 
-    /// Construct a new InterpreterConfig from a pyo3 config file
+    /// Construct a new TargetPythonAbi from a pyo3 config file
     pub fn from_pyo3_config(config_file: &Path, target: &Target) -> Result<Self> {
         let config_file = fs::File::open(config_file)?;
         let reader = BufReader::new(config_file);
@@ -321,7 +326,6 @@ impl InterpreterConfig {
         let mut abiflags: Option<String> = None;
         let mut ext_suffix = None;
         let mut abi_tag = None;
-        let mut pointer_width = None;
         let mut build_flags: Option<String> = None;
 
         for (i, line) in lines.enumerate() {
@@ -339,7 +343,6 @@ impl InterpreterConfig {
                 "abiflags" => parse_value!(abiflags, value),
                 "ext_suffix" => parse_value!(ext_suffix, value),
                 "abi_tag" => parse_value!(abi_tag, value),
-                "pointer_width" => parse_value!(pointer_width, value),
                 "build_flags" => parse_value!(build_flags, value),
                 _ => continue,
             }
@@ -411,7 +414,6 @@ impl InterpreterConfig {
             interpreter_kind,
             abiflags,
             ext_suffix,
-            pointer_width,
             gil_disabled,
         })
     }
@@ -499,10 +501,8 @@ suppress_build_script_link_lines=false"#,
             )
             .unwrap();
         }
-        // Always describe the *target*: `self.pointer_width` may have been
-        // measured by a host interpreter (`struct.calcsize("P")`), which says
-        // nothing about a cross-compilation target. Native mismatches are
-        // rejected during interpreter discovery instead.
+        // The pointer width is a property of the target, never of whichever
+        // interpreter maturin probed (see `TargetPythonAbi` docs).
         write!(content, "\npointer_width={}", target.pointer_width()).unwrap();
         if let Ok(lib_dir) = std::env::var("PYO3_CROSS_LIB_DIR") {
             write!(content, "\nlib_dir={}", lib_dir).unwrap();
@@ -534,7 +534,7 @@ mod tests {
             let file = tempfile::NamedTempFile::new().unwrap();
             fs::write(file.path(), format!("version=3.14\n{settings}")).unwrap();
             dbg!(settings, flags);
-            let config = InterpreterConfig::from_pyo3_config(file.path(), &target).unwrap();
+            let config = TargetPythonAbi::from_pyo3_config(file.path(), &target).unwrap();
             assert_eq!(config.abiflags, flags, "{settings}");
             assert_eq!(config.gil_disabled, flags.contains('t'));
             assert_eq!(
@@ -549,7 +549,7 @@ mod tests {
                 format!("version=3.7\nbuild_flags=Py_DEBUG\n{settings}"),
             )
             .unwrap();
-            let config = InterpreterConfig::from_pyo3_config(file.path(), &target).unwrap();
+            let config = TargetPythonAbi::from_pyo3_config(file.path(), &target).unwrap();
             assert_eq!(config.abiflags, "dm");
             assert_eq!(config.ext_suffix, ".cpython-37dm-x86_64-linux-gnu.so");
         }
@@ -568,7 +568,7 @@ mod tests {
             let file = tempfile::NamedTempFile::new().unwrap();
             fs::write(file.path(), settings).unwrap();
             assert!(
-                InterpreterConfig::from_pyo3_config(file.path(), &target).is_err(),
+                TargetPythonAbi::from_pyo3_config(file.path(), &target).is_err(),
                 "{settings}"
             );
         }
@@ -587,18 +587,14 @@ mod tests {
         ] {
             let target = Target::from_resolved_target_triple(triple).unwrap();
             for flags in ["", "d", "t", "td"] {
-                let config = InterpreterConfig::lookup_one(
-                    &target,
-                    InterpreterKind::CPython,
-                    (3, 14),
-                    flags,
-                )
-                .unwrap();
+                let config =
+                    TargetPythonAbi::lookup_one(&target, InterpreterKind::CPython, (3, 14), flags)
+                        .unwrap();
                 assert_eq!(config.abiflags, flags, "{triple}");
                 assert_eq!(config.gil_disabled, flags.contains('t'), "{triple}");
             }
             assert!(
-                InterpreterConfig::lookup_one(&target, InterpreterKind::PyPy, (3, 14), "t",)
+                TargetPythonAbi::lookup_one(&target, InterpreterKind::PyPy, (3, 14), "t",)
                     .is_none()
             );
         }
@@ -615,7 +611,7 @@ mod tests {
             let target = Target::from_resolved_target_triple(triple).unwrap();
             for flags in ["d", "dm"] {
                 let config =
-                    InterpreterConfig::lookup_one(&target, InterpreterKind::CPython, (3, 7), flags)
+                    TargetPythonAbi::lookup_one(&target, InterpreterKind::CPython, (3, 7), flags)
                         .unwrap();
                 assert_eq!(config.abiflags, "dm", "{triple}");
                 assert!(!config.gil_disabled);
@@ -626,7 +622,7 @@ mod tests {
     #[test]
     fn test_well_known_sysconfigs_linux() {
         // CPython
-        let sysconfig = InterpreterConfig::lookup_one(
+        let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap(),
             InterpreterKind::CPython,
             (3, 10),
@@ -635,7 +631,7 @@ mod tests {
         .unwrap();
         assert_eq!(sysconfig.ext_suffix, ".cpython-310-x86_64-linux-gnu.so");
 
-        let sysconfig = InterpreterConfig::lookup_one(
+        let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("i686-unknown-linux-gnu").unwrap(),
             InterpreterKind::CPython,
             (3, 10),
@@ -644,7 +640,7 @@ mod tests {
         .unwrap();
         assert_eq!(sysconfig.ext_suffix, ".cpython-310-i386-linux-gnu.so");
 
-        let sysconfig = InterpreterConfig::lookup_one(
+        let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("aarch64-unknown-linux-gnu").unwrap(),
             InterpreterKind::CPython,
             (3, 10),
@@ -653,7 +649,7 @@ mod tests {
         .unwrap();
         assert_eq!(sysconfig.ext_suffix, ".cpython-310-aarch64-linux-gnu.so");
 
-        let sysconfig = InterpreterConfig::lookup_one(
+        let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("armv7-unknown-linux-gnueabihf").unwrap(),
             InterpreterKind::CPython,
             (3, 10),
@@ -662,7 +658,7 @@ mod tests {
         .unwrap();
         assert_eq!(sysconfig.ext_suffix, ".cpython-310-arm-linux-gnueabihf.so");
 
-        let sysconfig = InterpreterConfig::lookup_one(
+        let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("arm-unknown-linux-gnueabihf").unwrap(),
             InterpreterKind::CPython,
             (3, 10),
@@ -671,7 +667,7 @@ mod tests {
         .unwrap();
         assert_eq!(sysconfig.ext_suffix, ".cpython-310-arm-linux-gnueabihf.so");
 
-        let sysconfig = InterpreterConfig::lookup_one(
+        let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("powerpc64le-unknown-linux-gnu").unwrap(),
             InterpreterKind::CPython,
             (3, 10),
@@ -683,7 +679,7 @@ mod tests {
             ".cpython-310-powerpc64le-linux-gnu.so"
         );
 
-        let sysconfig = InterpreterConfig::lookup_one(
+        let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("powerpc-unknown-linux-gnu").unwrap(),
             InterpreterKind::CPython,
             (3, 10),
@@ -692,7 +688,7 @@ mod tests {
         .unwrap();
         assert_eq!(sysconfig.ext_suffix, ".cpython-310-powerpc-linux-gnu.so");
 
-        let sysconfig = InterpreterConfig::lookup_one(
+        let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("mips64-unknown-linux-gnu").unwrap(),
             InterpreterKind::CPython,
             (3, 10),
@@ -704,7 +700,7 @@ mod tests {
             ".cpython-310-mips64-linux-gnuabi64.so"
         );
 
-        let sysconfig = InterpreterConfig::lookup_one(
+        let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("mips-unknown-linux-gnu").unwrap(),
             InterpreterKind::CPython,
             (3, 10),
@@ -713,7 +709,7 @@ mod tests {
         .unwrap();
         assert_eq!(sysconfig.ext_suffix, ".cpython-310-mips-linux-gnu.so");
 
-        let sysconfig = InterpreterConfig::lookup_one(
+        let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("s390x-unknown-linux-gnu").unwrap(),
             InterpreterKind::CPython,
             (3, 10),
@@ -723,7 +719,7 @@ mod tests {
         assert_eq!(sysconfig.ext_suffix, ".cpython-310-s390x-linux-gnu.so");
 
         // PyPy
-        let sysconfig = InterpreterConfig::lookup_one(
+        let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap(),
             InterpreterKind::PyPy,
             (3, 9),
@@ -733,7 +729,7 @@ mod tests {
         assert_eq!(sysconfig.abiflags, "");
         assert_eq!(sysconfig.ext_suffix, ".pypy39-pp73-x86_64-linux-gnu.so");
 
-        let sysconfig = InterpreterConfig::lookup_one(
+        let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap(),
             InterpreterKind::PyPy,
             (3, 12),
@@ -742,7 +738,7 @@ mod tests {
         .unwrap();
         assert_eq!(sysconfig.ext_suffix, ".pypy312-pp80-x86_64-linux-gnu.so");
 
-        let sysconfig = InterpreterConfig::lookup_one(
+        let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("i686-unknown-linux-gnu").unwrap(),
             InterpreterKind::PyPy,
             (3, 9),
@@ -751,7 +747,7 @@ mod tests {
         .unwrap();
         assert_eq!(sysconfig.ext_suffix, ".pypy39-pp73-x86-linux-gnu.so");
 
-        let sysconfig = InterpreterConfig::lookup_one(
+        let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("aarch64-unknown-linux-gnu").unwrap(),
             InterpreterKind::PyPy,
             (3, 9),
@@ -760,7 +756,7 @@ mod tests {
         .unwrap();
         assert_eq!(sysconfig.ext_suffix, ".pypy39-pp73-aarch64-linux-gnu.so");
 
-        let sysconfig = InterpreterConfig::lookup_one(
+        let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("armv7-unknown-linux-gnueabihf").unwrap(),
             InterpreterKind::PyPy,
             (3, 9),
@@ -769,7 +765,7 @@ mod tests {
         .unwrap();
         assert_eq!(sysconfig.ext_suffix, ".pypy39-pp73-arm-linux-gnu.so");
 
-        let sysconfig = InterpreterConfig::lookup_one(
+        let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("arm-unknown-linux-gnueabihf").unwrap(),
             InterpreterKind::PyPy,
             (3, 9),
@@ -778,7 +774,7 @@ mod tests {
         .unwrap();
         assert_eq!(sysconfig.ext_suffix, ".pypy39-pp73-arm-linux-gnu.so");
 
-        let sysconfig = InterpreterConfig::lookup_one(
+        let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("powerpc64le-unknown-linux-gnu").unwrap(),
             InterpreterKind::PyPy,
             (3, 9),
@@ -787,7 +783,7 @@ mod tests {
         .unwrap();
         assert_eq!(sysconfig.ext_suffix, ".pypy39-pp73-ppc_64-linux-gnu.so");
 
-        let sysconfig = InterpreterConfig::lookup_one(
+        let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("s390x-unknown-linux-gnu").unwrap(),
             InterpreterKind::PyPy,
             (3, 9),
@@ -800,7 +796,7 @@ mod tests {
     #[test]
     fn test_well_known_sysconfigs_macos() {
         // CPython
-        let sysconfig = InterpreterConfig::lookup_one(
+        let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("x86_64-apple-darwin").unwrap(),
             InterpreterKind::CPython,
             (3, 10),
@@ -809,7 +805,7 @@ mod tests {
         .unwrap();
         assert_eq!(sysconfig.ext_suffix, ".cpython-310-darwin.so");
 
-        let sysconfig = InterpreterConfig::lookup_one(
+        let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("aarch64-apple-darwin").unwrap(),
             InterpreterKind::CPython,
             (3, 10),
@@ -818,7 +814,7 @@ mod tests {
         .unwrap();
         assert_eq!(sysconfig.ext_suffix, ".cpython-310-darwin.so");
 
-        let sysconfig = InterpreterConfig::lookup_one(
+        let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("x86_64-apple-darwin").unwrap(),
             InterpreterKind::CPython,
             (3, 7),
@@ -829,7 +825,7 @@ mod tests {
         assert_eq!(sysconfig.ext_suffix, ".cpython-37m-darwin.so");
 
         // PyPy
-        let sysconfig = InterpreterConfig::lookup_one(
+        let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("x86_64-apple-darwin").unwrap(),
             InterpreterKind::PyPy,
             (3, 9),
@@ -839,7 +835,7 @@ mod tests {
         assert_eq!(sysconfig.abiflags, "");
         assert_eq!(sysconfig.ext_suffix, ".pypy39-pp73-darwin.so");
 
-        let sysconfig = InterpreterConfig::lookup_one(
+        let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("aarch64-apple-darwin").unwrap(),
             InterpreterKind::PyPy,
             (3, 9),
@@ -848,7 +844,7 @@ mod tests {
         .unwrap();
         assert_eq!(sysconfig.ext_suffix, ".pypy39-pp73-darwin.so");
 
-        let sysconfig = InterpreterConfig::lookup_one(
+        let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("aarch64-apple-darwin").unwrap(),
             InterpreterKind::PyPy,
             (3, 12),
@@ -861,7 +857,7 @@ mod tests {
     #[test]
     fn test_well_known_sysconfigs_windows() {
         // CPython
-        let sysconfig = InterpreterConfig::lookup_one(
+        let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("x86_64-pc-windows-msvc").unwrap(),
             InterpreterKind::CPython,
             (3, 10),
@@ -870,7 +866,7 @@ mod tests {
         .unwrap();
         assert_eq!(sysconfig.ext_suffix, ".cp310-win_amd64.pyd");
 
-        let sysconfig = InterpreterConfig::lookup_one(
+        let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("i686-pc-windows-msvc").unwrap(),
             InterpreterKind::CPython,
             (3, 10),
@@ -879,7 +875,7 @@ mod tests {
         .unwrap();
         assert_eq!(sysconfig.ext_suffix, ".cp310-win32.pyd");
 
-        let sysconfig = InterpreterConfig::lookup_one(
+        let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("aarch64-pc-windows-msvc").unwrap(),
             InterpreterKind::CPython,
             (3, 10),
@@ -889,7 +885,7 @@ mod tests {
         assert_eq!(sysconfig.ext_suffix, ".cp310-win_arm64.pyd");
 
         // PyPy
-        let sysconfig = InterpreterConfig::lookup_one(
+        let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("x86_64-pc-windows-msvc").unwrap(),
             InterpreterKind::PyPy,
             (3, 9),
@@ -898,7 +894,7 @@ mod tests {
         .unwrap();
         assert_eq!(sysconfig.ext_suffix, ".pypy39-pp73-win_amd64.pyd");
 
-        let sysconfig = InterpreterConfig::lookup_one(
+        let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("x86_64-pc-windows-msvc").unwrap(),
             InterpreterKind::PyPy,
             (3, 12),
@@ -911,7 +907,7 @@ mod tests {
     #[test]
     fn test_well_known_sysconfigs_freebsd() {
         // CPython
-        let sysconfig = InterpreterConfig::lookup_one(
+        let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("x86_64-unknown-freebsd").unwrap(),
             InterpreterKind::CPython,
             (3, 7),
@@ -921,7 +917,7 @@ mod tests {
         assert_eq!(sysconfig.abiflags, "m");
         assert_eq!(sysconfig.ext_suffix, ".so");
 
-        let sysconfig = InterpreterConfig::lookup_one(
+        let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("x86_64-unknown-freebsd").unwrap(),
             InterpreterKind::CPython,
             (3, 10),
@@ -931,7 +927,7 @@ mod tests {
         assert_eq!(sysconfig.abiflags, "");
         assert_eq!(sysconfig.ext_suffix, ".cpython-310.so");
 
-        let sysconfig = InterpreterConfig::lookup_one(
+        let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("i686-unknown-freebsd").unwrap(),
             InterpreterKind::CPython,
             (3, 10),
@@ -940,7 +936,7 @@ mod tests {
         .unwrap();
         assert_eq!(sysconfig.ext_suffix, ".cpython-310.so");
 
-        let sysconfig = InterpreterConfig::lookup_one(
+        let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("aarch64-unknown-freebsd").unwrap(),
             InterpreterKind::CPython,
             (3, 10),
@@ -949,7 +945,7 @@ mod tests {
         .unwrap();
         assert_eq!(sysconfig.ext_suffix, ".cpython-310.so");
 
-        let sysconfig = InterpreterConfig::lookup_one(
+        let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("armv7-unknown-freebsd").unwrap(),
             InterpreterKind::CPython,
             (3, 10),
@@ -962,7 +958,7 @@ mod tests {
     #[test]
     fn test_well_known_sysconfigs_netbsd() {
         // CPython
-        let sysconfig = InterpreterConfig::lookup_one(
+        let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("x86_64-unknown-netbsd").unwrap(),
             InterpreterKind::CPython,
             (3, 7),
@@ -972,7 +968,7 @@ mod tests {
         assert_eq!(sysconfig.abiflags, "");
         assert_eq!(sysconfig.ext_suffix, ".so");
 
-        let sysconfig = InterpreterConfig::lookup_one(
+        let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("x86_64-unknown-netbsd").unwrap(),
             InterpreterKind::CPython,
             (3, 10),
@@ -985,7 +981,7 @@ mod tests {
     #[test]
     fn test_well_known_sysconfigs_openbsd() {
         // CPython
-        let sysconfig = InterpreterConfig::lookup_one(
+        let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("x86_64-unknown-openbsd").unwrap(),
             InterpreterKind::CPython,
             (3, 10),
@@ -994,7 +990,7 @@ mod tests {
         .unwrap();
         assert_eq!(sysconfig.ext_suffix, ".cpython-310.so");
 
-        let sysconfig = InterpreterConfig::lookup_one(
+        let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("i686-unknown-openbsd").unwrap(),
             InterpreterKind::CPython,
             (3, 10),
@@ -1003,7 +999,7 @@ mod tests {
         .unwrap();
         assert_eq!(sysconfig.ext_suffix, ".cpython-310.so");
 
-        let sysconfig = InterpreterConfig::lookup_one(
+        let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("aarch64-unknown-openbsd").unwrap(),
             InterpreterKind::CPython,
             (3, 10),
@@ -1016,7 +1012,7 @@ mod tests {
     #[test]
     fn test_well_known_sysconfigs_emscripten() {
         // CPython
-        let sysconfig = InterpreterConfig::lookup_one(
+        let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("wasm32-unknown-emscripten").unwrap(),
             InterpreterKind::CPython,
             (3, 10),
@@ -1031,7 +1027,7 @@ mod tests {
     fn test_pyo3_config_file() {
         let target = Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
         let sysconfig =
-            InterpreterConfig::lookup_one(&target, InterpreterKind::CPython, (3, 10), "").unwrap();
+            TargetPythonAbi::lookup_one(&target, InterpreterKind::CPython, (3, 10), "").unwrap();
         let config_file = sysconfig.pyo3_config_file(&target, None, false);
         let expected = expect![[r#"
             implementation=CPython
@@ -1054,7 +1050,7 @@ mod tests {
         expected.assert_eq(&config_file);
 
         let sysconfig =
-            InterpreterConfig::lookup_one(&target, InterpreterKind::CPython, (3, 15), "").unwrap();
+            TargetPythonAbi::lookup_one(&target, InterpreterKind::CPython, (3, 15), "").unwrap();
         let config_file =
             sysconfig.pyo3_config_file(&target, Some(StableAbi::from_abi3_version(3, 10)), true);
         let expected = expect![[r#"
@@ -1082,21 +1078,20 @@ mod tests {
 
     #[test]
     fn test_pyo3_config_file_pointer_width_follows_target() {
-        // A config carrying a host-measured width (64-bit host Python) or none
-        // at all must still describe the 32-bit cross target.
-        for (triple, host_width) in [
-            ("armv7-unknown-linux-gnueabihf", Some(64)),
-            ("wasm32-unknown-emscripten", Some(64)),
-            ("i686-unknown-linux-gnu", None),
+        // Built from a 64-bit host's ext_suffix, but the config must still
+        // describe the 32-bit target: the width comes from `Target` alone.
+        for triple in [
+            "armv7-unknown-linux-gnueabihf",
+            "wasm32-unknown-emscripten",
+            "i686-unknown-linux-gnu",
         ] {
             let target = Target::from_resolved_target_triple(triple).unwrap();
-            let config = InterpreterConfig {
+            let config = TargetPythonAbi {
                 major: 3,
                 minor: 13,
                 interpreter_kind: InterpreterKind::CPython,
                 abiflags: String::new(),
                 ext_suffix: ".cpython-313-x86_64-linux-gnu.so".to_string(),
-                pointer_width: host_width,
                 gil_disabled: false,
             };
             for use_target_abi in [false, true] {
@@ -1114,7 +1109,7 @@ mod tests {
     fn test_pyo3_config_file_free_threaded_python_3_13() {
         let target = Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
         let sysconfig =
-            InterpreterConfig::lookup_one(&target, InterpreterKind::CPython, (3, 13), "t").unwrap();
+            TargetPythonAbi::lookup_one(&target, InterpreterKind::CPython, (3, 13), "t").unwrap();
         assert_eq!(sysconfig.ext_suffix, ".cpython-313t-x86_64-linux-gnu.so");
         let config_file = sysconfig.pyo3_config_file(&target, None, false);
         let expected = expect![[r#"
@@ -1142,7 +1137,7 @@ mod tests {
     fn test_pyo3_config_file_musl_python_3_11() {
         let target = Target::from_resolved_target_triple("x86_64-unknown-linux-musl").unwrap();
         let sysconfig =
-            InterpreterConfig::lookup_one(&target, InterpreterKind::CPython, (3, 11), "").unwrap();
+            TargetPythonAbi::lookup_one(&target, InterpreterKind::CPython, (3, 11), "").unwrap();
         assert_eq!(sysconfig.ext_suffix, ".cpython-311-x86_64-linux-musl.so");
         let config_file = sysconfig.pyo3_config_file(&target, None, false);
         let expected = expect![[r#"
@@ -1169,13 +1164,12 @@ mod tests {
     #[test]
     fn test_pyo3_config_file_android() {
         let target = Target::from_resolved_target_triple("aarch64-linux-android").unwrap();
-        let config = InterpreterConfig {
+        let config = TargetPythonAbi {
             major: 3,
             minor: 14,
             interpreter_kind: InterpreterKind::CPython,
             abiflags: String::new(),
             ext_suffix: ".cpython-314-aarch64-linux-android.so".to_string(),
-            pointer_width: Some(64),
             gil_disabled: false,
         };
         // Non-abi3: links against version-specific libpython3.14.so
@@ -1233,13 +1227,12 @@ mod tests {
     #[test]
     fn test_pyo3_config_file_ios() {
         let target = Target::from_resolved_target_triple("aarch64-apple-ios-sim").unwrap();
-        let config = InterpreterConfig {
+        let config = TargetPythonAbi {
             major: 3,
             minor: 13,
             interpreter_kind: InterpreterKind::CPython,
             abiflags: String::new(),
             ext_suffix: ".cpython-313-iphonesimulator.so".to_string(),
-            pointer_width: Some(64),
             gil_disabled: false,
         };
         // Non-abi3: links against version-specific libpython3.13.dylib
@@ -1287,13 +1280,12 @@ mod tests {
     #[test]
     fn test_pyo3_config_file_aix() {
         let target = Target::from_resolved_target_triple("powerpc64-ibm-aix").unwrap();
-        let config = InterpreterConfig {
+        let config = TargetPythonAbi {
             major: 3,
             minor: 13,
             interpreter_kind: InterpreterKind::CPython,
             abiflags: String::new(),
             ext_suffix: ".cpython-313.so".to_string(),
-            pointer_width: Some(64),
             gil_disabled: false,
         };
         // Non-abi3: links against version-specific libpython3.13.so

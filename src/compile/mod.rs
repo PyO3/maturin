@@ -540,7 +540,7 @@ mod tests {
         linker::{configure_android_pyo3_linker_args, configure_platform_linker_args},
     };
     use crate::bridge::{PyO3, PyO3Crate, StableAbi};
-    use crate::python_interpreter::{InterpreterConfig, InterpreterKind};
+    use crate::python_interpreter::{InterpreterKind, TargetPythonAbi};
     use crate::{BridgeModel, PythonInterpreter, Target};
     use std::path::PathBuf;
 
@@ -562,22 +562,19 @@ mod tests {
 
     fn interpreter(ext_suffix: &str) -> PythonInterpreter {
         PythonInterpreter {
-            config: InterpreterConfig {
+            abi: TargetPythonAbi {
                 major: 3,
                 minor: 13,
                 interpreter_kind: InterpreterKind::CPython,
                 abiflags: String::new(),
                 ext_suffix: ext_suffix.to_string(),
-                pointer_width: Some(64),
                 gil_disabled: false,
             },
-            executable: PathBuf::new(),
-            platform: None,
-            runnable: false,
             implementation_name: "cpython".to_string(),
             soabi: None,
             soabi_platform: None,
             lib_dir: None,
+            probe: None,
         }
     }
 
@@ -715,7 +712,10 @@ mod tests {
 
     fn android_interpreter(runnable: bool) -> PythonInterpreter {
         let mut interp = interpreter(".cpython-314-aarch64-linux-android.so");
-        interp.runnable = runnable;
+        interp.probe = runnable.then(|| crate::python_interpreter::InterpreterProbe {
+            executable: PathBuf::from("python3"),
+            platform: None,
+        });
         interp
     }
 
@@ -786,7 +786,7 @@ mod tests {
     #[test]
     fn android_pyo3_abi3_pypy_omits_no_as_needed() {
         let mut interp = android_interpreter(false);
-        interp.config.interpreter_kind = InterpreterKind::PyPy;
+        interp.abi.interpreter_kind = InterpreterKind::PyPy;
         let args = android_linker_args(
             &pyo3_bridge(Some(StableAbi::from_abi3_version(3, 9))),
             &interp,

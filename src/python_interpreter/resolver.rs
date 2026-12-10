@@ -17,7 +17,7 @@
 use super::cross_compile::{
     find_build_details, find_sysconfigdata, parse_build_details_json_file, parse_sysconfigdata,
 };
-use super::{InterpreterConfig, InterpreterKind, PythonInterpreter};
+use super::{InterpreterKind, PythonInterpreter, TargetPythonAbi};
 use crate::python_interpreter::abiflags::{default_abiflags, validate_abiflags};
 use crate::{BridgeModel, StableAbiKind, Target};
 use anyhow::{Context, Result, bail, format_err};
@@ -61,7 +61,7 @@ impl Candidate {
         interps
             .into_iter()
             .map(|interpreter| {
-                let source = if interpreter.runnable {
+                let source = if interpreter.runnable() {
                     CandidateSource::Executable
                 } else {
                     CandidateSource::Sysconfig
@@ -263,7 +263,7 @@ impl<'a> InterpreterResolver<'a> {
     fn resolve_pyo3(&self, pyo3: &PyO3) -> Result<(Vec<PythonInterpreter>, Option<PathBuf>)> {
         // Step 1: PYO3_CONFIG_FILE is an explicit override that trumps everything
         if let Some(config_file) = env::var_os("PYO3_CONFIG_FILE") {
-            let config = InterpreterConfig::from_pyo3_config(config_file.as_ref(), self.target)
+            let config = TargetPythonAbi::from_pyo3_config(config_file.as_ref(), self.target)
                 .context("Invalid PYO3_CONFIG_FILE")?;
             return Ok((vec![PythonInterpreter::from_config(config)], None));
         }
@@ -280,7 +280,9 @@ impl<'a> InterpreterResolver<'a> {
         let (candidates, host_python_interp) = self.discover_candidates(fixed_abi3)?;
 
         // Capture host_python for the caller to set PYO3_PYTHON
-        let host_python = host_python_interp.as_ref().map(|h| h.executable.clone());
+        let host_python = host_python_interp
+            .as_ref()
+            .and_then(|h| h.executable().map(Path::to_path_buf));
 
         // Step 3-4: Filter and finalize (differs for abi3 vs non-abi3)
         let interpreters = if let Some((major, minor)) = fixed_abi3 {
@@ -349,17 +351,15 @@ impl<'a> InterpreterResolver<'a> {
             eprintln!("🐍 Using build-details.json for cross-compiling preparation");
             let config = parse_build_details_json_file(&build_details_path)?;
             let host_python = self.find_host_python()?;
-            let soabi = InterpreterConfig::soabi_from_ext_suffix(&config.ext_suffix);
+            let soabi = TargetPythonAbi::soabi_from_ext_suffix(&config.ext_suffix);
             let implementation_name = config.interpreter_kind.to_string().to_ascii_lowercase();
             let interp = PythonInterpreter {
-                config,
-                executable: PathBuf::new(),
-                platform: None,
-                runnable: false,
+                abi: config,
                 implementation_name,
                 soabi,
                 soabi_platform: None,
                 lib_dir: None,
+                probe: None,
             };
             Ok((
                 vec![Candidate {
@@ -828,7 +828,7 @@ impl<'a> InterpreterResolver<'a> {
                     continue;
                 }
             };
-            let sysconfig = InterpreterConfig::lookup_one(
+            let sysconfig = TargetPythonAbi::lookup_one(
                 self.target,
                 spec.kind,
                 (spec.major, spec.minor),
@@ -907,22 +907,19 @@ impl<'a> InterpreterResolver<'a> {
             default_abiflags(minor, gil_disabled, debug)
         };
         Ok(PythonInterpreter {
-            config: InterpreterConfig {
+            abi: TargetPythonAbi {
                 major,
                 minor,
                 interpreter_kind,
                 abiflags,
                 ext_suffix: ext_suffix.to_string(),
-                pointer_width: None,
                 gil_disabled,
             },
-            executable: PathBuf::new(),
-            platform: None,
-            runnable: false,
             implementation_name: interpreter_kind.to_string().to_ascii_lowercase(),
             soabi: soabi.cloned(),
             soabi_platform,
             lib_dir: None,
+            probe: None,
         })
     }
 

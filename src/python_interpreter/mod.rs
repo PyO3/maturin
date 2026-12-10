@@ -1,4 +1,4 @@
-pub use self::config::InterpreterConfig;
+pub use self::config::TargetPythonAbi;
 use self::config::{python_ext_arch, python_target_env};
 use crate::bridge::{ABI3T_MINIMUM_PYTHON_MINOR, InterpreterAbiInfo, StableAbiKind};
 pub use crate::bridge::{
@@ -47,8 +47,8 @@ pub(crate) fn default_soabi_platform(target: &Target) -> Option<String> {
 /// `.abi3-x86_64-linux-gnu.so` (gh-122931), so the platform is only added when the
 /// stable ABI minimum version is 3.15 or newer; older Pythons reject such filenames.
 ///
-/// The interpreter's `SOABI_PLATFORM` is only used when it describes the target,
-/// i.e. when not cross compiling or when it was read from the target's sysconfig.
+/// The interpreter's `SOABI_PLATFORM` is used when present: discovery only keeps
+/// it when it describes the target.
 pub(crate) fn stable_abi_extension_suffix(
     target: &Target,
     kind: StableAbiKind,
@@ -62,7 +62,6 @@ pub(crate) fn stable_abi_extension_suffix(
         return format!(".{kind}.so");
     }
     let soabi_platform = interpreter
-        .filter(|interp| !target.cross_compiling() || !interp.runnable)
         .and_then(|interp| {
             interp
                 .soabi_platform
@@ -133,45 +132,62 @@ impl FromStr for InterpreterKind {
     }
 }
 
-/// The location and version of an interpreter
+/// What running a Python interpreter reported about itself.
+///
+/// These facts describe the machine and installation the interpreter runs on,
+/// which is not necessarily the build target. They are used to *run* Python
+/// (pip, uv, venvs, cffi) and are never copied into [`TargetPythonAbi`]
+/// without a check against the target (see `discovery::from_metadata_message`).
 #[derive(Debug, Clone, Eq, PartialEq)]
-pub struct PythonInterpreter {
-    /// Python's sysconfig
-    /// Python's major version
-    pub config: InterpreterConfig,
+pub struct InterpreterProbe {
     /// Path to the python interpreter, e.g. /usr/bin/python3.6
     ///
     /// Just the name of the binary in PATH does also work, e.g. `python3.5`
     pub executable: PathBuf,
-    /// Comes from `sysconfig.get_platform()`
+    /// Normalized `sysconfig.get_platform()`, e.g. `linux_x86_64` or `win_amd64`.
     ///
-    /// Note that this can be `None` when cross compiling
+    /// `None` on macOS, where the platform tag is derived from the deployment
+    /// target instead.
     pub platform: Option<String>,
-    /// Is this interpreter runnable
-    ///
-    /// When cross compile the target interpreter isn't runnable,
-    /// and it's `executable` is empty
-    pub runnable: bool,
-    /// Comes from `sys.platform.name`
+}
+
+/// A Python interpreter that maturin builds for.
+///
+/// Every field except [`probe`](Self::probe) describes the build *target*.
+/// `probe` is present only when maturin found an interpreter it can run.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct PythonInterpreter {
+    /// The target Python ABI
+    pub abi: TargetPythonAbi,
+    /// Comes from `sys.implementation.name`
     pub implementation_name: String,
     /// Comes from sysconfig var `SOABI`
     pub soabi: Option<String>,
-    /// Comes from sysconfig var `SOABI_PLATFORM` (Python 3.15+)
-    pub soabi_platform: Option<String>,
-    /// Comes from sysconfig var `LIBDIR`
+    /// Comes from sysconfig var `SOABI_PLATFORM` (Python 3.15+).
     ///
-    /// Only populated for runnable interpreters (including cross-compilation
-    /// venvs, such as the iOS cross-venvs used by cibuildwheel).
+    /// Only set when it describes the target: read from the target's
+    /// sysconfig, or reported by a probed interpreter in a native build.
+    pub soabi_platform: Option<String>,
+    /// Directory PyO3 should search for libpython, from sysconfig var `LIBDIR`.
+    ///
+    /// Only set on targets where PyO3 links libpython (iOS, Android, AIX,
+    /// Cygwin) and the probed interpreter's `LIBDIR` belongs to the target.
     pub lib_dir: Option<String>,
+    /// What the interpreter reported about itself, if maturin can run it.
+    ///
+    /// `None` for interpreters derived from sysconfigdata, `PYO3_CONFIG_FILE`
+    /// or bundled data, which happens when cross compiling or building abi3
+    /// wheels without a matching interpreter.
+    pub probe: Option<InterpreterProbe>,
 }
 
 impl InterpreterAbiInfo for PythonInterpreter {
     fn major(&self) -> usize {
-        self.config.major
+        self.abi.major
     }
 
     fn minor(&self) -> usize {
-        self.config.minor
+        self.abi.minor
     }
 
     fn implementation_name(&self) -> &str {
@@ -184,14 +200,24 @@ impl InterpreterAbiInfo for PythonInterpreter {
 }
 
 impl Deref for PythonInterpreter {
-    type Target = InterpreterConfig;
+    type Target = TargetPythonAbi;
 
     fn deref(&self) -> &Self::Target {
-        &self.config
+        &self.abi
     }
 }
 
 impl PythonInterpreter {
+    /// Can maturin run this interpreter?
+    pub fn runnable(&self) -> bool {
+        self.probe.is_some()
+    }
+
+    /// The interpreter's executable, if maturin can run it.
+    pub fn executable(&self) -> Option<&Path> {
+        self.probe.as_ref().map(|probe| probe.executable.as_path())
+    }
+
     /// Does this interpreter have PEP 384 stable api aka. abi3 support?
     pub fn has_abi3(&self) -> bool {
         if self.implementation_name.parse::<InterpreterKind>().is_err() {
@@ -200,7 +226,7 @@ impl PythonInterpreter {
             match self.interpreter_kind {
                 // Free-threaded python does not support abi3. All supported
                 // CPython GIL-enabled versions do support abi3
-                InterpreterKind::CPython => !self.config.gil_disabled,
+                InterpreterKind::CPython => !self.abi.gil_disabled,
                 InterpreterKind::PyPy | InterpreterKind::GraalPy => false,
             }
         }
@@ -213,8 +239,7 @@ impl PythonInterpreter {
         } else {
             match self.interpreter_kind {
                 InterpreterKind::CPython => {
-                    self.config.major == 3
-                        && self.config.minor >= ABI3T_MINIMUM_PYTHON_MINOR as usize
+                    self.abi.major == 3 && self.abi.minor >= ABI3T_MINIMUM_PYTHON_MINOR as usize
                 }
                 InterpreterKind::PyPy | InterpreterKind::GraalPy => false,
             }
@@ -242,13 +267,14 @@ impl PythonInterpreter {
         use_target_abi: bool,
     ) -> String {
         let mut content = self
-            .config
+            .abi
             .pyo3_config_file(target, stable_abi, use_target_abi);
         if target.is_windows()
             && self.interpreter_kind == InterpreterKind::CPython
             && self
-                .platform
-                .as_deref()
+                .probe
+                .as_ref()
+                .and_then(|probe| probe.platform.as_deref())
                 .is_some_and(|platform| platform.starts_with("mingw"))
             && let Some(stable_abi) = stable_abi
         {
@@ -261,21 +287,11 @@ impl PythonInterpreter {
         }
         // pyo3 always links libpython on iOS, Android, AIX, and Cygwin. When
         // maturin writes a config file (e.g. for stable ABI builds) pyo3 no
-        // longer queries the interpreter, so pass along the interpreter's
-        // LIBDIR as the search path, unless the user has supplied one
-        // explicitly via `PYO3_CROSS_LIB_DIR`.
-        //
-        // On iOS, cibuildwheel uses a runnable cross-venv whose LIBDIR points
-        // at the target `Python.xcframework` even when cross-compiling. On
-        // Android, AIX, and Cygwin, an abi3 cross-compile without
-        // `PYO3_CROSS_LIB_DIR` may fall back to a runnable host interpreter
-        // whose LIBDIR belongs to the host OS, so only forward `self.lib_dir`
-        // for native builds on those targets.
-        let use_interpreter_lib_dir = target.is_ios()
-            || (!target.cross_compiling()
-                && (target.is_android() || target.is_aix() || target.is_cygwin()));
-        if use_interpreter_lib_dir
-            && self.interpreter_kind == InterpreterKind::CPython
+        // longer queries the interpreter, so pass along the target LIBDIR as
+        // the search path, unless the user has supplied one explicitly via
+        // `PYO3_CROSS_LIB_DIR`. Discovery only sets `lib_dir` when it is valid
+        // for the target (see `discovery::target_lib_dir`).
+        if self.interpreter_kind == InterpreterKind::CPython
             && std::env::var_os("PYO3_CROSS_LIB_DIR").is_none()
             && let Some(lib_dir) = self.lib_dir.as_deref()
         {
@@ -292,8 +308,10 @@ impl PythonInterpreter {
     /// received `-i 3.10`, and no runnable interpreter was found, maturin
     /// will pass `cpython@3.10` to uv).
     pub fn as_uv_python_arg(&self) -> Cow<'_, OsStr> {
-        if self.runnable && !self.executable.as_os_str().is_empty() {
-            return self.executable.as_os_str().into();
+        if let Some(executable) = self.executable()
+            && !executable.as_os_str().is_empty()
+        {
+            return executable.as_os_str().into();
         }
         let implementation = match self.interpreter_kind {
             InterpreterKind::CPython => "cpython",
@@ -330,7 +348,10 @@ impl PythonInterpreter {
             || (target.is_linux() && platform_tags.iter().any(|tag| !tag.is_portable()))
             || target.is_illumos();
         let platform = if use_sysconfig_platform {
-            if let Some(platform) = self.platform.clone() {
+            // The probed platform is the target's here: Windows interpreters are
+            // arch-checked against the target during discovery, and the
+            // non-portable Linux / illumos tags are for native builds.
+            if let Some(platform) = self.probe.as_ref().and_then(|probe| probe.platform.clone()) {
                 BTreeSet::from_iter([platform])
             } else {
                 resolve_platform()?
@@ -427,17 +448,15 @@ impl PythonInterpreter {
     }
 
     /// Construct a `PythonInterpreter` from a sysconfig and target
-    pub fn from_config(config: InterpreterConfig) -> Self {
-        let implementation_name = config.interpreter_kind.to_string().to_ascii_lowercase();
+    pub fn from_config(abi: TargetPythonAbi) -> Self {
+        let implementation_name = abi.interpreter_kind.to_string().to_ascii_lowercase();
         PythonInterpreter {
-            config,
-            executable: PathBuf::new(),
-            platform: None,
-            runnable: false,
+            abi,
             implementation_name,
             soabi: None,
             soabi_platform: None,
             lib_dir: None,
+            probe: None,
         }
     }
 
@@ -448,7 +467,7 @@ impl PythonInterpreter {
     /// ext_suffix) for wheel tagging to work.
     pub(crate) fn placeholder(major: usize, minor: usize, target: &Target) -> Self {
         PythonInterpreter {
-            config: InterpreterConfig {
+            abi: TargetPythonAbi {
                 major,
                 minor,
                 interpreter_kind: InterpreterKind::CPython,
@@ -458,16 +477,13 @@ impl PythonInterpreter {
                 } else {
                     String::new()
                 },
-                pointer_width: None,
                 gil_disabled: false,
             },
-            executable: PathBuf::new(),
-            platform: None,
-            runnable: false,
             implementation_name: "cpython".to_string(),
             soabi: None,
             soabi_platform: None,
             lib_dir: None,
+            probe: None,
         }
     }
 
@@ -523,10 +539,10 @@ impl PythonInterpreter {
         use std::io::Write;
         use std::process::{Command, Stdio};
 
-        if !self.runnable {
+        let Some(executable) = self.executable() else {
             bail!("This {} isn't runnable", self);
-        }
-        let out = Command::new(&self.executable)
+        };
+        let out = Command::new(executable)
             .env("PYTHONIOENCODING", "utf-8")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -547,12 +563,12 @@ impl PythonInterpreter {
                     bail!(
                         "Could not find any interpreter at {}, \
                          are you sure you have Python installed on your PATH?",
-                        self.executable.display()
+                        executable.display()
                     );
                 } else {
                     bail!(
                         "Failed to run the Python interpreter at {}: {}",
-                        self.executable.display(),
+                        executable.display(),
                         err
                     );
                 }
@@ -566,10 +582,10 @@ impl PythonInterpreter {
     ///
     /// Returns `true` if we can not decide
     pub fn support_portable_wheels(&self) -> bool {
-        if !self.runnable {
+        let Some(executable) = self.executable() else {
             return true;
-        }
-        let out = std::process::Command::new(&self.executable)
+        };
+        let out = std::process::Command::new(executable)
             .args([
                 "-m",
                 "pip",
@@ -594,11 +610,14 @@ impl PythonInterpreter {
 
     /// An opaque fingerprint of this Python interpreter's version and ABI.
     /// Used to trigger rebuilds for `pyo3` when the Python interpreter changes.
-    pub fn environment_signature(&self) -> String {
-        let pointer_width = self.pointer_width.unwrap_or(64);
+    pub fn environment_signature(&self, target: &Target) -> String {
         format!(
             "{}-{}.{}{}-{}bit",
-            self.implementation_name, self.major, self.minor, self.abiflags, pointer_width
+            self.implementation_name,
+            self.major,
+            self.minor,
+            self.abiflags,
+            target.pointer_width()
         )
     }
 
@@ -625,24 +644,21 @@ impl PythonInterpreter {
 
 impl fmt::Display for PythonInterpreter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.runnable {
+        if let Some(executable) = self.executable() {
             write!(
                 f,
                 "{} {}.{}{} at {}",
-                self.config.interpreter_kind,
-                self.config.major,
-                self.config.minor,
-                self.config.abiflags,
-                self.executable.display()
+                self.abi.interpreter_kind,
+                self.abi.major,
+                self.abi.minor,
+                self.abi.abiflags,
+                executable.display()
             )
         } else {
             write!(
                 f,
                 "{} {}.{}{}",
-                self.config.interpreter_kind,
-                self.config.major,
-                self.config.minor,
-                self.config.abiflags,
+                self.abi.interpreter_kind, self.abi.major, self.abi.minor, self.abi.abiflags,
             )
         }
     }
@@ -659,22 +675,26 @@ mod tests {
         gil_disabled: bool,
     ) -> PythonInterpreter {
         PythonInterpreter {
-            config: InterpreterConfig {
+            abi: TargetPythonAbi {
                 major: 3,
                 minor,
                 interpreter_kind: kind,
                 abiflags: abiflags.to_string(),
                 ext_suffix: String::new(),
-                pointer_width: None,
                 gil_disabled,
             },
-            executable: PathBuf::new(),
-            platform: None,
-            runnable: false,
             implementation_name: kind.to_string().to_ascii_lowercase(),
             soabi: None,
             soabi_platform: None,
             lib_dir: None,
+            probe: None,
+        }
+    }
+
+    fn probe(executable: &str, platform: Option<&str>) -> InterpreterProbe {
+        InterpreterProbe {
+            executable: PathBuf::from(executable),
+            platform: platform.map(str::to_string),
         }
     }
 
@@ -687,8 +707,8 @@ mod tests {
         let mut interpreter = interpreter(InterpreterKind::CPython, minor, abiflags, gil_disabled);
         // Keep EXT_SUFFIX and SOABI identical so sysconfig.get_platform() is
         // the only source of MinGW identity exercised by these tests.
-        interpreter.config.ext_suffix = ".pyd".to_string();
-        interpreter.platform = Some(platform.to_string());
+        interpreter.abi.ext_suffix = ".pyd".to_string();
+        interpreter.probe = Some(probe("python", Some(platform)));
         interpreter
     }
 
@@ -743,10 +763,11 @@ mod tests {
     #[test]
     fn pyo3_config_file_ios_abi3_lib_dir() {
         // Mirrors an iOS cross-venv created by cibuildwheel: the interpreter is
-        // runnable and reports a LIBDIR containing `libpython3.13.dylib`.
+        // runnable and reports a LIBDIR containing `libpython3.13.dylib`, which
+        // discovery keeps as the target's (see `discovery::target_lib_dir`).
         let target = Target::from_resolved_target_triple("aarch64-apple-ios-sim").unwrap();
         let mut interpreter = interpreter(InterpreterKind::CPython, 13, "", false);
-        interpreter.runnable = true;
+        interpreter.probe = Some(probe("python3.13", Some("ios_arm64_iphonesimulator")));
         interpreter.lib_dir = Some("/path/to/Python.xcframework/ios-arm64-simulator/lib".into());
 
         let config_file =
@@ -764,96 +785,28 @@ mod tests {
     }
 
     #[test]
-    fn pyo3_config_file_native_android_aix_cygwin_include_lib_dir() {
-        for (triple, lib_dir) in [
-            (
-                "aarch64-linux-android",
-                "/data/data/com.termux/files/usr/lib",
-            ),
-            ("powerpc64-ibm-aix", "/opt/freeware/lib64"),
-            ("x86_64-pc-cygwin", "/usr/lib"),
-        ] {
-            let mut target = Target::from_resolved_target_triple(triple).unwrap();
-            target.set_cross_compiling(false);
-            let mut interpreter = interpreter(InterpreterKind::CPython, 14, "", false);
-            interpreter.runnable = true;
-            interpreter.lib_dir = Some(lib_dir.into());
-
-            let config_file = interpreter.pyo3_config_file(
-                &target,
-                Some(StableAbi::from_abi3_version(3, 9)),
-                true,
-            );
-
-            assert!(
-                config_file
-                    .lines()
-                    .any(|line| line == format!("lib_dir={lib_dir}")),
-                "native {triple} abi3 config did not include LIBDIR:\n{config_file}"
-            );
-        }
-    }
-
-    #[test]
-    fn pyo3_config_file_cross_android_aix_cygwin_omit_host_lib_dir() {
-        for triple in [
-            "aarch64-linux-android",
-            "powerpc64-ibm-aix",
-            "x86_64-pc-cygwin",
-        ] {
-            let mut target = Target::from_resolved_target_triple(triple).unwrap();
-            target.set_cross_compiling(true);
-            let mut interpreter = interpreter(InterpreterKind::CPython, 14, "", false);
-            interpreter.runnable = true;
-            interpreter.lib_dir = Some("/usr/lib".into());
-
-            let config_file = interpreter.pyo3_config_file(
-                &target,
-                Some(StableAbi::from_abi3_version(3, 9)),
-                true,
-            );
-
-            assert!(
-                !config_file.lines().any(|line| line.starts_with("lib_dir=")),
-                "cross {triple} config unexpectedly leaked host LIBDIR:\n{config_file}"
-            );
-        }
-    }
-
-    #[test]
-    fn pyo3_config_file_non_ios_omits_interpreter_lib_dir() {
-        // Linux extension modules don't link libpython, so the interpreter's
-        // LIBDIR must not leak into the config file.
-        let target = Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
-        let mut interpreter = interpreter(InterpreterKind::CPython, 13, "", false);
-        interpreter.runnable = true;
-        interpreter.lib_dir = Some("/usr/lib".into());
-
-        let config_file =
-            interpreter.pyo3_config_file(&target, Some(StableAbi::from_abi3_version(3, 9)), true);
-
-        assert!(
-            !config_file.lines().any(|line| line.starts_with("lib_dir=")),
-            "non-iOS config unexpectedly included a lib_dir:\n{config_file}"
-        );
-    }
-
-    #[test]
     fn environment_signature_includes_abiflags() {
+        let target = Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
         for flags in ["", "d", "t", "td"] {
             let interp = interpreter(InterpreterKind::CPython, 14, flags, flags.contains('t'));
             assert_eq!(
-                interp.environment_signature(),
+                interp.environment_signature(&target),
                 format!("cpython-3.14{flags}-64bit")
             );
         }
     }
 
     #[test]
+    fn environment_signature_uses_target_pointer_width() {
+        let target = Target::from_resolved_target_triple("armv7-unknown-linux-gnueabihf").unwrap();
+        let interp = interpreter(InterpreterKind::CPython, 14, "", false);
+        assert_eq!(interp.environment_signature(&target), "cpython-3.14-32bit");
+    }
+
+    #[test]
     fn uv_python_arg_runnable_uses_executable() {
         let mut interp = interpreter(InterpreterKind::CPython, 10, "", false);
-        interp.executable = PathBuf::from("/usr/bin/python3.10");
-        interp.runnable = true;
+        interp.probe = Some(probe("/usr/bin/python3.10", None));
         assert_eq!(
             interp.as_uv_python_arg(),
             Cow::Borrowed(OsStr::new("/usr/bin/python3.10"))
@@ -863,7 +816,7 @@ mod tests {
     #[test]
     fn uv_python_arg_runnable_but_empty_executable_falls_back() {
         let mut interp = interpreter(InterpreterKind::CPython, 10, "", false);
-        interp.runnable = true;
+        interp.probe = Some(probe("", None));
         assert_eq!(interp.as_uv_python_arg(), OsStr::new("cpython@3.10+gil"));
     }
 
@@ -903,21 +856,16 @@ mod tests {
         target
     }
 
-    fn interp_with_soabi(
-        target: &Target,
-        soabi_platform: &str,
-        runnable: bool,
-    ) -> PythonInterpreter {
+    fn interp_with_soabi(target: &Target, soabi_platform: &str) -> PythonInterpreter {
         let mut interpreter = PythonInterpreter::placeholder(3, 15, target);
         interpreter.soabi_platform = Some(soabi_platform.to_string());
-        interpreter.runnable = runnable;
         interpreter
     }
 
     #[test]
     fn test_stable_abi_extension_suffix_before_315() {
         let linux = target_with_cross("x86_64-unknown-linux-gnu", false);
-        let python = interp_with_soabi(&linux, "x86_64-linux-gnu", true);
+        let python = interp_with_soabi(&linux, "x86_64-linux-gnu");
         for kind in [StableAbiKind::Abi3, StableAbiKind::Abi3t] {
             for min_version in [(3, 8), (3, 14)] {
                 assert_eq!(
@@ -967,22 +915,25 @@ mod tests {
     fn test_stable_abi_extension_suffix_from_interpreter() {
         // Native build: trust the interpreter's SOABI_PLATFORM
         let native = target_with_cross("x86_64-unknown-linux-gnu", false);
-        let python = interp_with_soabi(&native, "x86_64-custom-linux-gnu", true);
+        let python = interp_with_soabi(&native, "x86_64-custom-linux-gnu");
         assert_eq!(
             stable_abi_extension_suffix(&native, StableAbiKind::Abi3, (3, 15), Some(&python)),
             ".abi3-x86_64-custom-linux-gnu.so"
         );
 
-        // Cross compiling with a target sysconfig (non-runnable): trust it too
+        // Cross compiling with a target sysconfig: trust it too
         let cross = target_with_cross("aarch64-unknown-linux-gnu", true);
-        let sysconfig = interp_with_soabi(&cross, "aarch64-custom-linux-gnu", false);
+        let sysconfig = interp_with_soabi(&cross, "aarch64-custom-linux-gnu");
         assert_eq!(
             stable_abi_extension_suffix(&cross, StableAbiKind::Abi3, (3, 15), Some(&sysconfig)),
             ".abi3-aarch64-custom-linux-gnu.so"
         );
 
-        // Cross compiling with a host interpreter: its platform describes the host, not the target
-        let host = interp_with_soabi(&cross, "darwin", true);
+        // Cross compiling with a host interpreter: discovery drops its
+        // SOABI_PLATFORM, so the target's is inferred
+        let mut host = interp_with_soabi(&cross, "darwin");
+        host.soabi_platform = None;
+        host.probe = Some(probe("python3.15", Some("macosx_11_0_arm64")));
         assert_eq!(
             stable_abi_extension_suffix(&cross, StableAbiKind::Abi3, (3, 15), Some(&host)),
             ".abi3-aarch64-linux-gnu.so"

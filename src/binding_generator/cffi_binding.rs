@@ -76,7 +76,12 @@ impl<'a> BindingGenerator for CffiBindingGenerator<'a> {
         let declarations = generate_cffi_declarations(
             manifest_dir,
             &context.project.target_dir,
-            &self.interpreter.executable,
+            self.interpreter.executable().with_context(|| {
+                format!(
+                    "cffi bindings need a runnable Python interpreter, but {} isn't runnable",
+                    self.interpreter
+                )
+            })?,
             &self.tempdir,
         )?;
         additional_files.insert(

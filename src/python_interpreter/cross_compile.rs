@@ -1,4 +1,4 @@
-use crate::python_interpreter::{InterpreterConfig, InterpreterKind};
+use crate::python_interpreter::{InterpreterKind, TargetPythonAbi};
 use crate::{PythonInterpreter, Target};
 use anyhow::{Context, Result, bail};
 use fs_err::{self as fs, DirEntry};
@@ -314,18 +314,18 @@ fn find_build_details_inner(
     Ok(None)
 }
 
-/// Read and parse a PEP 739 `build-details.json` file into an `InterpreterConfig`.
-pub fn parse_build_details_json_file(path: &Path) -> Result<InterpreterConfig> {
+/// Read and parse a PEP 739 `build-details.json` file into an `TargetPythonAbi`.
+pub fn parse_build_details_json_file(path: &Path) -> Result<TargetPythonAbi> {
     let content =
         fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?;
     parse_build_details(&content).with_context(|| format!("Failed to parse {}", path.display()))
 }
 
-/// Parse PEP 739 `build-details.json` content into an `InterpreterConfig`.
+/// Parse PEP 739 `build-details.json` content into an `TargetPythonAbi`.
 ///
 /// This allows cross-compilation without needing a host Python interpreter,
 /// since the file is static JSON that can be read directly.
-pub fn parse_build_details(content: &str) -> Result<InterpreterConfig> {
+pub fn parse_build_details(content: &str) -> Result<TargetPythonAbi> {
     let details: BuildDetails =
         serde_json::from_str(content).context("Invalid build-details.json")?;
 
@@ -361,13 +361,12 @@ pub fn parse_build_details(content: &str) -> Result<InterpreterConfig> {
         "Parsed build-details.json: {interpreter_kind} {major}.{minor}, ext_suffix={ext_suffix}, abiflags={abiflags}"
     );
 
-    Ok(InterpreterConfig {
+    Ok(TargetPythonAbi {
         major,
         minor,
         interpreter_kind,
         abiflags,
         ext_suffix,
-        pointer_width: None,
         gil_disabled,
     })
 }

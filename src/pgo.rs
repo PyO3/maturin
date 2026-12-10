@@ -148,7 +148,7 @@ impl PgoContext {
         let venv_dir = TempDir::new().context("Failed to create temporary venv directory")?;
         let venv_path = venv_dir.path();
 
-        // Detect uv: try the binary first, then the Python module
+        // Detect uv: try the Python module first, then the binary on PATH
         let uv = python
             .executable()
             .and_then(|executable| find_uv_python(executable).ok())

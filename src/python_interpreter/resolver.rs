@@ -704,30 +704,57 @@ impl<'a> InterpreterResolver<'a> {
         }
     }
 
-    /// Handle abi3 cross-compilation: resolve PyPy through sysconfig.
+    /// Handle abi3 cross-compilation: replace any host-probed interpreter that
+    /// will build a version-specific wheel (PyPy, GraalPy, free-threaded CPython,
+    /// or CPython older than the abi3 minimum) with its target sysconfig entry so
+    /// host `ext_suffix`/`soabi`/`probe` never leak into cross-compiled wheels.
     fn handle_abi3_cross(&self, candidates: Vec<Candidate>) -> Result<Vec<Candidate>> {
         let mut interps = Vec::with_capacity(candidates.len());
-        let mut pypys = Vec::new();
         for candidate in candidates {
-            if candidate.interpreter.interpreter_kind.is_pypy() {
-                // Only include PyPy in cross-compile abi3 if explicitly requested (#2852)
-                if self.user_requested_pypy() {
-                    pypys.push(PathBuf::from(format!(
-                        "pypy{}.{}",
-                        candidate.interpreter.major, candidate.interpreter.minor
-                    )));
-                }
-            } else {
+            if candidate.source != CandidateSource::Executable
+                || self
+                    .bridge
+                    .is_stable_abi_for_interpreter(&candidate.interpreter)
+            {
                 interps.push(candidate);
+                continue;
             }
-        }
-        // Cross-compiling to PyPy with abi3: can't use host pypy, use sysconfig
-        if !pypys.is_empty() {
-            let sysconfig_interps = self.find_in_sysconfig(&pypys)?;
-            interps.extend(sysconfig_interps.into_iter().map(|interpreter| Candidate {
-                interpreter,
-                source: CandidateSource::Sysconfig,
-            }));
+            let interp = &candidate.interpreter;
+            // Only include PyPy in cross-compile abi3 if explicitly requested (#2852)
+            if interp.interpreter_kind.is_pypy() && !self.user_requested_pypy() {
+                continue;
+            }
+            match TargetPythonAbi::lookup_one(
+                self.target,
+                interp.interpreter_kind,
+                (interp.major, interp.minor),
+                &interp.abiflags,
+            ) {
+                Some(sysconfig) => {
+                    debug!(
+                        "Resolved cross-compile version-specific {} {}.{}{} from bundled sysconfig",
+                        sysconfig.interpreter_kind,
+                        sysconfig.major,
+                        sysconfig.minor,
+                        sysconfig.abiflags
+                    );
+                    interps.push(Candidate {
+                        interpreter: PythonInterpreter::from_config(sysconfig),
+                        source: CandidateSource::Sysconfig,
+                    });
+                }
+                None if !self.user_interpreters.is_empty() => {
+                    bail!(
+                        "Failed to find a {} {}.{}{abiflags} interpreter in known sysconfig for {}",
+                        interp.interpreter_kind,
+                        interp.major,
+                        interp.minor,
+                        self.target.target_triple(),
+                        abiflags = interp.abiflags,
+                    );
+                }
+                None => {}
+            }
         }
         Ok(interps)
     }

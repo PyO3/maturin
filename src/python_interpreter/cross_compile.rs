@@ -314,14 +314,14 @@ fn find_build_details_inner(
     Ok(None)
 }
 
-/// Read and parse a PEP 739 `build-details.json` file into an `TargetPythonAbi`.
+/// Read and parse a PEP 739 `build-details.json` file into a `TargetPythonAbi`.
 pub fn parse_build_details_json_file(path: &Path) -> Result<TargetPythonAbi> {
     let content =
         fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?;
     parse_build_details(&content).with_context(|| format!("Failed to parse {}", path.display()))
 }
 
-/// Parse PEP 739 `build-details.json` content into an `TargetPythonAbi`.
+/// Parse PEP 739 `build-details.json` content into a `TargetPythonAbi`.
 ///
 /// This allows cross-compilation without needing a host Python interpreter,
 /// since the file is static JSON that can be read directly.

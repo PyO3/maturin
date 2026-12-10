@@ -368,7 +368,7 @@ impl TargetPythonAbi {
         });
         let abiflags = if let Some(abiflags) = abiflags {
             if let Some((gil_disabled, debug)) = known_flags {
-                // `gil_disabled` and `debug` are derived from
+                // `gil_disabled` and `debug` are derived from `build_flags` above.
                 validate_abiflags(&abiflags, gil_disabled, debug)?;
             }
             abiflags

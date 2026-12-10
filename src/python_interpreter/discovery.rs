@@ -686,8 +686,7 @@ fn from_metadata_message(
     // 32-bit Python with a 64-bit Rust target) can never produce a loadable
     // extension, so skip the interpreter like the Windows arch check above.
     // It is not stored: `TargetPythonAbi` users derive it from `Target`.
-    let is_cross = target.cross_compiling() || target.target_triple() != target.host_triple();
-    if !is_cross
+    if !target.cross_compiling()
         && let Some(width) = message.pointer_width
         && width != target.pointer_width()
     {

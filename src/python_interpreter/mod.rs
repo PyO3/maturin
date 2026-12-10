@@ -270,6 +270,7 @@ impl PythonInterpreter {
             .abi
             .pyo3_config_file(target, stable_abi, use_target_abi);
         if target.is_windows()
+            && !target.is_msvc()
             && self.interpreter_kind == InterpreterKind::CPython
             && self
                 .probe
@@ -342,15 +343,15 @@ impl PythonInterpreter {
         platform_tags: &[PlatformTag],
         resolve_platform: impl FnOnce() -> Result<BTreeSet<String>>,
     ) -> Result<WheelTag> {
-        // Restrict `sysconfig.get_platform()` usage to Windows and non-portable Linux only for now
-        // so we don't need to deal with macOS deployment target
-        let use_sysconfig_platform = target.is_windows()
-            || (target.is_linux() && platform_tags.iter().any(|tag| !tag.is_portable()))
-            || target.is_illumos();
+        // Restrict `sysconfig.get_platform()` usage to native Windows, illumos, and
+        // non-portable Linux builds: during cross-compilation `probe.platform` describes
+        // the host interpreter, never the target, and on macOS we compute the deployment
+        // target tag ourselves.
+        let use_sysconfig_platform = !target.cross_compiling()
+            && (target.is_windows()
+                || (target.is_linux() && platform_tags.iter().any(|tag| !tag.is_portable()))
+                || target.is_illumos());
         let platform = if use_sysconfig_platform {
-            // The probed platform is the target's here: Windows interpreters are
-            // arch-checked against the target during discovery, and the
-            // non-portable Linux / illumos tags are for native builds.
             if let Some(platform) = self.probe.as_ref().and_then(|probe| probe.platform.clone()) {
                 BTreeSet::from_iter([platform])
             } else {
@@ -942,5 +943,28 @@ mod tests {
             stable_abi_extension_suffix(&cross, StableAbiKind::Abi3t, (3, 15), Some(&host)),
             ".abi3t-aarch64-linux-gnu.so"
         );
+    }
+
+    #[test]
+    fn test_get_wheel_tag_ignores_host_probe_platform_when_cross_compiling() {
+        let win_cross = target_with_cross("x86_64-pc-windows-msvc", true);
+        let mut host_linux = PythonInterpreter::placeholder(3, 12, &win_cross);
+        host_linux.probe = Some(probe("/usr/bin/python3", Some("linux_x86_64")));
+        let tag = host_linux
+            .get_wheel_tag(&win_cross, &[], || {
+                Ok(BTreeSet::from_iter(["win_amd64".to_string()]))
+            })
+            .unwrap();
+        assert_eq!(tag.to_string(), "cp312-cp312-win_amd64");
+
+        let linux_cross = target_with_cross("aarch64-unknown-linux-gnu", true);
+        let mut host_linux = PythonInterpreter::placeholder(3, 12, &linux_cross);
+        host_linux.probe = Some(probe("/usr/bin/python3", Some("linux_x86_64")));
+        let tag = host_linux
+            .get_wheel_tag(&linux_cross, &[PlatformTag::Linux], || {
+                Ok(BTreeSet::from_iter(["linux_aarch64".to_string()]))
+            })
+            .unwrap();
+        assert_eq!(tag.to_string(), "cp312-cp312-linux_aarch64");
     }
 }

@@ -195,6 +195,8 @@ pub struct PythonInterpreter {
     pub probe: Option<InterpreterProbe>,
 }
 
+impl crate::bridge::private::Sealed for PythonInterpreter {}
+
 impl InterpreterAbiInfo for PythonInterpreter {
     fn major(&self) -> usize {
         self.abi.major
@@ -274,7 +276,7 @@ impl PythonInterpreter {
     /// interpreter. Use `platform` (from `sysconfig.get_platform()`) to preserve
     /// the `libpython3` / `libpython3t` names PyO3's native MinGW discovery
     /// would otherwise select.
-    pub fn pyo3_config_file(
+    pub(crate) fn pyo3_config_file_with_platform(
         &self,
         target: &Target,
         stable_abi: Option<StableAbi>,
@@ -306,7 +308,7 @@ impl PythonInterpreter {
         // longer queries the interpreter, so pass along the target LIBDIR as
         // the search path, unless the user has supplied one explicitly via
         // `PYO3_CROSS_LIB_DIR`. Keep the target guard here as well because
-        // `lib_dir` and `pyo3_config_file` are public API.
+        // `lib_dir` is a public field.
         if discovery::target_needs_lib_dir(target)
             && self.interpreter_kind == InterpreterKind::CPython
             && std::env::var_os("PYO3_CROSS_LIB_DIR").is_none()
@@ -730,8 +732,11 @@ mod tests {
         let target = target_with_cross("x86_64-pc-windows-gnu", false);
         let interpreter = windows_interpreter("mingw_x86_64_msvcrt_gnu", 14, "", false);
 
-        let config_file =
-            interpreter.pyo3_config_file(&target, Some(StableAbi::from_abi3_version(3, 10)), true);
+        let config_file = interpreter.pyo3_config_file_with_platform(
+            &target,
+            Some(StableAbi::from_abi3_version(3, 10)),
+            true,
+        );
 
         assert!(
             config_file
@@ -746,8 +751,11 @@ mod tests {
         let target = target_with_cross("x86_64-pc-windows-gnu", false);
         let interpreter = windows_interpreter("mingw_x86_64_msvcrt_gnu", 15, "t", true);
 
-        let config_file =
-            interpreter.pyo3_config_file(&target, Some(StableAbi::from_abi3t_version(3, 15)), true);
+        let config_file = interpreter.pyo3_config_file_with_platform(
+            &target,
+            Some(StableAbi::from_abi3t_version(3, 15)),
+            true,
+        );
 
         assert!(
             config_file
@@ -762,8 +770,11 @@ mod tests {
         let target = target_with_cross("aarch64-pc-windows-gnullvm", true);
         let interpreter = windows_interpreter("mingw_x86_64_msvcrt_gnu", 14, "", false);
 
-        let config_file =
-            interpreter.pyo3_config_file(&target, Some(StableAbi::from_abi3_version(3, 10)), true);
+        let config_file = interpreter.pyo3_config_file_with_platform(
+            &target,
+            Some(StableAbi::from_abi3_version(3, 10)),
+            true,
+        );
 
         assert!(
             !config_file
@@ -778,8 +789,11 @@ mod tests {
         let target = target_with_cross("x86_64-pc-windows-gnu", false);
         let interpreter = windows_interpreter("win_amd64", 14, "", false);
 
-        let config_file =
-            interpreter.pyo3_config_file(&target, Some(StableAbi::from_abi3_version(3, 10)), true);
+        let config_file = interpreter.pyo3_config_file_with_platform(
+            &target,
+            Some(StableAbi::from_abi3_version(3, 10)),
+            true,
+        );
 
         assert!(
             !config_file
@@ -796,15 +810,18 @@ mod tests {
 
         // Non-libpython target (Linux) and cross-compiling Android must not emit lib_dir.
         let linux = target_with_cross("x86_64-unknown-linux-gnu", false);
-        let linux_cfg =
-            interp.pyo3_config_file(&linux, Some(StableAbi::from_abi3_version(3, 9)), true);
+        let linux_cfg = interp.pyo3_config_file_with_platform(
+            &linux,
+            Some(StableAbi::from_abi3_version(3, 9)),
+            true,
+        );
         assert!(
             !linux_cfg.lines().any(|line| line.starts_with("lib_dir=")),
             "Linux config unexpectedly emitted lib_dir:\n{linux_cfg}"
         );
 
         let cross_android = target_with_cross("aarch64-linux-android", true);
-        let cross_android_cfg = interp.pyo3_config_file(
+        let cross_android_cfg = interp.pyo3_config_file_with_platform(
             &cross_android,
             Some(StableAbi::from_abi3_version(3, 9)),
             true,
@@ -818,7 +835,7 @@ mod tests {
 
         // Native Android does link libpython from LIBDIR.
         let native_android = target_with_cross("aarch64-linux-android", false);
-        let native_android_cfg = interp.pyo3_config_file(
+        let native_android_cfg = interp.pyo3_config_file_with_platform(
             &native_android,
             Some(StableAbi::from_abi3_version(3, 9)),
             true,
@@ -854,8 +871,11 @@ mod tests {
         interpreter.probe = Some(probe("python3.13", Some("ios_arm64_iphonesimulator")));
         interpreter.lib_dir = Some("/path/to/Python.xcframework/ios-arm64-simulator/lib".into());
 
-        let config_file =
-            interpreter.pyo3_config_file(&target, Some(StableAbi::from_abi3_version(3, 9)), true);
+        let config_file = interpreter.pyo3_config_file_with_platform(
+            &target,
+            Some(StableAbi::from_abi3_version(3, 9)),
+            true,
+        );
 
         let lines: Vec<&str> = config_file.lines().collect();
         assert!(

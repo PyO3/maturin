@@ -538,9 +538,10 @@ pub fn develop(develop_options: DevelopOptions, venv_dir: &Path) -> Result<()> {
 /// Resolve the runnable Python executable used to install dependencies and
 /// wheels into the active virtualenv.
 ///
-/// When `PYO3_CONFIG_FILE` is set, the build context's resolved interpreter is
-/// non-runnable (`probe: None`), so fall back to probing the virtualenv's
-/// `python` executable directly.
+/// When `PYO3_CONFIG_FILE` is set or cross-compiling via `--target`, the build
+/// context's resolved interpreter is non-runnable (`probe: None`), so fall back
+/// directly to the virtualenv's `python` without re-probing it against the
+/// target (which would reject host Python on cross-arch targets).
 fn resolve_install_interpreter_executable(
     interpreters: &[PythonInterpreter],
     venv_python: &Path,
@@ -563,16 +564,19 @@ fn resolve_install_interpreter_executable_with(
     bridge: &BridgeModel,
     probe: impl FnOnce(&Path, &Target, &BridgeModel) -> Result<Option<PythonInterpreter>>,
 ) -> Result<PathBuf> {
-    if let Some(executable) = interpreters.first().and_then(|interp| interp.executable()) {
-        return Ok(executable.to_path_buf());
+    if let Some(interp) = interpreters.first() {
+        return Ok(interp
+            .executable()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| venv_python.to_path_buf()));
     }
     let checked = probe(venv_python, target, bridge)?.ok_or_else(|| {
         anyhow!("Expected `python` to be a python interpreter inside a virtualenv ಠ_ಠ")
     })?;
-    checked
+    Ok(checked
         .executable()
-        .with_context(|| format!("Cannot install into a virtualenv with {checked}"))
         .map(Path::to_path_buf)
+        .unwrap_or_else(|| venv_python.to_path_buf()))
 }
 
 #[cfg(test)]
@@ -723,37 +727,26 @@ Files:\r
             TargetPythonAbi,
         };
 
-        let target = Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
+        let target = Target::from_resolved_target_triple("aarch64-pc-windows-msvc").unwrap();
         let bridge = BridgeModel::Bin(None);
 
-        // Simulate PYO3_CONFIG_FILE: build context has a non-runnable interpreter (probe: None).
+        // Simulate PYO3_CONFIG_FILE or `develop --target <cross>`: build context
+        // has a non-runnable interpreter (probe: None). Must fall back directly
+        // to `venv_python` without re-probing against the cross target.
         let from_config = PythonInterpreter::from_config(
             TargetPythonAbi::lookup_one(&target, InterpreterKind::CPython, (3, 12), "").unwrap(),
         );
         assert!(!from_config.runnable());
 
         let venv_python = PathBuf::from("/tmp/venv/bin/python");
-        let mut probed_path = None;
         let resolved = resolve_install_interpreter_executable_with(
             &[from_config],
             &venv_python,
             &target,
             &bridge,
-            |python, _, _| {
-                probed_path = Some(python.to_path_buf());
-                let mut interp = PythonInterpreter::from_config(
-                    TargetPythonAbi::lookup_one(&target, InterpreterKind::CPython, (3, 12), "")
-                        .unwrap(),
-                );
-                interp.probe = Some(InterpreterProbe {
-                    executable: python.to_path_buf(),
-                    platform: None,
-                });
-                Ok(Some(interp))
-            },
+            |_, _, _| panic!("should not probe against target when an interpreter was resolved"),
         )
         .unwrap();
-        assert_eq!(probed_path.as_deref(), Some(venv_python.as_path()));
         assert_eq!(resolved, venv_python);
 
         // When build context already has a runnable interpreter, use it directly without probing.
@@ -773,5 +766,29 @@ Files:\r
         )
         .unwrap();
         assert_eq!(resolved_direct, PathBuf::from("/custom/venv/bin/python3"));
+
+        // When build context has no interpreters (e.g. Bin/Cffi), probe `venv_python`.
+        let mut probed_path = None;
+        let resolved_probed = resolve_install_interpreter_executable_with(
+            &[],
+            &venv_python,
+            &target,
+            &bridge,
+            |python, _, _| {
+                probed_path = Some(python.to_path_buf());
+                let mut interp = PythonInterpreter::from_config(
+                    TargetPythonAbi::lookup_one(&target, InterpreterKind::CPython, (3, 12), "")
+                        .unwrap(),
+                );
+                interp.probe = Some(InterpreterProbe {
+                    executable: PathBuf::from("/probed/venv/bin/python"),
+                    platform: None,
+                });
+                Ok(Some(interp))
+            },
+        )
+        .unwrap();
+        assert_eq!(probed_path.as_deref(), Some(venv_python.as_path()));
+        assert_eq!(resolved_probed, PathBuf::from("/probed/venv/bin/python"));
     }
 }

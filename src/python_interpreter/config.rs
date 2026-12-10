@@ -1129,6 +1129,8 @@ mod tests {
             "armv7-unknown-linux-gnueabihf",
             "wasm32-unknown-emscripten",
             "i686-unknown-linux-gnu",
+            "x86_64-unknown-linux-gnux32",
+            "aarch64-unknown-linux-gnu_ilp32",
         ] {
             let target = Target::from_resolved_target_triple(triple).unwrap();
             let config = TargetPythonAbi {

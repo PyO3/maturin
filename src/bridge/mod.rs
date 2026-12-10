@@ -28,10 +28,16 @@ pub const MAXIMUM_PYPY_MINOR: usize = 12;
 /// First CPython minor version that supports PEP 803 stable ABI wheels.
 pub const ABI3T_MINIMUM_PYTHON_MINOR: u8 = 15;
 
+pub(crate) mod private {
+    pub trait Sealed {}
+    impl<T: Sealed + ?Sized> Sealed for &T {}
+}
+
 /// Minimal interpreter ABI metadata needed by bridge stable-ABI resolution.
 ///
-/// Decouples `bridge` from the full `PythonInterpreter` type.
-pub trait InterpreterAbiInfo {
+/// Decouples `bridge` from the full `PythonInterpreter` type. Sealed so
+/// external crates cannot implement it.
+pub trait InterpreterAbiInfo: private::Sealed {
     /// Python major version (e.g. `3`).
     fn major(&self) -> usize;
     /// Python minor version (e.g. `12`).

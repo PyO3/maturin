@@ -131,6 +131,7 @@ pub fn find_bridge_with_deps(
             }
 
             enum NoInterpreter {}
+            impl super::private::Sealed for NoInterpreter {}
             impl InterpreterAbiInfo for NoInterpreter {
                 fn major(&self) -> usize {
                     match *self {}

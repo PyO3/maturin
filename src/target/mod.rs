@@ -75,11 +75,13 @@ pub fn is_cross_compiling(target: &Target) -> Result<bool> {
         // Windows arm64 can run x86-64 binaries natively
         return Ok(false);
     }
-    if target_triple.ends_with("windows-gnu")
-        && host.ends_with("windows-msvc")
+    if (target_triple.ends_with("windows-gnu") || target_triple.ends_with("windows-gnullvm"))
+        && (host.ends_with("windows-msvc")
+            || host.ends_with("windows-gnu")
+            || host.ends_with("windows-gnullvm"))
         && target_triple.split('-').next() == host.split('-').next()
     {
-        // Not cross-compiling to compile for Windows GNU from same-arch Windows MSVC host
+        // Not cross-compiling to compile for Windows GNU/GNU-LLVM from a same-arch Windows host
         return Ok(false);
     }
 
@@ -561,6 +563,9 @@ impl Target {
 
     /// Returns whether the platform is 64 bit or 32 bit
     pub fn pointer_width(&self) -> usize {
+        if matches!(self.env, Environment::Gnux32 | Environment::GnuIlp32) {
+            return 32;
+        }
         match self.arch {
             Arch::Aarch64
             | Arch::Powerpc64
@@ -882,6 +887,57 @@ mod tests {
             if venv_python.exists() {
                 assert_eq!(cross.get_python(), venv_python);
             }
+        }
+    }
+
+    #[test]
+    fn test_pointer_width_ilp32_targets() {
+        for triple in [
+            "x86_64-unknown-linux-gnux32",
+            "aarch64-unknown-linux-gnu_ilp32",
+        ] {
+            let t = Target::from_resolved_target_triple(triple).unwrap();
+            assert_eq!(t.pointer_width(), 32, "{triple}");
+        }
+        for triple in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+            let t = Target::from_resolved_target_triple(triple).unwrap();
+            assert_eq!(t.pointer_width(), 64, "{triple}");
+        }
+    }
+
+    #[test]
+    fn test_is_cross_compiling_windows_mingw_toolchains() {
+        let base_meta = rustc_version_meta().unwrap();
+        let make_target = |host: &str, target_triple: &str| {
+            let mut meta = base_meta.clone();
+            meta.host = host.to_string();
+            Target::from_triple(meta, target_triple, true).unwrap()
+        };
+
+        // Same-arch Windows GNU / GNU-LLVM / MSVC -> Windows GNU / GNU-LLVM are native
+        for (host, target_triple) in [
+            ("x86_64-pc-windows-gnu", "x86_64-pc-windows-gnullvm"),
+            ("x86_64-pc-windows-gnullvm", "x86_64-pc-windows-gnu"),
+            ("x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu"),
+            ("x86_64-pc-windows-msvc", "x86_64-pc-windows-gnullvm"),
+            ("aarch64-pc-windows-msvc", "aarch64-pc-windows-gnullvm"),
+        ] {
+            assert!(
+                !make_target(host, target_triple).cross_compiling(),
+                "{host} -> {target_triple} should not be cross-compiling"
+            );
+        }
+
+        // Cross-arch, non-Windows host, or GNU -> MSVC remain cross-compiling
+        for (host, target_triple) in [
+            ("x86_64-pc-windows-gnu", "aarch64-pc-windows-gnullvm"),
+            ("x86_64-unknown-linux-gnu", "x86_64-pc-windows-gnullvm"),
+            ("x86_64-pc-windows-gnu", "x86_64-pc-windows-msvc"),
+        ] {
+            assert!(
+                make_target(host, target_triple).cross_compiling(),
+                "{host} -> {target_triple} should be cross-compiling"
+            );
         }
     }
 }

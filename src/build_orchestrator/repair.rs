@@ -109,6 +109,15 @@ impl BuildOrchestrator<'_> {
 
     /// Patch the audited artifacts to bundle their external shared library
     /// dependencies into the wheel.
+    ///
+    /// Before any in-place patching runs, [`copy_back_cargo_outputs`]
+    /// reflinks/copies a clean copy of every artifact that the upcoming
+    /// [`WheelRepairer::patch`] call will rewrite back to its cargo output
+    /// path and transitions its [`CargoOutputState`] to `Patched`, so
+    /// [`finalize_staged_artifacts`] knows not to overwrite the unpatched
+    /// bytes with the patched ones (see #2969 / #3111). Artifacts that
+    /// will not be patched keep their `Renamed` / `Mirrored` state and
+    /// get the cheap rename-back in finalize as usual.
     pub(crate) fn add_external_libs(
         &self,
         writer: &mut VirtualWriter<WheelWriter>,
@@ -281,6 +290,32 @@ impl BuildOrchestrator<'_> {
         Ok(())
     }
 
+    /// Stage an artifact into a private directory so that:
+    /// 1. `warn_missing_py_init` can safely mmap the file without risk of
+    ///    concurrent modification by cargo / rust-analyzer.
+    /// 2. Auditwheel repair can modify it in-place without altering the
+    ///    original cargo build output (see #2969 / #2680).
+    ///
+    /// On the same filesystem `fs::rename` is atomic and the cargo output
+    /// path becomes empty until [`finalize_staged_artifacts`] renames it
+    /// back. On cross-device the file is reflinked/copied into staging and
+    /// the original is left in place — finalize then just drops the staged
+    /// duplicate, avoiding the second full copy that the previous
+    /// implementation performed.
+    ///
+    /// The post-stage state is recorded on the artifact as a
+    /// [`CargoOutputState`] (`Renamed` / `Mirrored`) so it can be restored
+    /// either by [`finalize_staged_artifacts`] (cheap rename or duplicate
+    /// drop, when no patching happened) or transitioned to `Patched` by
+    /// [`copy_back_cargo_outputs`] (which puts a clean unpatched copy at
+    /// the cargo output path before the repairer rewrites bytes in place
+    /// — see #2969 / #3111).
+    ///
+    /// **Build errors before finalize:** if the build errors after
+    /// `stage_artifact` but before [`finalize_staged_artifacts`] runs, the
+    /// staged artifact stays in `target/maturin/`. The wheel is the
+    /// deliverable so this is not a correctness bug, and on the next
+    /// compile cargo will write a fresh artifact at the cargo output path.
     pub(crate) fn stage_artifact(&self, artifact: &mut BuildArtifact) -> Result<()> {
         let maturin_build =
             crate::compile::ensure_target_maturin_dir(&self.context.project.target_dir)?;

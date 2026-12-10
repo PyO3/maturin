@@ -171,4 +171,16 @@ mod tests {
         policy.fixup_musl_libc_so_name(Arch::Aarch64);
         assert!(policy.lib_whitelist.contains("libc.musl-aarch64.so.1"));
     }
+
+    #[test]
+    fn test_platform_tag_aliases_match_policy_json() {
+        for policy in MANYLINUX_POLICIES.iter().chain(MUSLLINUX_POLICIES.iter()) {
+            assert_eq!(
+                policy.platform_tag().aliases(),
+                policy.aliases,
+                "PlatformTag::aliases() drifted from policy JSON for {}",
+                policy.name
+            );
+        }
+    }
 }

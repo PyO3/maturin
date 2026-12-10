@@ -34,20 +34,25 @@ pub fn build_sdist_from_manifest(
         },
         ..Default::default()
     };
-    build_sdist_with_options(build_options, Some(false))
+    build_sdist_with_options(build_options, Some(false), !force_all_features)
 }
 
 /// Build a source distribution from the given build options, returning the sdist path.
 pub fn build_sdist(build: &BuildOptions, strip: Option<bool>) -> Result<PathBuf> {
-    build_sdist_with_options(build.clone(), strip)
+    build_sdist_with_options(build.clone(), strip, false)
 }
 
-fn build_sdist_with_options(sdist_options: BuildOptions, strip: Option<bool>) -> Result<PathBuf> {
+fn build_sdist_with_options(
+    sdist_options: BuildOptions,
+    strip: Option<bool>,
+    all_features_for_path_deps: bool,
+) -> Result<PathBuf> {
     let sdist_context = sdist_options
         .into_build_context()
         .strip(strip)
         .editable(false)
         .sdist_only(true)
+        .all_features_for_path_deps(all_features_for_path_deps)
         .build()?;
 
     let orchestrator = BuildOrchestrator::new(&sdist_context);

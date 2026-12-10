@@ -33,6 +33,7 @@ pub struct BuildContextBuilder {
     strip: Option<bool>,
     editable: bool,
     sdist_only: bool,
+    all_features_for_path_deps: bool,
     pyproject_toml_path: Option<PathBuf>,
     pgo: bool,
     pre_existing_metadata_dir: Option<PathBuf>,
@@ -45,6 +46,7 @@ impl BuildContextBuilder {
             strip: None,
             editable: false,
             sdist_only: false,
+            all_features_for_path_deps: false,
             pyproject_toml_path: None,
             pgo: false,
             pre_existing_metadata_dir: None,
@@ -63,6 +65,13 @@ impl BuildContextBuilder {
 
     pub fn sdist_only(mut self, sdist_only: bool) -> Self {
         self.sdist_only = sdist_only;
+        self
+    }
+
+    /// Enable `--all-features` when local path dependencies exist so optional
+    /// path dependencies are included when building a standalone sdist.
+    pub fn all_features_for_path_deps(mut self, enable: bool) -> Self {
+        self.all_features_for_path_deps = enable;
         self
     }
 
@@ -89,6 +98,7 @@ impl BuildContextBuilder {
             strip,
             editable,
             sdist_only,
+            all_features_for_path_deps,
             pyproject_toml_path: explicit_pyproject_path,
             pgo,
             pre_existing_metadata_dir,
@@ -110,7 +120,7 @@ impl BuildContextBuilder {
             build_options.cargo.clone(),
             editable,
             explicit_pyproject_path,
-            sdist_only,
+            all_features_for_path_deps,
         )?;
         let pyproject = pyproject_toml.as_ref();
 

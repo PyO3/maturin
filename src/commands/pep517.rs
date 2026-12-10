@@ -29,7 +29,7 @@ pub enum Pep517Command {
         #[arg(long, env = "MATURIN_PGO", value_parser = clap::builder::FalseyValueParser::new())]
         pgo: bool,
         /// Optional path to write the result filename to (structured PEP 517 IPC)
-        #[arg(long = "result-file")]
+        #[arg(long = "result-file", env = "MATURIN_PEP517_RESULT_FILE")]
         result_file: Option<PathBuf>,
     },
     #[command(name = "build-wheel")]
@@ -49,7 +49,7 @@ pub enum Pep517Command {
         #[arg(long = "metadata-directory", env = "MATURIN_PEP517_METADATA_DIR")]
         metadata_directory: Option<PathBuf>,
         /// Optional path to write the built wheel path to (structured PEP 517 IPC)
-        #[arg(long = "result-file")]
+        #[arg(long = "result-file", env = "MATURIN_PEP517_RESULT_FILE")]
         result_file: Option<PathBuf>,
     },
     /// The implementation of build_sdist
@@ -62,7 +62,7 @@ pub enum Pep517Command {
         /// The path to the Cargo.toml
         manifest_path: Option<PathBuf>,
         /// Optional path to write the built sdist filename to (structured PEP 517 IPC)
-        #[arg(long = "result-file")]
+        #[arg(long = "result-file", env = "MATURIN_PEP517_RESULT_FILE")]
         result_file: Option<PathBuf>,
     },
 }

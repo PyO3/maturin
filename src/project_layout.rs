@@ -87,7 +87,7 @@ impl ProjectResolver {
         mut cargo_options: CargoOptions,
         editable_install: bool,
         pyproject_toml_path: Option<PathBuf>,
-        sdist_only: bool,
+        all_features_for_path_deps: bool,
     ) -> Result<Self> {
         let (manifest_file, pyproject_file, parsed_pyproject) =
             if let Some(pyproject_path) = pyproject_toml_path {
@@ -166,14 +166,12 @@ impl ProjectResolver {
             crate::cargo_options::MergedPyProjectOptions::default()
         };
 
-        // For sdist builds without explicit feature selection (from CLI or pyproject.toml),
-        // enable `--all-features` when optional local path dependencies exist so they are
-        // included in the resolved graph and packaged into the source distribution.
-        if sdist_only
+        // For standalone `maturin sdist` builds, enable `--all-features` when local path
+        // dependencies exist so optional path dependencies are resolved and packaged into
+        // the source distribution even if `[tool.maturin] features` is configured.
+        if all_features_for_path_deps
             && !cargo_options.all_features
-            && cargo_options.features.is_empty()
-            && !cargo_options.no_default_features
-            && Self::has_optional_path_dependencies(&manifest_file, &cargo_options)
+            && Self::has_path_dependencies(&manifest_file, &cargo_options)
         {
             cargo_options.all_features = true;
         }
@@ -434,13 +432,11 @@ impl ProjectResolver {
         }
     }
 
-    fn has_optional_path_dependencies(manifest_path: &Path, cargo_options: &CargoOptions) -> bool {
+    fn has_path_dependencies(manifest_path: &Path, cargo_options: &CargoOptions) -> bool {
         let extra_args = Self::no_deps_extra_args(cargo_options);
-        let cargo_program = env::var_os("CARGO")
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| "cargo".into());
         let Ok(metadata) = MetadataCommand::new()
-            .cargo_path(cargo_program)
+            // Match `resolve_cargo_metadata`: always use `cargo` rather than `$CARGO`.
+            .cargo_path("cargo")
             .manifest_path(manifest_path)
             .no_deps()
             .other_options(extra_args)
@@ -449,11 +445,15 @@ impl ProjectResolver {
         else {
             return false;
         };
+        let canonical_manifest = dunce::canonicalize(manifest_path).ok();
         metadata.workspace_packages().into_iter().any(|package| {
+            let is_root = canonical_manifest.as_ref().is_some_and(|root| {
+                dunce::canonicalize(&package.manifest_path).ok().as_ref() == Some(root)
+            });
             package
                 .dependencies
                 .iter()
-                .any(|dep| dep.path.is_some() && dep.optional)
+                .any(|dep| dep.path.is_some() && (is_root || dep.optional))
         })
     }
 

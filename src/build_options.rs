@@ -205,7 +205,7 @@ mod tests {
 
         let bridge = BridgeModel::PyO3(PyO3 {
             crate_name: PyO3Crate::PyO3,
-            version: semver::Version::new(0, 29, 0),
+            version: semver::Version::new(0, 29, 3),
             stable_abi: Some(StableAbi::from_abi3_version(3, 9)),
             metadata: Some(PyO3Metadata {
                 cpython: PyO3VersionMetadata {

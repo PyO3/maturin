@@ -699,7 +699,7 @@ mod tests {
         let interpreter = vec![PathBuf::from("nonexistent-python-xyz")];
 
         let resolver = InterpreterResolver::new(&target, &bridge, None, &interpreter, false, false);
-        let result = resolver.resolve();
+        let result = resolver.resolve_with_bridge_upgrade(|_| Ok(bridge.clone()));
         let err_msg = result.unwrap_err().to_string();
         assert_snapshot!(err_msg, @"Failed to find a python interpreter from `nonexistent-python-xyz`");
     }

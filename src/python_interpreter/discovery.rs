@@ -1658,6 +1658,47 @@ with-space               C:\\Program Files\\Conda Envs\\py312
         assert_eq!(interp.soabi_platform, None);
         assert_eq!(interp.lib_dir, None);
 
+        // Cross-compiling CPython 3.13 to Android must produce
+        // `.cpython-313-aarch64-linux-android.so` (using `-linux-`, not `-android-`).
+        let mut android_target =
+            Target::from_resolved_target_triple("aarch64-linux-android").unwrap();
+        android_target.set_cross_compiling(true);
+        let android_msg = InterpreterMetadataMessage {
+            major: 3,
+            minor: 13,
+            interpreter: "cpython".to_string(),
+            implementation_name: "cpython".to_string(),
+            abiflags: Some(String::new()),
+            ext_suffix: Some(".cpython-313-darwin.so".to_string()),
+            platform: "macosx-14.0-arm64".to_string(),
+            executable: Some("/opt/homebrew/bin/python3.13".to_string()),
+            soabi: Some("cpython-313-darwin".to_string()),
+            soabi_platform: Some("darwin".to_string()),
+            libdir: Some("/opt/homebrew/lib".to_string()),
+            debug: false,
+            gil_disabled: false,
+            system: "darwin".to_string(),
+            pointer_width: Some(64),
+        };
+        let android_interp = from_metadata_message(
+            "/opt/homebrew/bin/python3.13",
+            &android_target,
+            &BridgeModel::Bin(None),
+            android_msg,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            android_interp.ext_suffix,
+            ".cpython-313-aarch64-linux-android.so"
+        );
+        assert_eq!(
+            android_interp.soabi.as_deref(),
+            Some("cpython-313-aarch64-linux-android")
+        );
+        assert_eq!(android_interp.soabi_platform, None);
+        assert_eq!(android_interp.lib_dir, None);
+
         // Cross-compiling with a probed GraalPy preserves its probed GraalVM
         // release tag (`graalpy241`) rather than substituting the hardcoded table.
         let mut arm_linux =

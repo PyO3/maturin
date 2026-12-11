@@ -196,8 +196,9 @@ impl InterpreterSpec {
 /// - Windows vs Unix
 /// - user-specified interpreters vs auto-discovery
 ///
-/// Entry point: [`resolve()`](Self::resolve), which returns the list of
-/// interpreters and an optional host python path for cross-compilation.
+/// Entry point: [`resolve_with_bridge_upgrade()`](Self::resolve_with_bridge_upgrade),
+/// which returns the list of interpreters and an optional host python path for
+/// cross-compilation.
 pub struct InterpreterResolver<'a> {
     target: &'a Target,
     bridge: &'a BridgeModel,
@@ -227,18 +228,12 @@ impl<'a> InterpreterResolver<'a> {
         }
     }
 
-    /// Main entry point: resolve the list of Python interpreters to build for.
+    /// Main entry point: resolve interpreters while upgrading the bridge's
+    /// stable ABI selection against the discovered candidates before
+    /// cross-compile version-specific sysconfig replacement runs.
     ///
     /// Returns the resolved interpreters and, for cross-compilation, the host
     /// Python path that should be used to set `PYO3_PYTHON`.
-    #[allow(dead_code)]
-    pub fn resolve(&self) -> Result<(Vec<PythonInterpreter>, Option<PathBuf>)> {
-        self.resolve_with_bridge_upgrade(|_| Ok(self.bridge.clone()))
-    }
-
-    /// Resolve interpreters while upgrading the bridge's stable ABI selection
-    /// against the discovered candidates before cross-compile version-specific
-    /// sysconfig replacement runs.
     ///
     /// Crates enabling both `abi3` and `abi3t` (or conditional stable-ABI
     /// features) start with a conservative pre-upgrade bridge; computing the
@@ -754,16 +749,15 @@ impl<'a> InterpreterResolver<'a> {
             if interp.interpreter_kind.is_pypy() && !self.user_requested_pypy() {
                 continue;
             }
-            let target_abi = if interp.interpreter_kind.is_graalpy()
-                && let Some(abi_tag) = super::abiflags::calculate_abi_tag(&interp.ext_suffix)
-                && abi_tag.starts_with("graalpy")
-                && let Some(ext_suffix) = super::config::synthesize_ext_suffix(
+            let target_abi = if interp.interpreter_kind.is_graalpy() {
+                TargetPythonAbi::synthesize_target_ext_suffix(
                     self.target,
                     interp.interpreter_kind,
                     (interp.major, interp.minor),
-                    &abi_tag,
-                ) {
-                Some(TargetPythonAbi {
+                    "",
+                    &interp.ext_suffix,
+                )
+                .map(|ext_suffix| TargetPythonAbi {
                     major: interp.major,
                     minor: interp.minor,
                     interpreter_kind: interp.interpreter_kind,
@@ -1296,15 +1290,29 @@ mod tests {
         }
     }
 
+    fn combined_abi3_abi3t_metadata() -> cargo_metadata::Metadata {
+        let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("test-crates/pyo3-abi3-and-abi3t/Cargo.toml");
+        cargo_metadata::MetadataCommand::new()
+            .manifest_path(manifest_path)
+            .exec()
+            .unwrap()
+    }
+
     #[test]
     fn test_finalize_abi3_combined_abi3_and_abi3t_replaces_pre_315_with_target_sysconfig() {
         // Direction 1: combined `abi3-py38` + `abi3t-py315` cross-compiling to
-        // Linux with host 3.14 and 3.15. After upgrade selects `abi3t(3, 15)`,
-        // 3.14 becomes version-specific and must be replaced with target Linux
-        // sysconfig (no host probe or darwin ext_suffix).
+        // Linux with host 3.14 and 3.15. After `upgrade_bridge_stable_abi`
+        // selects `abi3t(3, 15)`, 3.14 becomes version-specific and must be
+        // replaced with target Linux sysconfig (no host probe or darwin ext_suffix).
         let mut target = Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
         target.set_cross_compiling(true);
-        let pre_upgrade = pyo3_bridge(Some(crate::StableAbi::from_abi3_version(3, 8)));
+        let metadata = combined_abi3_abi3t_metadata();
+        let crate_deps =
+            crate::bridge::CrateDependencies::resolve(&metadata, &crate::CargoOptions::default())
+                .unwrap();
+        let pre_upgrade =
+            crate::bridge::find_bridge_with_deps(&metadata, None, &crate_deps).unwrap();
         let user_interps = [PathBuf::from("python3.14"), PathBuf::from("python3.15")];
         let resolver =
             InterpreterResolver::new(&target, &pre_upgrade, None, &user_interps, false, false);
@@ -1330,16 +1338,12 @@ mod tests {
 
         let resolved = resolver
             .finalize_abi3(candidates, 3, 8, &|interps| {
-                if interps
-                    .iter()
-                    .any(|i| i.has_abi3t() && (i.major, i.minor) >= (3, 15))
-                {
-                    Ok(pyo3_bridge(Some(crate::StableAbi::from_abi3t_version(
-                        3, 15,
-                    ))))
-                } else {
-                    Ok(pre_upgrade.clone())
-                }
+                crate::bridge::upgrade_bridge_stable_abi(
+                    pre_upgrade.clone(),
+                    &crate_deps,
+                    None,
+                    interps,
+                )
             })
             .unwrap();
 
@@ -1361,10 +1365,16 @@ mod tests {
     fn test_finalize_abi3_combined_abi3_and_abi3t_keeps_315t_on_android() {
         // Direction 2: combined `abi3-py38` + `abi3t-py315` cross-compiling to
         // Android (not in `TargetPythonAbi::lookup_one`) with `-i /host/python3.15t`
-        // must not spuriously bail before upgrading to `abi3t(3, 15)`.
+        // must not spuriously bail before `upgrade_bridge_stable_abi` selects
+        // `abi3t(3, 15)`.
         let mut target = Target::from_resolved_target_triple("aarch64-linux-android").unwrap();
         target.set_cross_compiling(true);
-        let pre_upgrade = pyo3_bridge(Some(crate::StableAbi::from_abi3_version(3, 8)));
+        let metadata = combined_abi3_abi3t_metadata();
+        let crate_deps =
+            crate::bridge::CrateDependencies::resolve(&metadata, &crate::CargoOptions::default())
+                .unwrap();
+        let pre_upgrade =
+            crate::bridge::find_bridge_with_deps(&metadata, None, &crate_deps).unwrap();
         let user_interps = [PathBuf::from("/host/bin/python3.15t")];
         let resolver =
             InterpreterResolver::new(&target, &pre_upgrade, None, &user_interps, false, false);
@@ -1380,16 +1390,12 @@ mod tests {
 
         let resolved = resolver
             .finalize_abi3(candidates, 3, 8, &|interps| {
-                if interps
-                    .iter()
-                    .any(|i| i.has_abi3t() && (i.major, i.minor) >= (3, 15))
-                {
-                    Ok(pyo3_bridge(Some(crate::StableAbi::from_abi3t_version(
-                        3, 15,
-                    ))))
-                } else {
-                    Ok(pre_upgrade.clone())
-                }
+                crate::bridge::upgrade_bridge_stable_abi(
+                    pre_upgrade.clone(),
+                    &crate_deps,
+                    None,
+                    interps,
+                )
             })
             .unwrap();
 

@@ -260,11 +260,54 @@ pub fn test_source_distribution(
 
 pub fn check_sdist_mtimes(
     package: impl AsRef<Path>,
+    source_date_epoch: Option<&str>,
     expected_mtime: u64,
     unique_name: &str,
 ) -> Result<()> {
-    let mut archive = build_source_distribution(package, SdistGenerator::Cargo, unique_name)?;
+    let sdist_dir = crate::common::case_wheel_dir(unique_name);
+    if sdist_dir.is_dir() {
+        fs_err::remove_dir_all(&sdist_dir)?;
+    }
 
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_maturin"));
+    cmd.args(["sdist", "-m"])
+        .arg(package.as_ref().join("Cargo.toml"))
+        .arg("--out")
+        .arg(&sdist_dir)
+        .env(
+            "CARGO_TARGET_DIR",
+            crate::common::case_target_dir(unique_name),
+        );
+    match source_date_epoch {
+        Some(epoch) => {
+            cmd.env("SOURCE_DATE_EPOCH", epoch);
+        }
+        None => {
+            cmd.env_remove("SOURCE_DATE_EPOCH");
+        }
+    }
+    let output = cmd.output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "maturin sdist failed: {}\n--- stdout:\n{}\n--- stderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+
+    let sdists: Vec<_> = fs_err::read_dir(&sdist_dir)?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.to_string_lossy().ends_with(".tar.gz"))
+        .collect();
+    anyhow::ensure!(
+        sdists.len() == 1,
+        "expected 1 sdist in {}, found {sdists:?}",
+        sdist_dir.display()
+    );
+
+    let mut archive = Archive::new(GzDecoder::new(File::open(&sdists[0])?));
+    let mut entry_count = 0;
     for entry in archive.entries()? {
         let entry = entry?;
         let filename = entry.header().path()?;
@@ -278,15 +321,18 @@ pub fn check_sdist_mtimes(
             mtime,
             expected_mtime
         );
+        entry_count += 1;
     }
+    assert!(entry_count > 0, "sdist archive was empty");
 
+    crate::common::cleanup_case(unique_name);
     Ok(())
 }
 
 fn build_wheel_files(package: impl AsRef<Path>, unique_name: &str) -> Result<ZipArchive<File>> {
-    let target_dir = crate::common::shared_target_dir(&package);
-    let _fixture_lock = crate::common::lock_fixture(&package)?;
-    build_wheel_files_with_target_dir(package, target_dir, unique_name)
+    let target_dir = crate::common::BuildTargetDir::shared(&package);
+    let _fixture_lock = target_dir.lock()?;
+    build_wheel_files_with_target_dir(package, target_dir.path().to_path_buf(), unique_name)
 }
 
 fn build_wheel_files_with_target_dir(
@@ -332,10 +378,55 @@ fn build_wheel_files_with_target_dir(
 
 pub fn check_wheel_mtimes(
     package: impl AsRef<Path>,
+    source_date_epoch: Option<&str>,
     expected_mtime: Vec<PrimitiveDateTime>,
     unique_name: &str,
 ) -> Result<()> {
-    let mut wheel = build_wheel_files(package, unique_name)?;
+    let package = package.as_ref();
+    let wheel_dir = crate::common::case_wheel_dir(unique_name);
+    if wheel_dir.is_dir() {
+        fs_err::remove_dir_all(&wheel_dir)?;
+    }
+
+    let target_dir = crate::common::BuildTargetDir::shared(package);
+    let fixture_lock = target_dir.lock()?;
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_maturin"));
+    cmd.args(["build", "--quiet", "--compatibility", "linux", "-m"])
+        .arg(package.join("Cargo.toml"))
+        .arg("--target-dir")
+        .arg(target_dir.path())
+        .arg("--out")
+        .arg(&wheel_dir);
+    match source_date_epoch {
+        Some(epoch) => {
+            cmd.env("SOURCE_DATE_EPOCH", epoch);
+        }
+        None => {
+            cmd.env_remove("SOURCE_DATE_EPOCH");
+        }
+    }
+    let output = cmd.output()?;
+    drop(fixture_lock);
+    anyhow::ensure!(
+        output.status.success(),
+        "maturin build failed: {}\n--- stdout:\n{}\n--- stderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+
+    let wheels: Vec<_> = fs_err::read_dir(&wheel_dir)?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "whl"))
+        .collect();
+    anyhow::ensure!(
+        wheels.len() == 1,
+        "expected 1 wheel in {}, found {wheels:?}",
+        wheel_dir.display()
+    );
+
+    let mut wheel = ZipArchive::new(File::open(&wheels[0])?)?;
     let mut mtimes = BTreeSet::<PrimitiveDateTime>::new();
 
     for idx in 0..wheel.len() {
@@ -345,19 +436,7 @@ pub fn check_wheel_mtimes(
 
     assert_eq!(mtimes, expected_mtime.into_iter().collect::<BTreeSet<_>>());
 
-    Ok(())
-}
-
-pub fn check_wheel_paths(
-    package: impl AsRef<Path>,
-    record_file: &str,
-    unique_name: &str,
-) -> Result<()> {
-    let mut wheel = build_wheel_files(package, unique_name)?;
-    let mut f = wheel.by_path(record_file)?;
-    let mut s = String::new();
-    f.read_to_string(&mut s)?;
-    assert!(!s.contains("\\"));
+    crate::common::cleanup_case(unique_name);
     Ok(())
 }
 
@@ -377,17 +456,41 @@ pub fn check_wheel_files(
 }
 
 pub fn wheel_files(package: impl AsRef<Path>, unique_name: &str) -> Result<BTreeSet<String>> {
-    let wheel = build_wheel_files(package, unique_name)?;
-    let drop_platform_specific_files = |file: &std::borrow::Cow<'_, str>| -> bool {
-        !matches!(Path::new(file.as_ref()).extension(), Some(ext) if ext == "pyc" || ext == "pyd" || ext == "so" || ext == "pdb" || ext == "dwp")
+    let mut wheel = build_wheel_files(package, unique_name)?;
+    let file_names = wheel
+        .file_names()
+        .map(|name| name.map(|n| n.into_owned()))
+        .collect::<zip::result::ZipResult<Vec<_>>>()?;
+
+    let record_files: Vec<_> = file_names
+        .iter()
+        .filter(|name| {
+            name.rsplit_once('/')
+                .is_some_and(|(dir, file)| dir.ends_with(".dist-info") && file == "RECORD")
+        })
+        .cloned()
+        .collect();
+    assert!(
+        !record_files.is_empty(),
+        "Expected at least one *.dist-info/RECORD entry in wheel, got: {file_names:?}"
+    );
+    for record_file in record_files {
+        let mut f = wheel.by_name(&record_file)?;
+        let mut contents = String::new();
+        f.read_to_string(&mut contents)?;
+        assert!(
+            !contents.contains('\\'),
+            "{record_file} contains backslashes:\n{contents}"
+        );
+    }
+
+    let drop_platform_specific_files = |file: &str| -> bool {
+        !matches!(Path::new(file).extension(), Some(ext) if ext == "pyc" || ext == "pyd" || ext == "so" || ext == "pdb" || ext == "dwp")
             && !file.contains(".dSYM/")
     };
-    Ok(wheel
-        .file_names()
-        .collect::<zip::result::ZipResult<Vec<_>>>()?
+    Ok(file_names
         .into_iter()
-        .filter(drop_platform_specific_files)
-        .map(|name| name.into_owned())
+        .filter(|name| drop_platform_specific_files(name))
         .collect::<BTreeSet<_>>())
 }
 
@@ -490,6 +593,7 @@ pub fn abi3_python_interpreter_args() -> Result<()> {
 
 pub fn abi3_without_version() -> Result<()> {
     let python = crate::common::test_python_path().unwrap_or_else(|| "python3".to_string());
+    let target_dir = crate::common::case_target_dir("abi3_without_version");
     // The first argument is ignored by clap
     let cli = vec![
         "build",
@@ -499,7 +603,7 @@ pub fn abi3_without_version() -> Result<()> {
         "--interpreter",
         python.as_str(),
         "--target-dir",
-        "test-targets/wheels/abi3_without_version",
+        target_dir.to_str().unwrap(),
     ];
 
     let options = BuildOptions::try_parse_from(cli)?;
@@ -514,13 +618,12 @@ pub fn abi3_without_version() -> Result<()> {
 }
 
 pub fn pyo3_cffi_build_script() -> Result<()> {
-    let base = crate::common::test_python_path().map(PathBuf::from);
-    let venv_dir = crate::common::create_named_virtualenv("pyo3-cffi-build-script", base)?;
-    let venv_python = maturin::Target::from_target_triple(None)?.get_venv_python(&venv_dir);
-    crate::common::install_pip_packages(&venv_python, &["cffi"])?;
+    let venv_python = crate::common::ensure_cffi_provider_python()?;
     let python = venv_python
         .to_str()
         .context("venv python path is not utf-8")?;
+    let target_dir = crate::common::BuildTargetDir::shared("test-crates/pyo3-cffi-build-script");
+    let wheel_dir = crate::common::case_wheel_dir("pyo3_cffi_build_script");
 
     // The first argument is ignored by clap
     let cli = vec![
@@ -531,7 +634,9 @@ pub fn pyo3_cffi_build_script() -> Result<()> {
         "--interpreter",
         python,
         "--target-dir",
-        "test-targets/wheels/pyo3_cffi_build_script",
+        target_dir.path().to_str().unwrap(),
+        "--out",
+        wheel_dir.to_str().unwrap(),
     ];
 
     let options = BuildOptions::try_parse_from(cli)?;
@@ -541,6 +646,7 @@ pub fn pyo3_cffi_build_script() -> Result<()> {
         .editable(false)
         .build()?;
     // Actually build the wheel so the crate's build.rs runs.
+    let _fixture_lock = target_dir.lock()?;
     let wheels = BuildOrchestrator::new(&build_context).build_wheels();
     assert!(wheels.is_ok());
 
@@ -549,6 +655,7 @@ pub fn pyo3_cffi_build_script() -> Result<()> {
 
 pub fn abi3t_without_version() -> Result<()> {
     let python = crate::common::test_python_path().unwrap_or_else(|| "python3".to_string());
+    let target_dir = crate::common::case_target_dir("abi3t_without_version");
     // The first argument is ignored by clap
     let cli = vec![
         "build",
@@ -558,7 +665,7 @@ pub fn abi3t_without_version() -> Result<()> {
         "--interpreter",
         python.as_str(),
         "--target-dir",
-        "test-targets/wheels/abi3t_without_version",
+        target_dir.to_str().unwrap(),
     ];
 
     let options = BuildOptions::try_parse_from(cli)?;
@@ -595,7 +702,7 @@ pub fn combined_stable_abi_wheel_selection(unique_name: &str, features: &[&str])
     let python = crate::common::test_python_path()
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("python3"));
-    let target_dir = crate::common::case_target_dir(unique_name);
+    let target_dir = crate::common::BuildTargetDir::shared("test-crates/pyo3-abi3-and-abi3t");
     let wheel_dir = crate::common::case_wheel_dir(unique_name);
 
     let options = BuildOptions {
@@ -610,7 +717,7 @@ pub fn combined_stable_abi_wheel_selection(unique_name: &str, features: &[&str])
         cargo: CargoOptions {
             manifest_path: Some(Path::new("test-crates/pyo3-abi3-and-abi3t").join("Cargo.toml")),
             quiet: true,
-            target_dir: Some(target_dir.clone()),
+            target_dir: Some(target_dir.path().to_path_buf()),
             features: features.iter().map(|feature| feature.to_string()).collect(),
             no_default_features: !features.is_empty(),
             ..Default::default()
@@ -632,12 +739,12 @@ pub fn combined_stable_abi_wheel_selection(unique_name: &str, features: &[&str])
         return Ok(());
     };
 
-    for dir in [&target_dir, &wheel_dir] {
-        if dir.is_dir() {
-            fs_err::remove_dir_all(dir)?;
-        }
+    if wheel_dir.is_dir() {
+        fs_err::remove_dir_all(&wheel_dir)?;
     }
+    let fixture_lock = target_dir.lock()?;
     let wheels = BuildOrchestrator::new(&build_context).build_wheels()?;
+    drop(fixture_lock);
 
     let actual = wheels
         .iter()
@@ -702,8 +809,11 @@ pub fn test_unreadable_dir() -> Result<()> {
     }
 
     let temp_dir = tempfile::tempdir()?;
-    let project_dir = temp_dir.path().join("pyo3-mixed");
-    copy_dir_recursive(Path::new("test-crates/pyo3-mixed"), &project_dir)?;
+    let project_dir = temp_dir.path().join("bin-with-python-module");
+    copy_dir_recursive(
+        Path::new("test-crates/bin-with-python-module"),
+        &project_dir,
+    )?;
 
     // Create an unreadable dir that is not the python package.
     let unreadable_dir = project_dir.join("unreadable_cache");
@@ -874,6 +984,8 @@ pub fn test_build_wheels_from_sdist(package: impl AsRef<Path>) -> Result<()> {
     let sdist_dir = temp_dir.path().join("sdist");
     let wheel_dir = temp_dir.path().join("wheels");
 
+    let target_dir = crate::common::BuildTargetDir::shared(package);
+
     // Step 1: Build the sdist
     let sdist_options = BuildOptions {
         output: OutputOptions {
@@ -883,7 +995,7 @@ pub fn test_build_wheels_from_sdist(package: impl AsRef<Path>) -> Result<()> {
         cargo: CargoOptions {
             manifest_path: Some(package.join("Cargo.toml")),
             quiet: true,
-            target_dir: Some(crate::common::shared_target_dir(package)),
+            target_dir: Some(target_dir.path().to_path_buf()),
             ..Default::default()
         },
         ..Default::default()
@@ -912,9 +1024,7 @@ pub fn test_build_wheels_from_sdist(package: impl AsRef<Path>) -> Result<()> {
         cargo: CargoOptions {
             manifest_path: Some(cargo_toml),
             quiet: true,
-            // The unpacked sdist lives in a fresh temp dir each run, so only the dependency
-            // tree is reusable; share it with the package's family.
-            target_dir: Some(crate::common::shared_target_dir(package)),
+            target_dir: Some(target_dir.path().to_path_buf()),
             ..Default::default()
         },
         ..Default::default()
@@ -925,8 +1035,7 @@ pub fn test_build_wheels_from_sdist(package: impl AsRef<Path>) -> Result<()> {
         .editable(false)
         .pyproject_toml_path(Some(pyproject_toml))
         .build()?;
-    // The unpacked crate has the same name as the fixture, so builds share cargo output paths.
-    let fixture_lock = crate::common::lock_fixture(package)?;
+    let fixture_lock = target_dir.lock()?;
     let wheels = BuildOrchestrator::new(&wheel_context).build_wheels()?;
     drop(fixture_lock);
     assert!(
@@ -940,14 +1049,15 @@ pub fn test_build_wheels_from_sdist(package: impl AsRef<Path>) -> Result<()> {
 pub fn generate_stubs(package: impl AsRef<Path>, expected_files: &[&str]) -> Result<()> {
     let package = package.as_ref();
     let output_dir = tempfile::tempdir()?;
-    let fixture_lock = crate::common::lock_fixture(package)?;
+    let target_dir = crate::common::BuildTargetDir::shared(package);
+    let fixture_lock = target_dir.lock()?;
     assert!(
         Command::new(env!("CARGO_BIN_EXE_maturin"))
             .arg("generate-stubs")
             .arg("-m")
             .arg(package.join("Cargo.toml"))
             .arg("--target-dir")
-            .arg(crate::common::shared_target_dir(package))
+            .arg(target_dir.path())
             .arg("--out")
             .arg(output_dir.path())
             .status()?

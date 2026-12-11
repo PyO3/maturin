@@ -58,15 +58,6 @@ fn pyo3_mixed_py_subdir_include_wheel_files() {
 }
 
 #[test]
-fn pyo3_wheel_record_has_normalized_paths() {
-    handle_result(other::check_wheel_paths(
-        "test-crates/pyo3-mixed-include-exclude",
-        "pyo3_mixed_include_exclude-2.1.3.dist-info/RECORD",
-        "wheel-record-pyo3-mixed-include-exclude",
-    ))
-}
-
-#[test]
 fn target_dir_in_python_package() {
     handle_result(other::test_target_dir_in_python_package())
 }

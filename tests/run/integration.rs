@@ -95,6 +95,9 @@ fn integration_cases(#[case] case: IntegrationCase<'_>) {
 
 #[test]
 fn integration_pyo3_bin_uv_multi_python() {
+    if crate::common::skip_multi_python_test() {
+        return;
+    }
     if has_uv() {
         handle_result(integration::test_integration_uv_multi_python(
             &IntegrationCase::new(

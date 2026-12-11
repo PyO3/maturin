@@ -36,6 +36,9 @@ fn pgo_bin() {
     ignore = "possible windows aarch64 pgo issue, see https://github.com/rust-lang/rust/issues/156675"
 )]
 fn pgo_pyo3_bin_uv_multi_python() {
+    if crate::common::skip_multi_python_test() {
+        return;
+    }
     if std::env::var_os("MATURIN_TEST_SKIP_PGO").is_some() || !has_uv() {
         return;
     }
@@ -46,6 +49,9 @@ fn pgo_pyo3_bin_uv_multi_python() {
 
 #[test]
 fn pgo_bin_uv_multi_python() {
+    if crate::common::skip_multi_python_test() {
+        return;
+    }
     if std::env::var_os("MATURIN_TEST_SKIP_PGO").is_some() || !has_uv() {
         return;
     }

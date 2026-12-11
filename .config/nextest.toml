@@ -3,11 +3,7 @@
 slow-timeout = { period = "60s", terminate-after = 30 }
 
 [[profile.default.overrides]]
-# Schedule the slowest tests first so they don't serialize at the tail of the
-# run: pgo tests build everything twice, conda tests create conda environments,
-# uniffi tests build a large dependency tree and uv_multi_python tests build
-# for two interpreters.
-filter = 'test(/pgo_|_conda|_uniffi_|uv_multi_python/)'
+filter = 'test(/pgo_|_conda|_uniffi_|uv_multi_python|pep517_|pyo3_pure/)'
 priority = 100
 
 [[profile.default.overrides]]

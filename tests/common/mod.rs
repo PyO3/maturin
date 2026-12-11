@@ -4,7 +4,7 @@ use maturin::Target;
 use normpath::PathExt as _;
 use std::path::Path;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::{env, str};
 
 pub mod develop;
@@ -13,10 +13,11 @@ pub mod integration;
 pub mod other;
 pub mod pep517;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum TestInstallBackend {
-    Pip,
-    Uv,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VenvPipMode {
+    Seeded,
+    BareUv,
+    NonUvPip,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,57 +103,192 @@ pub fn case_target_dir(case_id: &str) -> PathBuf {
     repo_test_crates_dir().join("targets").join(case_id)
 }
 
-/// Cargo target directory shared by test cases that build the same dependency family.
-///
-/// Isolated per-case target directories mean every case recompiles its whole dependency tree
-/// from scratch, which dominates test time in CI. Cases with compatible build configurations
-/// share a per-family directory instead: dependencies compile once, cargo's build lock
-/// serializes concurrent builds within a directory, and artifacts for different crates and
-/// feature sets coexist keyed by cargo's fingerprint.
-///
-/// Cases must keep an isolated [`case_target_dir`] when they:
-/// - change compile flags per case (pgo, zig, explicit `--target`),
-/// - build against multiple or unusual interpreters (conda, uv multi-python), or
-/// - assert on target directory contents (pep517 profile checks, stable ABI selection
-///   which deletes the directory).
-pub fn shared_target_dir(package: impl AsRef<Path>) -> PathBuf {
-    let family = ["pyo3", "cffi", "uniffi"]
-        .into_iter()
-        .find(|family| fixture_name(package.as_ref()).starts_with(family))
-        .unwrap_or("misc");
-    repo_test_crates_dir()
-        .join("targets")
-        .join(format!("shared-{family}"))
+#[derive(serde::Deserialize)]
+struct LockfileSummary {
+    #[serde(default)]
+    package: Vec<LockedPackageSummary>,
 }
 
-/// The fixture directory name under `test-crates/` for a package path.
+#[derive(serde::Deserialize)]
+struct LockedPackageSummary {
+    name: String,
+    version: String,
+}
+
+fn major_minor(version: &str) -> Option<String> {
+    let mut parts = version.split('.');
+    let major: u64 = parts.next()?.parse().ok()?;
+    let minor: u64 = parts.next()?.parse().ok()?;
+    Some(format!("{major}.{minor}"))
+}
+
+fn resolve_package_for_lookup(package: &Path) -> (PathBuf, PathBuf, Option<PathBuf>) {
+    let resolved = if package.is_absolute() {
+        package.to_path_buf()
+    } else {
+        repo_root().join(package)
+    };
+    let comps: Vec<_> = resolved.components().collect();
+    if let Some(tc_idx) = comps.iter().rposition(|c| c.as_os_str() == "test-crates") {
+        let enclosing_test_crates: PathBuf = comps[..=tc_idx].iter().collect();
+        let rel_from_test_crates: PathBuf = comps[tc_idx..].iter().collect();
+        let checked_in = repo_root().join(rel_from_test_crates);
+        let fallback = (checked_in != resolved).then_some(checked_in);
+        if resolved.exists() {
+            return (resolved, enclosing_test_crates, fallback);
+        }
+        if let Some(checked_in) = fallback {
+            return (checked_in, repo_test_crates_dir(), None);
+        }
+        return (resolved, enclosing_test_crates, None);
+    }
+    let bound = resolved.parent().unwrap_or(&resolved).to_path_buf();
+    (resolved, bound, None)
+}
+
+fn find_lockfile_up_to(package_dir: &Path, test_crates_bound: &Path) -> Option<PathBuf> {
+    let manifest_path = manifest_path_for_package(package_dir);
+    let mut dir = manifest_path.parent();
+    while let Some(current) = dir {
+        if current == test_crates_bound || !current.starts_with(test_crates_bound) {
+            break;
+        }
+        let candidate = current.join("Cargo.lock");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        dir = current.parent();
+    }
+    None
+}
+
+pub fn package_is_cffi(package: &Path) -> bool {
+    if fixture_name(package).starts_with("cffi") {
+        return true;
+    }
+    let (resolved, bound, fallback) = resolve_package_for_lookup(package);
+    let check_tree = |start: &Path, stop: &Path| -> Option<bool> {
+        let mut dir = Some(start);
+        while let Some(current) = dir {
+            if current == stop || !current.starts_with(stop) {
+                break;
+            }
+            let pyproject_file = current.join("pyproject.toml");
+            if pyproject_file.is_file() {
+                return Some(
+                    maturin::pyproject_toml::PyProjectToml::new(&pyproject_file)
+                        .ok()
+                        .and_then(|p| p.bindings())
+                        == Some(maturin::pyproject_toml::Bindings::Cffi),
+                );
+            }
+            dir = current.parent();
+        }
+        None
+    };
+    check_tree(&resolved, &bound)
+        .or_else(|| {
+            fallback
+                .as_deref()
+                .and_then(|fb| check_tree(fb, &repo_test_crates_dir()))
+        })
+        .unwrap_or(false)
+}
+
+fn shared_target_dir(package: &Path) -> PathBuf {
+    let (resolved, bound, fallback) = resolve_package_for_lookup(package);
+    let lockfile_path = find_lockfile_up_to(&resolved, &bound).or_else(|| {
+        fallback
+            .as_deref()
+            .and_then(|fb| find_lockfile_up_to(fb, &repo_test_crates_dir()))
+    });
+
+    let family = lockfile_path
+        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|contents| toml::from_str::<LockfileSummary>(&contents).ok())
+        .and_then(|summary| {
+            if let Some(pkg) = summary.package.iter().find(|p| p.name == "uniffi")
+                && let Some(mm) = major_minor(&pkg.version)
+            {
+                return Some(format!("shared-uniffi-{mm}"));
+            }
+            if let Some(pkg) = summary
+                .package
+                .iter()
+                .find(|p| p.name == "pyo3" || p.name == "pyo3-ffi")
+                && let Some(mm) = major_minor(&pkg.version)
+            {
+                return Some(format!("shared-pyo3-{mm}"));
+            }
+            None
+        })
+        .unwrap_or_else(|| {
+            if package_is_cffi(&resolved) {
+                "shared-cffi".to_string()
+            } else {
+                "shared-misc".to_string()
+            }
+        });
+
+    repo_test_crates_dir().join("targets").join(family)
+}
+
 fn fixture_name(package: &Path) -> String {
-    let mut components = package.components();
-    components
-        .find(|c| c.as_os_str() == "test-crates")
-        .and_then(|_| components.next())
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .unwrap_or_default()
+    let comps: Vec<_> = package.components().collect();
+    if let Some(idx) = comps.iter().rposition(|c| c.as_os_str() == "test-crates")
+        && let Some(fixture) = comps.get(idx + 1)
+    {
+        return fixture.as_os_str().to_string_lossy().into_owned();
+    }
+    String::new()
 }
 
-/// Serialize builds of the same fixture across concurrently running tests.
-///
-/// Cargo's own build lock makes concurrent cargo invocations in a shared target directory safe,
-/// but maturin stages built artifacts under `target/maturin/` — moving them out of cargo's
-/// output path and back — so two concurrent maturin builds of the *same* crate race on the
-/// staged files. Tests that compile a fixture in a [`shared_target_dir`] must hold this lock
-/// from before the build starts until the wheel is packed; the lock is released when the
-/// returned guard is dropped. Builds of different fixtures proceed in parallel.
+pub enum BuildTargetDir {
+    Isolated(PathBuf),
+    Shared {
+        target_dir: PathBuf,
+        fixture: String,
+    },
+}
+
+impl BuildTargetDir {
+    pub fn isolated(case_id: &str) -> Self {
+        Self::Isolated(case_target_dir(case_id))
+    }
+
+    pub fn shared(package: impl AsRef<Path>) -> Self {
+        let package = package.as_ref();
+        Self::Shared {
+            target_dir: shared_target_dir(package),
+            fixture: fixture_name(package),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Isolated(path) => path,
+            Self::Shared { target_dir, .. } => target_dir,
+        }
+    }
+
+    pub fn lock(&self) -> Result<Option<FixtureLock>> {
+        match self {
+            Self::Isolated(_) => Ok(None),
+            Self::Shared { fixture, .. } => Ok(Some(lock_fixture_name(fixture)?)),
+        }
+    }
+}
+
 pub struct FixtureLock {
     _file: fs::File,
 }
 
-pub fn lock_fixture(package: impl AsRef<Path>) -> Result<FixtureLock> {
+fn lock_fixture_name(fixture: &str) -> Result<FixtureLock> {
     use fs4::fs_err3::FileExt as _;
 
     let locks_dir = repo_test_crates_dir().join("targets").join("locks");
     fs::create_dir_all(&locks_dir)?;
-    let lock_path = locks_dir.join(format!("{}.lock", fixture_name(package.as_ref())));
+    let lock_path = locks_dir.join(format!("{fixture}.lock"));
     let file = fs::File::create(&lock_path)?;
     file.lock_exclusive()?;
     Ok(FixtureLock { _file: file })
@@ -198,6 +334,12 @@ pub fn has_uv() -> bool {
 
 pub fn has_uniffi_bindgen() -> bool {
     which::which("uniffi-bindgen").is_ok()
+}
+
+pub fn skip_multi_python_test() -> bool {
+    env::var("MATURIN_TEST_SKIP_MULTI_PYTHON")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
 }
 
 /// Check that the package is either not installed or works correctly
@@ -267,28 +409,36 @@ pub fn get_python_implementation(python_interp: &Path) -> Result<String> {
     Ok(python_impl)
 }
 
-/// Get the current tested Python implementation
-pub fn test_python_implementation() -> Result<String> {
-    let python = test_python_path().map(PathBuf::from).unwrap_or_else(|| {
-        let target = Target::from_target_triple(None).unwrap();
-        target.get_python()
-    });
-    get_python_implementation(&python)
+/// Resolve the base Python interpreter executable used by the test suite.
+///
+/// Uses `MATURIN_TEST_PYTHON` when set, otherwise resolves `Target::get_python()` to an absolute
+/// path on `PATH` so `maturin` and `uv venv -p` always target the same interpreter instead of `uv`
+/// falling back to a different managed Python version for a bare `"python3"` command name.
+pub fn default_test_python() -> PathBuf {
+    if let Some(python) = test_python_path() {
+        return PathBuf::from(python);
+    }
+    let name = Target::from_target_triple(None).unwrap().get_python();
+    which::which(&name).unwrap_or(name)
 }
 
-/// Returns `(major, minor)` of the current tested Python interpreter.
-pub fn test_python_version() -> Result<(u32, u32)> {
-    let python = test_python_path().map(PathBuf::from).unwrap_or_else(|| {
-        let target = Target::from_target_triple(None).unwrap();
-        target.get_python()
-    });
+/// Get the current tested Python implementation
+pub fn test_python_implementation() -> Result<String> {
+    get_python_implementation(&default_test_python())
+}
+
+pub fn get_python_version(python_interp: &Path) -> Result<(u32, u32)> {
     let code = "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}', end='')";
-    let output = Command::new(&python).arg("-c").arg(code).output()?;
+    let output = Command::new(python_interp).arg("-c").arg(code).output()?;
     let version = str::from_utf8(&output.stdout)?.trim();
     let (major, minor) = version
         .split_once('.')
         .with_context(|| format!("unexpected python version output: {version:?}"))?;
     Ok((major.parse()?, minor.parse()?))
+}
+
+pub fn test_python_version() -> Result<(u32, u32)> {
+    get_python_version(&default_test_python())
 }
 
 /// Returns true when the current tested Python supports the abi3t stable ABI
@@ -307,25 +457,113 @@ pub fn test_python_supports_abi3t() -> bool {
 }
 
 /// Create virtualenv
-pub fn create_virtualenv(name: &str, python_interp: Option<PathBuf>) -> Result<(PathBuf, PathBuf)> {
-    let interp = python_interp.or_else(|| test_python_path().map(PathBuf::from));
-    let venv_interp = interp.clone().unwrap_or_else(|| {
-        let target = Target::from_target_triple(None).unwrap();
-        target.get_python()
-    });
+pub fn create_virtualenv(
+    name: &str,
+    python_interp: Option<PathBuf>,
+    pip_mode: VenvPipMode,
+) -> Result<(PathBuf, PathBuf)> {
+    let venv_interp = python_interp.unwrap_or_else(default_test_python);
     let venv_name = match get_python_implementation(&venv_interp) {
         Ok(python_impl) => format!("{name}-{python_impl}"),
         Err(_) => name.to_string(),
     };
 
-    let venv_dir = create_named_virtualenv(&venv_name, interp)?;
+    let venv_dir = create_named_virtualenv(&venv_name, Some(venv_interp), pip_mode)?;
 
     let target = Target::from_target_triple(None)?;
     let python = target.get_venv_python(&venv_dir);
     Ok((venv_dir, python))
 }
 
-pub fn create_named_virtualenv(venv_name: &str, interp: Option<PathBuf>) -> Result<PathBuf> {
+fn strip_uv_from_pyvenv_cfg(venv_dir: &Path) -> Result<()> {
+    let pyvenv_cfg = venv_dir.join("pyvenv.cfg");
+    if pyvenv_cfg.is_file() {
+        let content = fs::read_to_string(&pyvenv_cfg)?;
+        let filtered: String = content
+            .lines()
+            .filter(|line| {
+                !line
+                    .split_once('=')
+                    .is_some_and(|(key, _)| key.trim() == "uv")
+            })
+            .map(|line| format!("{line}\n"))
+            .collect();
+        fs::write(&pyvenv_cfg, filtered)?;
+    }
+    Ok(())
+}
+
+fn run_uv_venv(
+    uv: &Path,
+    seed: bool,
+    interp: Option<&Path>,
+    venv_dir: &Path,
+) -> Result<std::process::Output> {
+    let mut cmd = Command::new(uv);
+    cmd.arg("venv");
+    if seed {
+        cmd.arg("--seed");
+    }
+    if let Some(interp) = interp {
+        cmd.arg("-p").arg(interp);
+    }
+    Ok(cmd.arg(dunce::simplified(venv_dir)).output()?)
+}
+
+fn run_virtualenv_cmd(
+    virtualenv: &Path,
+    interp: Option<&Path>,
+    venv_dir: &Path,
+) -> Result<std::process::Output> {
+    let mut cmd = Command::new(virtualenv);
+    if let Some(interp) = interp {
+        cmd.arg("-p").arg(interp);
+    }
+    Ok(cmd.arg(dunce::simplified(venv_dir)).output()?)
+}
+
+fn run_stdlib_venv(interp: Option<&Path>, venv_dir: &Path) -> Result<std::process::Output> {
+    let python = match interp {
+        Some(interp) => interp.to_path_buf(),
+        None => Target::from_target_triple(None)?.get_python(),
+    };
+    Ok(Command::new(python)
+        .args(["-m", "venv"])
+        .arg(dunce::simplified(venv_dir))
+        .output()?)
+}
+
+fn ensure_venv_output_succeeded(label: &str, output: &std::process::Output) -> Result<()> {
+    if !output.status.success() {
+        bail!(
+            "Failed to run {label}: {}\n---stdout:\n{}---stderr:\n{}",
+            output.status,
+            str::from_utf8(&output.stdout)?,
+            str::from_utf8(&output.stderr)?
+        );
+    }
+    Ok(())
+}
+
+fn create_seeded_non_uv_or_stdlib(interp: Option<&Path>, venv_dir: &Path) -> Result<()> {
+    if let Ok(virtualenv) = which::which("virtualenv")
+        && let Ok(output) = run_virtualenv_cmd(&virtualenv, interp, venv_dir)
+        && output.status.success()
+    {
+        return Ok(());
+    }
+    if venv_dir.is_dir() {
+        fs::remove_dir_all(venv_dir)?;
+    }
+    let output = run_stdlib_venv(interp, venv_dir)?;
+    ensure_venv_output_succeeded("python -m venv", &output)
+}
+
+pub fn create_named_virtualenv(
+    venv_name: &str,
+    interp: Option<PathBuf>,
+    pip_mode: VenvPipMode,
+) -> Result<PathBuf> {
     let venv_dir = repo_test_crates_dir()
         .normalize()?
         .into_path_buf()
@@ -336,32 +574,95 @@ pub fn create_named_virtualenv(venv_name: &str, interp: Option<PathBuf>) -> Resu
         fs::remove_dir_all(&venv_dir)?;
     }
 
-    let mut cmd = {
-        if let Ok(uv) = which::which("uv") {
-            let mut cmd = Command::new(uv);
-            cmd.args(["venv", "--seed"]);
-            cmd
-        } else {
-            Command::new("virtualenv")
+    let interp_ref = interp.as_deref();
+    match pip_mode {
+        VenvPipMode::BareUv => {
+            if let Ok(uv) = which::which("uv") {
+                let output = run_uv_venv(&uv, false, interp_ref, &venv_dir)?;
+                ensure_venv_output_succeeded("uv venv", &output)?;
+            } else {
+                create_seeded_non_uv_or_stdlib(interp_ref, &venv_dir)?;
+            }
         }
-    };
-    if let Some(interp) = interp {
-        cmd.arg("-p").arg(interp);
+        VenvPipMode::Seeded => {
+            if let Ok(uv) = which::which("uv") {
+                let output = run_uv_venv(&uv, true, interp_ref, &venv_dir)?;
+                ensure_venv_output_succeeded("uv venv --seed", &output)?;
+            } else {
+                create_seeded_non_uv_or_stdlib(interp_ref, &venv_dir)?;
+            }
+        }
+        VenvPipMode::NonUvPip => {
+            if let Err(stdlib_err) = create_seeded_non_uv_or_stdlib(interp_ref, &venv_dir) {
+                if venv_dir.is_dir() {
+                    fs::remove_dir_all(&venv_dir)?;
+                }
+                if let Ok(uv) = which::which("uv") {
+                    let output = run_uv_venv(&uv, true, interp_ref, &venv_dir)?;
+                    ensure_venv_output_succeeded("uv venv --seed", &output)?;
+                    strip_uv_from_pyvenv_cfg(&venv_dir)?;
+                } else {
+                    return Err(stdlib_err);
+                }
+            }
+            let pyvenv_cfg = venv_dir.join("pyvenv.cfg");
+            if pyvenv_cfg.is_file() {
+                let content = fs::read_to_string(&pyvenv_cfg)?;
+                assert!(
+                    !content.lines().any(|line| {
+                        line.split_once('=')
+                            .is_some_and(|(key, _)| key.trim() == "uv")
+                    }),
+                    "NonUvPip virtualenv at {} unexpectedly contains `uv =` in pyvenv.cfg",
+                    venv_dir.display()
+                );
+            }
+        }
     }
-    let output = cmd
-        .arg(dunce::simplified(&venv_dir))
-        .stderr(Stdio::inherit())
-        .output()
-        .expect("Failed to create a virtualenv");
-    if !output.status.success() {
-        panic!(
-            "Failed to run virtualenv: {}\n---stdout:\n{}---stderr:\n{}",
-            output.status,
-            str::from_utf8(&output.stdout)?,
-            str::from_utf8(&output.stderr)?
-        );
-    }
+
     Ok(venv_dir)
+}
+
+pub fn ensure_cffi_provider_python() -> Result<PathBuf> {
+    use fs4::fs_err3::FileExt as _;
+
+    let venvs_dir = repo_test_crates_dir()
+        .normalize()?
+        .into_path_buf()
+        .join("venvs");
+    fs::create_dir_all(&venvs_dir)?;
+    let cffi_provider = "cffi-provider";
+    let cffi_venv = venvs_dir.join(cffi_provider);
+
+    let file = fs::File::create(venvs_dir.join("cffi-provider.lock"))?;
+    file.lock_exclusive()?;
+
+    let target_triple = Target::from_target_triple(None)?;
+    let mut python = target_triple.get_venv_python(&cffi_venv);
+
+    if python.exists() {
+        let output = Command::new(&python)
+            .args(["-c", "import cffi"])
+            .output()
+            .with_context(|| format!("cffi import check failed with {python:?}"))?;
+        if !output.status.success() {
+            fs::remove_dir_all(&cffi_venv)?;
+        }
+    }
+
+    if !cffi_venv.is_dir() {
+        create_named_virtualenv(
+            cffi_provider,
+            Some(default_test_python()),
+            VenvPipMode::BareUv,
+        )?;
+        python = target_triple.get_venv_python(&cffi_venv);
+        assert!(python.is_file(), "cffi venv not created correctly");
+        install_pip_packages(&python, &["cffi"])?;
+    }
+
+    file.unlock()?;
+    Ok(python)
 }
 
 pub fn install_pip_packages(python: &Path, packages: &[&str]) -> Result<()> {
@@ -369,10 +670,18 @@ pub fn install_pip_packages(python: &Path, packages: &[&str]) -> Result<()> {
         return Ok(());
     }
 
-    let output = Command::new(python)
-        .args(["-m", "pip", "install", "--disable-pip-version-check"])
-        .args(packages)
-        .output()?;
+    let output = if let Ok(uv) = which::which("uv") {
+        Command::new(uv)
+            .args(["pip", "install", "--python"])
+            .arg(python)
+            .args(packages)
+            .output()?
+    } else {
+        Command::new(python)
+            .args(["-m", "pip", "install", "--disable-pip-version-check"])
+            .args(packages)
+            .output()?
+    };
     if !output.status.success() {
         bail!(
             "Failed to install {:?}: {}\n---stdout:\n{}---stderr:\n{}",
@@ -444,11 +753,12 @@ pub fn create_conda_env(name: &str, major: usize, minor: usize) -> Result<(PathB
 pub fn prepare_test_env(
     case_id: &str,
     env_kind: TestEnvKind,
+    pip_mode: VenvPipMode,
     prereq_packages: &[&str],
     python_interp: Option<PathBuf>,
 ) -> Result<PreparedEnv> {
     let (root, python) = match env_kind {
-        TestEnvKind::Venv => create_virtualenv(case_id, python_interp)?,
+        TestEnvKind::Venv => create_virtualenv(case_id, python_interp, pip_mode)?,
         TestEnvKind::Conda { major, minor } => {
             create_conda_env(&format!("maturin-{case_id}"), major, minor)?
         }

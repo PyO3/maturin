@@ -1,4 +1,7 @@
-use crate::common::{PreparedEnv, TestEnvKind, case_target_dir, check_installed, prepare_test_env};
+use crate::common::{
+    PreparedEnv, TestEnvKind, VenvPipMode, case_target_dir, check_installed, get_python_version,
+    install_pip_packages, prepare_test_env,
+};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -47,24 +50,19 @@ impl<'a> Pep517Case<'a> {
 /// pip install to install it and checks it is working
 pub fn test_pep517(case: &Pep517Case<'_>) -> Result<Output> {
     let package = Path::new(case.package);
-    let PreparedEnv { python, .. } =
-        prepare_test_env(case.id, case.env_kind, case.prereq_packages, None)?;
+    let PreparedEnv { python, .. } = prepare_test_env(
+        case.id,
+        case.env_kind,
+        VenvPipMode::Seeded,
+        case.prereq_packages,
+        None,
+    )?;
 
     // Ensure the test doesn't wrongly pass
     check_installed(package, &python).unwrap_err();
 
-    // Install `tomli` into the virtualenv (runtime dependency of `maturin`'s pep517 builds for
-    // Python <3.11)
-    let mut cmd = Command::new(&python);
-    cmd.args(["-m", "pip", "install", "tomli"]);
-    let output = cmd.output()?;
-    if !output.status.success() {
-        panic!(
-            "Failed to install tomli: {}\n---stdout:\n{}---stderr:\n{}",
-            output.status,
-            str::from_utf8(&output.stdout)?,
-            str::from_utf8(&output.stderr)?
-        );
+    if get_python_version(&python)? < (3, 11) {
+        install_pip_packages(&python, &["tomli"])?;
     }
 
     let mut cmd = Command::new(&python);

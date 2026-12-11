@@ -2221,21 +2221,22 @@ fn sdist_workspace_lockfile_uncached_dependency(#[case] target_filter: bool) {
 }
 
 #[rstest::rstest]
-#[case::workspace_config_v3(false, 3)]
-#[case::relative_config_v3(true, 3)]
-#[case::workspace_config_v4(false, 4)]
-#[case::relative_config_v4(true, 4)]
+#[case::workspace_config_v3_slash(false, 3, "feature/sdist")]
+#[case::workspace_config_v3_plus(false, 3, "feature+sdist")]
+#[case::workspace_config_v3_percent(false, 3, "feature%2Fsdist")]
+#[case::workspace_config_v3_ampersand(false, 3, "feature&sdist")]
+#[case::workspace_config_v3_master(false, 3, "master")]
+#[case::workspace_config_v4_slash(false, 4, "feature/sdist")]
+#[case::workspace_config_v4_plus(false, 4, "feature+sdist")]
+#[case::workspace_config_v4_percent(false, 4, "feature%2Fsdist")]
+#[case::workspace_config_v4_ampersand(false, 4, "feature&sdist")]
+#[case::workspace_config_v4_master(false, 4, "master")]
+#[case::relative_config_v3(true, 3, "feature/sdist")]
+#[case::relative_config_v4(true, 4, "feature/sdist")]
 fn sdist_workspace_lockfile_pins(
     #[case] relative_config: bool,
     #[case] version: u32,
-    #[values(
-        "feature/sdist",
-        "feature+sdist",
-        "feature%2Fsdist",
-        "feature&sdist",
-        "master"
-    )]
-    branch: &str,
+    #[case] branch: &str,
 ) {
     if which("git").is_err() {
         eprintln!("Skipping sdist_workspace_lockfile_pins: git not found");

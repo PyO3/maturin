@@ -56,6 +56,22 @@ spam-gui = "spam:main_gui"
 tomatoes = "spam:main_tomatoes"
 ```
 
+## Import names
+
+Declare the modules your distribution provides in `project.import-names`. If multiple
+distributions contribute to the same namespace package, declare that shared name in
+`project.import-namespaces`.
+
+```toml
+[project]
+name = "acme-widgets"
+import-names = ["acme.widgets", "_widgets ; private"]
+import-namespaces = ["acme"]
+```
+
+Maturin writes these declarations into the wheel and source distribution using Core
+Metadata 2.5. Use `import-names = []` for a distribution that provides no Python modules.
+
 ## Dynamic metadata
 
 Maturin has limited support for [dynamic metadata](https://packaging.python.org/en/latest/specifications/pyproject-toml/#dynamic) in `pyproject.toml`.

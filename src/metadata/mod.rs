@@ -55,6 +55,10 @@ pub struct Metadata24 {
     pub requires_external: Vec<String>,
     pub project_url: IndexMap<String, String>,
     pub provides_extra: Vec<String>,
+    #[serde(default)]
+    pub import_names: Option<Vec<String>>,
+    #[serde(default)]
+    pub import_namespaces: Vec<String>,
     pub scripts: IndexMap<String, String>,
     pub gui_scripts: IndexMap<String, String>,
     pub entry_points: IndexMap<String, IndexMap<String, String>>,
@@ -91,6 +95,8 @@ impl Metadata24 {
             requires_external: Vec::new(),
             project_url: IndexMap::new(),
             provides_extra: Vec::new(),
+            import_names: None,
+            import_namespaces: Vec::new(),
             scripts: IndexMap::new(),
             gui_scripts: IndexMap::new(),
             entry_points: IndexMap::new(),

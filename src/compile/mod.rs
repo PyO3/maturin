@@ -887,7 +887,8 @@ mod tests {
     }
 
     /// Expected `cargo rustc` args that link 64-bit Android with 16 KB pages.
-    const ANDROID_16K_PAGE_SIZE: [&str; 2] = ["-C", "link-arg=-Wl,-z,max-page-size=16384"];
+    const ANDROID_16K_PAGE_SIZE: [&str; 4] =
+        ["-C", "link-arg=-z", "-C", "link-arg=max-page-size=16384"];
 
     #[test]
     fn android_64bit_sets_16k_max_page_size() {
@@ -905,13 +906,15 @@ mod tests {
     #[test]
     fn android_32bit_and_non_android_omit_max_page_size() {
         // Like the NDK r28+ default, only 64-bit Android gets 16 KB pages.
-        for triple in [
-            "armv7-linux-androideabi",
-            "i686-linux-android",
-            "aarch64-unknown-linux-gnu",
+        for (triple, interp) in [
+            ("armv7-linux-androideabi", android_interpreter(false)),
+            ("i686-linux-android", android_interpreter(false)),
+            (
+                "aarch64-unknown-linux-gnu",
+                interpreter(".cpython-313-aarch64-linux-gnu.so"),
+            ),
         ] {
-            let (args, flags) =
-                linker_args(triple, &BridgeModel::Cffi, &android_interpreter(false));
+            let (args, flags) = linker_args(triple, &BridgeModel::Cffi, &interp);
             assert!(args.is_empty(), "{triple}: {args:?}");
             assert!(flags.is_empty(), "{triple}: {flags:?}");
         }

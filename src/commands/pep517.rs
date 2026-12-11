@@ -114,11 +114,25 @@ fn require_single_interpreter(opts: &mut BuildOptions, cmd: &str) -> Result<()> 
     Ok(())
 }
 
+#[derive(serde::Serialize)]
+struct Pep517Result<'a> {
+    artifact: &'a str,
+}
+
+fn emit_result(artifact: &str, result_file: Option<&std::path::Path>) -> Result<()> {
+    if let Some(path) = result_file {
+        let json = serde_json::to_string(&Pep517Result { artifact })?;
+        fs_err::write(path, json)?;
+    }
+    println!("{artifact}");
+    Ok(())
+}
+
 /// Dispatches into the native implementations of the PEP 517 functions
 ///
-/// The return value is written to `MATURIN_PEP517_RESULT_FILE` when set
-/// (and also printed as the last line of stdout for compatibility with older
-/// Python shims).
+/// The return value is written as JSON (`{"artifact": "..."}`) to
+/// `MATURIN_PEP517_RESULT_FILE` when set (and also printed as the last line
+/// of stdout for compatibility with older Python shims).
 #[instrument(skip_all)]
 pub fn pep517(subcommand: Pep517Command) -> Result<()> {
     // PEP 517 builds default to release profile.
@@ -126,14 +140,6 @@ pub fn pep517(subcommand: Pep517Command) -> Result<()> {
         if context.project.cargo_options.profile.is_none() {
             context.project.cargo_options.profile = Some("release".to_string());
         }
-    }
-
-    fn emit_result(result: &str, result_file: Option<&std::path::Path>) -> Result<()> {
-        if let Some(path) = result_file {
-            fs_err::write(path, result)?;
-        }
-        println!("{result}");
-        Ok(())
     }
 
     match subcommand {
@@ -284,5 +290,17 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn emit_result_writes_artifact_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let result_path = dir.path().join("result.json");
+        let artifact = "  /tmp/my pkg/foo-0.1.0-cp312-cp312-linux_x86_64.whl";
+        emit_result(artifact, Some(&result_path)).unwrap();
+
+        let raw = fs_err::read_to_string(&result_path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed, serde_json::json!({ "artifact": artifact }));
     }
 }

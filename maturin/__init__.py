@@ -1,9 +1,10 @@
 """
 maturin's implementation of the PEP 517 interface. Calls maturin through subprocess
 
-The Rust implementation writes its return value to the temporary file specified by
-`MATURIN_PEP517_RESULT_FILE` (falling back to the last line of stdout for older
-`maturin` binaries that don't recognize the environment variable).
+The Rust implementation writes its return value as JSON (`{"artifact": "..."}`)
+to the temporary file specified by `MATURIN_PEP517_RESULT_FILE` (falling back to
+the last line of stdout for older `maturin` binaries that don't recognize the
+environment variable).
 
 On windows, apparently pip's subprocess handling sets stdout to some windows encoding (e.g. cp1252 on my machine),
 even though the terminal supports utf8. Writing directly to the binary stdout buffer avoids encoding errors due to
@@ -12,6 +13,7 @@ maturin's emojis.
 
 from __future__ import annotations
 
+import json
 import os
 import platform
 import shlex
@@ -255,7 +257,7 @@ def _get_env() -> dict[str, str] | None:
 
 def _run_maturin(command: list[str], env: dict[str, str] | None) -> str:
     with tempfile.TemporaryDirectory() as tmpdir:
-        result_path = os.path.join(tmpdir, "result.txt")
+        result_path = os.path.join(tmpdir, "result.json")
         run_env = dict(os.environ if env is None else env)
         run_env["MATURIN_PEP517_RESULT_FILE"] = result_path
         print("Running `{}`".format(" ".join(command)))
@@ -268,9 +270,11 @@ def _run_maturin(command: list[str], env: dict[str, str] | None) -> str:
             sys.exit(result.returncode)
         if os.path.isfile(result_path):
             with open(result_path, encoding="utf-8") as fp:
-                value = fp.read().rstrip("\r\n")
-            if value:
-                return value
+                data = json.load(fp)
+            if isinstance(data, dict):
+                artifact = data.get("artifact")
+                if isinstance(artifact, str) and artifact:
+                    return artifact
         output = result.stdout.decode(errors="replace").strip()
         lines = output.splitlines()
         if not lines:

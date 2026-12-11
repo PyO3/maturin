@@ -162,12 +162,31 @@ fn find_lockfile_up_to(package_dir: &Path, test_crates_bound: &Path) -> Option<P
     None
 }
 
+fn read_lockfile_summary(
+    resolved: &Path,
+    bound: &Path,
+    fallback: Option<&Path>,
+) -> Option<LockfileSummary> {
+    let lockfile_path = find_lockfile_up_to(resolved, bound)
+        .or_else(|| fallback.and_then(|fb| find_lockfile_up_to(fb, &repo_test_crates_dir())))?;
+    let contents = fs::read_to_string(lockfile_path).ok()?;
+    toml::from_str(&contents).ok()
+}
+
+/// Whether maturin builds `package` with cffi bindings, so the build needs a Python with `cffi`.
+///
+/// Mirrors maturin's bridge detection: an explicit `bindings` key in `pyproject.toml` wins,
+/// otherwise a `cdylib` that depends on none of `pyo3`, `pyo3-ffi`, or `uniffi` falls back to
+/// cffi (as `test-crates/with-data` does).
 pub fn package_is_cffi(package: &Path) -> bool {
+    use maturin::pyproject_toml::{Bindings, PyProjectToml};
+
     if fixture_name(package).starts_with("cffi") {
         return true;
     }
     let (resolved, bound, fallback) = resolve_package_for_lookup(package);
-    let check_tree = |start: &Path, stop: &Path| -> Option<bool> {
+    // Outer `None`: no `pyproject.toml` found; inner `None`: no `bindings` key.
+    let find_bindings = |start: &Path, stop: &Path| -> Option<Option<Bindings>> {
         let mut dir = Some(start);
         while let Some(current) = dir {
             if current == stop || !current.starts_with(stop) {
@@ -176,36 +195,47 @@ pub fn package_is_cffi(package: &Path) -> bool {
             let pyproject_file = current.join("pyproject.toml");
             if pyproject_file.is_file() {
                 return Some(
-                    maturin::pyproject_toml::PyProjectToml::new(&pyproject_file)
+                    PyProjectToml::new(&pyproject_file)
                         .ok()
-                        .and_then(|p| p.bindings())
-                        == Some(maturin::pyproject_toml::Bindings::Cffi),
+                        .and_then(|p| p.bindings()),
                 );
             }
             dir = current.parent();
         }
         None
     };
-    check_tree(&resolved, &bound)
+    let bindings = find_bindings(&resolved, &bound)
         .or_else(|| {
             fallback
                 .as_deref()
-                .and_then(|fb| check_tree(fb, &repo_test_crates_dir()))
+                .and_then(|fb| find_bindings(fb, &repo_test_crates_dir()))
         })
-        .unwrap_or(false)
+        .flatten();
+    if let Some(bindings) = bindings {
+        return bindings == Bindings::Cffi;
+    }
+
+    let has_binding_dependency = read_lockfile_summary(&resolved, &bound, fallback.as_deref())
+        .is_some_and(|summary| {
+            summary
+                .package
+                .iter()
+                .any(|p| matches!(p.name.as_str(), "pyo3" | "pyo3-ffi" | "uniffi"))
+        });
+    let is_cdylib = fs::read_to_string(manifest_path_for_package(&resolved))
+        .ok()
+        .and_then(|contents| toml::from_str::<toml::Table>(&contents).ok())
+        .and_then(|manifest| {
+            let crate_types = manifest.get("lib")?.get("crate-type")?.as_array()?;
+            Some(crate_types.iter().any(|t| t.as_str() == Some("cdylib")))
+        })
+        .unwrap_or(false);
+    is_cdylib && !has_binding_dependency
 }
 
 fn shared_target_dir(package: &Path) -> PathBuf {
     let (resolved, bound, fallback) = resolve_package_for_lookup(package);
-    let lockfile_path = find_lockfile_up_to(&resolved, &bound).or_else(|| {
-        fallback
-            .as_deref()
-            .and_then(|fb| find_lockfile_up_to(fb, &repo_test_crates_dir()))
-    });
-
-    let family = lockfile_path
-        .and_then(|path| fs::read_to_string(path).ok())
-        .and_then(|contents| toml::from_str::<LockfileSummary>(&contents).ok())
+    let family = read_lockfile_summary(&resolved, &bound, fallback.as_deref())
         .and_then(|summary| {
             if let Some(pkg) = summary.package.iter().find(|p| p.name == "uniffi")
                 && let Some(mm) = major_minor(&pkg.version)
@@ -243,6 +273,19 @@ fn fixture_name(package: &Path) -> String {
     String::new()
 }
 
+/// Cargo target directory for a test build.
+///
+/// Isolated per-case target directories mean every case recompiles its whole dependency tree
+/// from scratch, which dominates test time in CI. Cases with compatible build configurations
+/// share a directory keyed by the fixture's locked `pyo3`/`pyo3-ffi` or `uniffi` `major.minor`
+/// version (or `shared-cffi`/`shared-misc`) instead: dependencies compile once, cargo's build
+/// lock serializes concurrent builds within a directory, and artifacts for different crates and
+/// feature sets coexist keyed by cargo's fingerprint.
+///
+/// Cases must use [`BuildTargetDir::isolated`] when they:
+/// - change compile flags per case (pgo, zig, explicit `--target`),
+/// - build against multiple or unusual interpreters (conda, uv multi-python), or
+/// - assert on target directory contents (pep517 profile checks).
 pub enum BuildTargetDir {
     Isolated(PathBuf),
     Shared {
@@ -271,6 +314,13 @@ impl BuildTargetDir {
         }
     }
 
+    /// Serialize builds of the same fixture across concurrently running tests.
+    ///
+    /// Cargo's own build lock makes concurrent cargo invocations in a shared target directory
+    /// safe, but maturin stages built artifacts under `target/maturin/`, moving them out of
+    /// cargo's output path and back, so two concurrent maturin builds of the *same* crate race on
+    /// the staged files. Hold the returned guard from before the build starts until the wheel is
+    /// packed. Builds of different fixtures proceed in parallel; isolated directories need no lock.
     pub fn lock(&self) -> Result<Option<FixtureLock>> {
         match self {
             Self::Isolated(_) => Ok(None),

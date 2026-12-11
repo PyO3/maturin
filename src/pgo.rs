@@ -27,16 +27,41 @@ pub struct PgoContext {
     merged_profdata: PathBuf,
     /// The instrumentation command to run
     pgo_command: String,
+    /// Exclusive lock on `profdata_dir`, held for the whole PGO cycle so concurrent builds
+    /// sharing a target directory don't delete or merge each other's profiles.
+    _lock: fs::File,
 }
 
 impl PgoContext {
+    /// Create a PGO context that stores profiles in `profdata_dir`.
+    ///
+    /// Blocks until no other PGO build uses `profdata_dir`, then removes profiles left over
+    /// from earlier cycles.
     pub(crate) fn new(profdata_dir: PathBuf, pgo_command: String) -> Result<Self> {
         fs::create_dir_all(&profdata_dir).context("Failed to create PGO profdata directory")?;
+        let lock_path = profdata_dir.join(".lock");
+        let lock = fs::File::create(&lock_path)?;
+        match lock.file().try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                crate::ui::status!(
+                    "⏳ Waiting for another PGO build using {}",
+                    profdata_dir.display()
+                );
+                lock.file()
+                    .lock()
+                    .with_context(|| format!("Failed to lock {}", lock_path.display()))?;
+            }
+            Err(std::fs::TryLockError::Error(err)) => {
+                return Err(err).with_context(|| format!("Failed to lock {}", lock_path.display()));
+            }
+        }
         let merged_profdata = profdata_dir.join("merged.profdata");
         let ctx = Self {
             profdata_dir,
             merged_profdata,
             pgo_command,
+            _lock: lock,
         };
         ctx.clear_profraw_files()?;
         if ctx.merged_profdata.is_file() {
@@ -574,5 +599,37 @@ mod tests {
         assert!(!stale_profraw.exists());
         assert!(!stale_merged.exists());
         assert!(unrelated.exists());
+    }
+
+    #[test]
+    fn test_new_waits_for_concurrent_cycle_on_same_dir() {
+        let root = TempDir::new().unwrap();
+        let profdata_dir = root.path().join("pgo");
+        let first = PgoContext::new(profdata_dir.clone(), "true".to_string()).unwrap();
+        let in_flight = profdata_dir.join("in_flight_1.profraw");
+        fs::write(&in_flight, b"profile").unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn({
+            let profdata_dir = profdata_dir.clone();
+            move || {
+                let ctx = PgoContext::new(profdata_dir, "true".to_string()).unwrap();
+                tx.send(()).unwrap();
+                ctx
+            }
+        });
+
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(500))
+                .is_err(),
+            "second PgoContext must wait while the first cycle holds the lock"
+        );
+        assert!(in_flight.exists(), "in-flight profile was deleted");
+
+        drop(first);
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("second PgoContext should proceed once the first is dropped");
+        waiter.join().unwrap();
+        assert!(!in_flight.exists());
     }
 }

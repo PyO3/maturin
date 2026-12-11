@@ -17,12 +17,12 @@ fn unreadable_dir() {
 }
 
 #[test]
-fn pyo3_source_date_epoch() {
+fn wheel_source_date_epoch() {
     handle_result(other::check_wheel_mtimes(
         "test-crates/bin-with-python-module",
         Some("0"),
         vec![datetime!(1980-01-01 0:00)],
-        "pyo3_source_date_epoch",
+        "wheel_source_date_epoch",
     ))
 }
 

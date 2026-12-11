@@ -28,6 +28,9 @@ pub struct DevelopCase<'a> {
     pub bindings: Option<&'a str>,
     /// The environment kind used for installation and verification.
     pub env_kind: TestEnvKind,
+    /// How `maturin develop` installs the package: `Auto` lets maturin pick from the venv (a bare
+    /// `uv venv` selects uv), `Pip` forces pip in a venv without `uv =` in `pyvenv.cfg`, and `Uv`
+    /// passes `--uv`, optionally installing the `uv` package into the venv to cover `python -m uv`.
     pub backend: DevelopBackend,
     /// Extra Python packages that must be installed into the test environment first.
     pub prereq_packages: &'a [&'a str],

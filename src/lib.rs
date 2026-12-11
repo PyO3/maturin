@@ -42,6 +42,7 @@
 
 #![deny(missing_docs)]
 
+pub use crate::binding_generator::layout_stub_files;
 pub use crate::bridge::{
     Bindings, BridgeModel, PyO3, PyO3Crate, StableAbi, StableAbiKind, StableAbiVersion,
 };
@@ -60,6 +61,7 @@ pub use crate::generate_json_schema::{GenerateJsonSchemaOptions, Mode, generate_
 pub use crate::metadata::{Metadata24, WheelMetadata};
 pub use crate::module_writer::{
     ModuleWriter, PathWriter, SDistWriter, VirtualWriter, WheelWriter, write_dist_info,
+    write_dist_info_with_preexisting,
 };
 #[cfg(feature = "scaffolding")]
 pub use crate::new_project::{GenerateProjectOptions, init_project, new_project};

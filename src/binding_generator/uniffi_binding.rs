@@ -30,13 +30,9 @@ impl BindingGenerator for UniFfiBindingGenerator {
         &mut self,
         context: &BuildContext,
         artifact: &BuildArtifact,
-        module: &Path,
+        _module: &Path,
     ) -> Result<GeneratorOutput> {
-        let base_path = if context.project.project_layout.python_module.is_some() {
-            module.join(&context.project.project_layout.extension_name)
-        } else {
-            module.to_path_buf()
-        };
+        let base_path = context.project.project_layout.artifact_dir(true);
 
         let crate_dir = context.project.manifest_path.parent().with_context(|| {
             format!(

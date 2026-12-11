@@ -9,6 +9,29 @@ use std::io;
 use std::path::{Path, PathBuf};
 use tracing::{debug, instrument, warn};
 
+/// Returns `true` when `project_root` uses the Python-first `src/` + `rust/Cargo.toml` layout.
+fn has_python_src_layout(
+    project_root: &Path,
+    project_name: &str,
+    python_packages: &[String],
+) -> bool {
+    if !project_root.join("rust").join("Cargo.toml").is_file() {
+        return false;
+    }
+    let import_name = project_name.replace('-', "_");
+    let mut package_init = HashSet::new();
+    package_init.insert(
+        project_root
+            .join("src")
+            .join(import_name)
+            .join("__init__.py"),
+    );
+    for package in python_packages {
+        package_init.insert(project_root.join("src").join(package).join("__init__.py"));
+    }
+    package_init.iter().any(|x| x.is_file())
+}
+
 const PYPROJECT_TOML: &str = "pyproject.toml";
 
 /// Whether this project is pure rust or rust mixed with python and whether it has wheel data
@@ -53,8 +76,8 @@ pub struct ProjectResolver {
     pub cargo_options: CargoOptions,
     /// Cargo.toml as resolved by [cargo_metadata]
     pub cargo_metadata: Metadata,
-    /// maturin options specified in pyproject.toml
-    pub pyproject_toml_maturin_options: Vec<&'static str>,
+    /// maturin options applied from pyproject.toml
+    pub merged_pyproject_options: crate::cargo_options::MergedPyProjectOptions,
 }
 
 impl ProjectResolver {
@@ -64,37 +87,39 @@ impl ProjectResolver {
         mut cargo_options: CargoOptions,
         editable_install: bool,
         pyproject_toml_path: Option<PathBuf>,
+        all_features_for_path_deps: bool,
     ) -> Result<Self> {
-        let (manifest_file, pyproject_file) = if let Some(pyproject_path) = pyproject_toml_path {
-            // When an explicit pyproject.toml path is provided (e.g. from an
-            // unpacked sdist), use it directly instead of discovering it by
-            // walking up from the manifest.  This is needed when the Cargo
-            // crate is excluded from the workspace and the pyproject.toml
-            // lives outside the cargo workspace boundary.
-            let cargo_toml = cargo_manifest_path
-                .context("manifest_path must be set when pyproject_toml_path is provided")?;
-            let cargo_toml = cargo_toml
-                .normalize()
-                .with_context(|| {
-                    format!(
-                        "manifest path `{}` does not exist or is invalid",
-                        cargo_toml.display()
-                    )
-                })?
-                .into_path_buf();
-            let pyproject_path = pyproject_path
-                .normalize()
-                .with_context(|| {
-                    format!(
-                        "pyproject.toml path `{}` does not exist or is invalid",
-                        pyproject_path.display()
-                    )
-                })?
-                .into_path_buf();
-            (cargo_toml, pyproject_path)
-        } else {
-            Self::resolve_manifest_paths(cargo_manifest_path, &cargo_options)?
-        };
+        let (manifest_file, pyproject_file, parsed_pyproject) =
+            if let Some(pyproject_path) = pyproject_toml_path {
+                // When an explicit pyproject.toml path is provided (e.g. from an
+                // unpacked sdist), use it directly instead of discovering it by
+                // walking up from the manifest.  This is needed when the Cargo
+                // crate is excluded from the workspace and the pyproject.toml
+                // lives outside the cargo workspace boundary.
+                let cargo_toml = cargo_manifest_path
+                    .context("manifest_path must be set when pyproject_toml_path is provided")?;
+                let cargo_toml = cargo_toml
+                    .normalize()
+                    .with_context(|| {
+                        format!(
+                            "manifest path `{}` does not exist or is invalid",
+                            cargo_toml.display()
+                        )
+                    })?
+                    .into_path_buf();
+                let pyproject_path = pyproject_path
+                    .normalize()
+                    .with_context(|| {
+                        format!(
+                            "pyproject.toml path `{}` does not exist or is invalid",
+                            pyproject_path.display()
+                        )
+                    })?
+                    .into_path_buf();
+                (cargo_toml, pyproject_path, None)
+            } else {
+                Self::resolve_manifest_paths(cargo_manifest_path, &cargo_options)?
+            };
         if !manifest_file.is_file() {
             bail!(
                 "{} is not the path to a Cargo.toml",
@@ -120,7 +145,11 @@ impl ProjectResolver {
         cargo_toml.check_removed_python_metadata()?;
 
         let manifest_dir = manifest_file.parent().unwrap();
-        let pyproject_toml: Option<PyProjectToml> = if pyproject_file.is_file() {
+        let pyproject_toml: Option<PyProjectToml> = if let Some(pyproject) = parsed_pyproject {
+            pyproject.warn_bad_maturin_version();
+            pyproject.warn_missing_build_backend();
+            Some(pyproject)
+        } else if pyproject_file.is_file() {
             let pyproject = PyProjectToml::new(&pyproject_file)?;
             pyproject.warn_bad_maturin_version();
             pyproject.warn_missing_build_backend();
@@ -131,11 +160,24 @@ impl ProjectResolver {
         let pyproject = pyproject_toml.as_ref();
         let tool_maturin = pyproject.and_then(|p| p.maturin());
 
-        let pyproject_toml_maturin_options = if let Some(tool_maturin) = tool_maturin {
+        let mut merged_pyproject_options = if let Some(tool_maturin) = tool_maturin {
             cargo_options.merge_with_pyproject_toml(tool_maturin.clone(), editable_install)
         } else {
-            Vec::new()
+            crate::cargo_options::MergedPyProjectOptions::default()
         };
+
+        // For standalone `maturin sdist` builds, enable `--all-features` when local path
+        // dependencies exist so optional path dependencies are resolved and packaged into
+        // the source distribution even if `[tool.maturin] features` is configured.
+        if all_features_for_path_deps
+            && !cargo_options.all_features
+            && Self::has_path_dependencies(&manifest_file, &cargo_options)
+        {
+            cargo_options.all_features = true;
+            merged_pyproject_options
+                .applied
+                .retain(|opt| *opt != "all-features");
+        }
 
         let cargo_metadata = Self::resolve_cargo_metadata(&manifest_file, &cargo_options)?;
 
@@ -199,22 +241,7 @@ impl ProjectResolver {
             None => match pyproject.and_then(|x| x.project_name()) {
                 Some(project_name) => {
                     // Detect src layout
-                    let rust_cargo_toml_found =
-                        project_root.join("rust").join("Cargo.toml").is_file();
-                    let import_name = project_name.replace('-', "_");
-                    let mut package_init = HashSet::new();
-                    package_init.insert(
-                        project_root
-                            .join("src")
-                            .join(import_name)
-                            .join("__init__.py"),
-                    );
-                    for package in &python_packages {
-                        package_init
-                            .insert(project_root.join("src").join(package).join("__init__.py"));
-                    }
-                    let python_src_found = package_init.iter().any(|x| x.is_file());
-                    if rust_cargo_toml_found && python_src_found {
+                    if has_python_src_layout(project_root, project_name, &python_packages) {
                         project_root.join("src")
                     } else {
                         project_root.to_path_buf()
@@ -249,15 +276,16 @@ impl ProjectResolver {
             metadata24,
             cargo_options,
             cargo_metadata,
-            pyproject_toml_maturin_options,
+            merged_pyproject_options,
         })
     }
 
-    /// Get cargo manifest file path and pyproject.toml path
+    /// Get cargo manifest file path and pyproject.toml path, reusing the parsed
+    /// `PyProjectToml` when it had to be loaded during discovery.
     fn resolve_manifest_paths(
         cargo_manifest_path: Option<PathBuf>,
         cargo_options: &CargoOptions,
-    ) -> Result<(PathBuf, PathBuf)> {
+    ) -> Result<(PathBuf, PathBuf, Option<PyProjectToml>)> {
         // use command line argument if specified
         if let Some(path) = cargo_manifest_path {
             let path = path
@@ -273,7 +301,9 @@ impl ProjectResolver {
                 "Using cargo manifest path from command line argument: {:?}",
                 path
             );
-            let workspace_root = Self::resolve_cargo_metadata(&path, cargo_options)?.workspace_root;
+            // Probe only the workspace root with `--no-deps` so we don't resolve
+            // the full dependency graph twice.
+            let workspace_root = Self::resolve_workspace_root(&path, cargo_options)?;
             let workspace_parent = workspace_root.parent().unwrap_or(&workspace_root);
             for parent in path.ancestors().skip(1) {
                 // Allow looking outside to the parent directory of Cargo workspace root
@@ -283,12 +313,12 @@ impl ProjectResolver {
                 let pyproject_file = parent.join(PYPROJECT_TOML);
                 if pyproject_file.is_file() {
                     debug!("Found pyproject.toml at {:?}", pyproject_file);
-                    return Ok((path, pyproject_file));
+                    return Ok((path, pyproject_file, None));
                 }
             }
             let pyproject_file = path.parent().unwrap().join(PYPROJECT_TOML);
             debug!("Trying pyproject.toml at {:?}", pyproject_file);
-            return Ok((path, pyproject_file));
+            return Ok((path, pyproject_file, None));
         }
         // check `manifest-path` option in pyproject.toml
         let current_dir = env::current_dir()
@@ -304,17 +334,16 @@ impl ProjectResolver {
             let pyproject = PyProjectToml::new(&pyproject_file)?;
             if let Some(path) = pyproject.manifest_path() {
                 debug!("Using cargo manifest path from pyproject.toml {:?}", path);
-                return Ok((
-                    path.normalize()
-                        .with_context(|| {
-                            format!(
-                                "manifest path `{}` does not exist or is invalid",
-                                path.display()
-                            )
-                        })?
-                        .into_path_buf(),
-                    pyproject_file,
-                ));
+                let normalized = path
+                    .normalize()
+                    .with_context(|| {
+                        format!(
+                            "manifest path `{}` does not exist or is invalid",
+                            path.display()
+                        )
+                    })?
+                    .into_path_buf();
+                return Ok((normalized, pyproject_file, Some(pyproject)));
             } else {
                 // Detect src layout:
                 //
@@ -334,27 +363,28 @@ impl ProjectResolver {
                     debug!("Python first src-layout detected");
                     if pyproject.python_source().is_some() {
                         // python source directory is specified in pyproject.toml
-                        return Ok((path, pyproject_file));
+                        return Ok((path, pyproject_file, Some(pyproject)));
                     } else if let Some(project_name) = pyproject.project_name() {
-                        // Check if python source directory in `src/<project_name>`
-                        let import_name = project_name.replace('-', "_");
-                        let mut package_init = HashSet::new();
-                        package_init.insert(
-                            current_dir
-                                .join("src")
-                                .join(import_name)
-                                .join("__init__.py"),
-                        );
-                        for package in pyproject.python_packages().unwrap_or_default() {
-                            package_init
-                                .insert(current_dir.join("src").join(package).join("__init__.py"));
-                        }
-                        if package_init.iter().any(|x| x.is_file()) {
-                            return Ok((path, pyproject_file));
+                        let python_packages = pyproject.python_packages().unwrap_or_default();
+                        if has_python_src_layout(&current_dir, project_name, python_packages) {
+                            return Ok((path, pyproject_file, Some(pyproject)));
                         }
                     }
                 }
             }
+            let cargo_path = current_dir.join("Cargo.toml");
+            if cargo_path.exists() {
+                debug!(
+                    "Using cargo manifest path from working directory: {:?}",
+                    cargo_path
+                );
+                return Ok((cargo_path, pyproject_file, Some(pyproject)));
+            }
+            return Err(format_err!(
+                "Can't find {} (in {})",
+                cargo_path.display(),
+                current_dir.display()
+            ));
         }
         // check Cargo.toml in current directory
         let path = current_dir.join("Cargo.toml");
@@ -363,7 +393,7 @@ impl ProjectResolver {
                 "Using cargo manifest path from working directory: {:?}",
                 path
             );
-            Ok((path, current_dir.join(PYPROJECT_TOML)))
+            Ok((path, current_dir.join(PYPROJECT_TOML), None))
         } else {
             Err(format_err!(
                 "Can't find {} (in {})",
@@ -371,6 +401,73 @@ impl ProjectResolver {
                 current_dir.display()
             ))
         }
+    }
+
+    fn no_deps_extra_args(cargo_options: &CargoOptions) -> Vec<String> {
+        let mut args = Vec::new();
+        if cargo_options.frozen {
+            args.push("--frozen".to_string());
+        }
+        if cargo_options.locked {
+            args.push("--locked".to_string());
+        }
+        if cargo_options.offline {
+            args.push("--offline".to_string());
+        }
+        for flag in &cargo_options.unstable_flags {
+            args.push("-Z".to_string());
+            args.push(flag.clone());
+        }
+        args.extend(cargo_options.cargo_config_args().map(str::to_string));
+        args
+    }
+
+    fn resolve_workspace_root(
+        manifest_path: &Path,
+        cargo_options: &CargoOptions,
+    ) -> Result<cargo_metadata::camino::Utf8PathBuf> {
+        let extra_args = Self::no_deps_extra_args(cargo_options);
+        let result = MetadataCommand::new()
+            .cargo_path("cargo")
+            .manifest_path(manifest_path)
+            .no_deps()
+            .other_options(extra_args)
+            .verbose(true)
+            .exec();
+        match result {
+            Ok(metadata) => Ok(metadata.workspace_root),
+            Err(cargo_metadata::Error::Io(inner)) if inner.kind() == io::ErrorKind::NotFound => {
+                Err(inner).context("Cargo metadata failed. Do you have cargo in your PATH?")
+            }
+            Err(err) => Err(err)
+                .context("Cargo metadata failed. Does your crate compile with `cargo build`?"),
+        }
+    }
+
+    fn has_path_dependencies(manifest_path: &Path, cargo_options: &CargoOptions) -> bool {
+        let extra_args = Self::no_deps_extra_args(cargo_options);
+        let Ok(metadata) = MetadataCommand::new()
+            // Match `resolve_cargo_metadata`: always use `cargo` rather than `$CARGO`.
+            .cargo_path("cargo")
+            .manifest_path(manifest_path)
+            .no_deps()
+            .other_options(extra_args)
+            .verbose(true)
+            .exec()
+        else {
+            return false;
+        };
+        let Ok(canonical_manifest) = dunce::canonicalize(manifest_path) else {
+            return false;
+        };
+        metadata
+            .workspace_packages()
+            .into_iter()
+            .find(|package| {
+                dunce::canonicalize(&package.manifest_path).ok().as_ref()
+                    == Some(&canonical_manifest)
+            })
+            .is_some_and(|root| root.dependencies.iter().any(|dep| dep.path.is_some()))
     }
 
     #[instrument(skip_all)]
@@ -433,6 +530,20 @@ impl ProjectLayout {
         }
     }
 
+    /// Directory holding the compiled extension artifact, relative to the wheel root.
+    ///
+    /// CFFI and UniFFI mixed projects nest their generated package (and `.so`/`.dll`)
+    /// in `<module_dir>/<extension_name>/`; pure Rust projects and PyO3 extensions
+    /// place the artifact directly in `module_dir()`.
+    pub fn artifact_dir(&self, nest_in_mixed: bool) -> PathBuf {
+        let module_dir = self.module_dir();
+        if nest_in_mixed && self.python_module.is_some() {
+            module_dir.join(&self.extension_name)
+        } else {
+            module_dir
+        }
+    }
+
     /// Checks whether a python module exists besides Cargo.toml with the right name
     fn determine(
         project_root: &Path,
@@ -492,7 +603,7 @@ impl ProjectLayout {
 
         if let Some(python_module) = python_module {
             if python_module.is_dir() {
-                eprintln!("🍹 Building a mixed python/rust project");
+                crate::ui::status!("🍹 Building a mixed python/rust project");
 
                 Ok(ProjectLayout {
                     project_root: project_root.to_path_buf(),
@@ -535,5 +646,110 @@ impl ProjectLayout {
                 data,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fs_err as fs;
+
+    #[test]
+    fn test_no_deps_extra_args_forwards_lock_and_offline_flags() {
+        let cargo_options = CargoOptions {
+            frozen: true,
+            locked: true,
+            offline: true,
+            unstable_flags: vec!["bindeps".to_string()],
+            config: vec!["net.offline=true".to_string()],
+            ..Default::default()
+        };
+        let args = ProjectResolver::no_deps_extra_args(&cargo_options);
+        assert_eq!(
+            args,
+            vec![
+                "--frozen",
+                "--locked",
+                "--offline",
+                "-Z",
+                "bindeps",
+                "--config",
+                "net.offline=true",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_has_path_dependencies_scopes_to_root_workspace_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crate_no_path\", \"crate_with_path\", \"helper\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+
+        for name in ["crate_no_path", "crate_with_path", "helper"] {
+            fs::create_dir_all(root.join(name).join("src")).unwrap();
+            fs::write(root.join(name).join("src/lib.rs"), "").unwrap();
+        }
+        fs::write(
+            root.join("helper/Cargo.toml"),
+            "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crate_no_path/Cargo.toml"),
+            "[package]\nname = \"crate_no_path\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crate_with_path/Cargo.toml"),
+            "[package]\nname = \"crate_with_path\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\nhelper = { path = \"../helper\", optional = true }\n",
+        )
+        .unwrap();
+
+        let cargo_options = CargoOptions::default();
+        assert!(
+            !ProjectResolver::has_path_dependencies(
+                &root.join("crate_no_path/Cargo.toml"),
+                &cargo_options
+            ),
+            "unrelated workspace member's optional path dependency must not trigger --all-features"
+        );
+        assert!(ProjectResolver::has_path_dependencies(
+            &root.join("crate_with_path/Cargo.toml"),
+            &cargo_options
+        ));
+
+        // When `all-features = false` in pyproject.toml is overridden to `true`
+        // for standalone sdist path-dep resolution, don't log `all-features` as
+        // having been applied from pyproject.toml.
+        fs::write(
+            root.join("crate_with_path/pyproject.toml"),
+            "[build-system]\nrequires = [\"maturin>=1.0,<2.0\"]\nbuild-backend = \"maturin\"\n\
+             [project]\nname = \"crate_with_path\"\nversion = \"0.1.0\"\n\
+             [tool.maturin]\nall-features = false\n",
+        )
+        .unwrap();
+        let resolved = ProjectResolver::resolve(
+            Some(root.join("crate_with_path/Cargo.toml")),
+            CargoOptions::default(),
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(resolved.cargo_options.all_features);
+        assert!(
+            !resolved
+                .merged_pyproject_options
+                .applied
+                .contains(&"all-features"),
+            "overridden all-features=false must not be reported as applied from pyproject.toml: {:?}",
+            resolved.merged_pyproject_options.applied
+        );
     }
 }

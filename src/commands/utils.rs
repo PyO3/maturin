@@ -1,5 +1,7 @@
 use anyhow::{Context, Result};
-use maturin::{BuildOptions, BuildOrchestrator, UnpackedSdist, unpack_sdist};
+use maturin::{
+    BuildOptions, BuildOrchestrator, CargoOptions, OutputOptions, UnpackedSdist, unpack_sdist,
+};
 use std::path::PathBuf;
 
 /// Result of unpacking an sdist for wheel building
@@ -9,14 +11,48 @@ pub struct UnpackedBuild {
     pub pyproject_toml_path: Option<PathBuf>,
 }
 
+/// Build a source distribution directly from a manifest path and output directory.
+///
+/// With `force_all_features`, `--all-features` is always enabled so that every optional
+/// path dependency is packaged (matching PEP 517 `build_sdist` behavior). Otherwise
+/// `ProjectResolver` enables `--all-features` only after resolving the manifest and
+/// merging `[tool.maturin]` options if optional local path dependencies exist.
+pub fn build_sdist_from_manifest(
+    manifest_path: Option<PathBuf>,
+    out: Option<PathBuf>,
+    force_all_features: bool,
+) -> Result<PathBuf> {
+    let build_options = BuildOptions {
+        output: OutputOptions {
+            out,
+            ..Default::default()
+        },
+        cargo: CargoOptions {
+            manifest_path,
+            all_features: force_all_features,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    build_sdist_with_options(build_options, Some(false), !force_all_features)
+}
+
 /// Build a source distribution from the given build options, returning the sdist path.
 pub fn build_sdist(build: &BuildOptions, strip: Option<bool>) -> Result<PathBuf> {
-    let sdist_context = build
-        .clone()
+    build_sdist_with_options(build.clone(), strip, false)
+}
+
+fn build_sdist_with_options(
+    sdist_options: BuildOptions,
+    strip: Option<bool>,
+    all_features_for_path_deps: bool,
+) -> Result<PathBuf> {
+    let sdist_context = sdist_options
         .into_build_context()
         .strip(strip)
         .editable(false)
         .sdist_only(true)
+        .all_features_for_path_deps(all_features_for_path_deps)
         .build()?;
 
     let orchestrator = BuildOrchestrator::new(&sdist_context);

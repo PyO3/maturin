@@ -473,6 +473,7 @@ impl<'a> BuildOrchestrator<'a> {
             metadata24,
             &self.context.project.project_layout.project_root,
             std::slice::from_ref(tag),
+            self.context.artifact.pre_existing_metadata_dir.as_deref(),
         )?;
         finalize_staged_artifacts(audited);
         Ok(wheel_path)

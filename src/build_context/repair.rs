@@ -89,7 +89,7 @@ impl BuildContext {
             && self.project.target.is_linux()
             && !python_interpreter.support_portable_wheels()
         {
-            eprintln!(
+            crate::ui::status!(
                 "🐍 Skipping auditwheel because {python_interpreter} does not support manylinux/musllinux wheels"
             );
             return Ok(AuditResult::new(Policy::default(), Vec::new()));
@@ -102,24 +102,6 @@ impl BuildContext {
 
         let ld_paths: Vec<PathBuf> = artifact.linked_paths.iter().map(PathBuf::from).collect();
         repairer.audit(artifact, ld_paths)
-    }
-
-    /// Compute the wheel-internal directory where the artifact resides.
-    fn get_artifact_dir(&self) -> PathBuf {
-        match self.project.bridge() {
-            // cffi bindings that contains '.' in the module name will be split into directories
-            BridgeModel::Cffi => self.project.module_name.split(".").collect::<PathBuf>(),
-            // For namespace packages the modules reside at ${module_name}.so
-            // where periods are replaced with slashes so for example my.namespace.module would reside
-            // at my/namespace/module.so
-            _ if self.project.module_name.contains(".") => {
-                let mut path = self.project.module_name.split(".").collect::<PathBuf>();
-                path.pop();
-                path
-            }
-            // For other bindings artifact .so file usually resides at ${module_name}/${module_name}.so
-            _ => PathBuf::from(&self.project.module_name),
-        }
     }
 
     /// Patch the audited artifacts to bundle their external shared library
@@ -158,24 +140,24 @@ impl BuildContext {
 
         // Log which libraries need to be copied and which artifacts require them
         // before calling patchelf, so users can see this even if patchelf is missing.
-        eprintln!("🔗 External shared libraries to be copied into the wheel:");
+        crate::ui::status!("🔗 External shared libraries to be copied into the wheel:");
         for aa in audited.iter() {
             if aa.external_libs.is_empty() {
                 continue;
             }
-            eprintln!("  {} requires:", aa.artifact.path.display());
+            crate::ui::status!("  {} requires:", aa.artifact.path.display());
             for lib in &aa.external_libs {
                 if let Some(path) = lib.realpath.as_ref() {
-                    eprintln!("    {} => {}", lib.name, path.display());
+                    crate::ui::status!("    {} => {}", lib.name, path.display());
                 } else {
-                    eprintln!("    {} => not found", lib.name);
+                    crate::ui::status!("    {} => not found", lib.name);
                 }
             }
         }
 
         match self.python.auditwheel {
             AuditWheelMode::Warn => {
-                eprintln!(
+                crate::ui::warning!(
                     "⚠️  Warning: Your library requires copying the above external libraries. \
                      Re-run with `--auditwheel=repair` to copy them into the wheel."
                 );
@@ -232,7 +214,10 @@ impl BuildContext {
         let artifact_dir = if use_shim {
             self.project.metadata24.get_scripts_platlib_dir()
         } else {
-            self.get_artifact_dir()
+            self.project.project_layout.artifact_dir(matches!(
+                self.project.bridge(),
+                BridgeModel::Cffi | BridgeModel::UniFfi
+            ))
         };
         // Reflink/copy a clean unpatched copy of every artifact that the
         // upcoming `repairer.patch` call will rewrite back to its cargo

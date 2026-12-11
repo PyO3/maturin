@@ -30,6 +30,97 @@ fn graalpy_version_for_python_version(major: usize, minor: usize) -> Option<(usi
     }
 }
 
+/// Synthesize the Python extension suffix (`EXT_SUFFIX`) for a target platform,
+/// interpreter implementation, `(major, minor)` version, and ABI tag.
+///
+/// Shared by [`InterpreterConfig::lookup_one`] and [`InterpreterConfig::from_pyo3_config`]
+/// so both paths stay consistent across all OS/interpreter combinations.
+fn synthesize_ext_suffix(
+    target: &Target,
+    interpreter_kind: InterpreterKind,
+    python_version: (usize, usize),
+    abi_tag: &str,
+) -> Option<String> {
+    use InterpreterKind::*;
+
+    let (major, minor) = python_version;
+    let file_ext = if target.is_windows() { "pyd" } else { "so" };
+    let python_ext_arch = target.get_python_ext_arch(interpreter_kind);
+
+    match (target.target_os(), interpreter_kind) {
+        (Os::Linux | Os::Android | Os::Hurd, CPython) => {
+            let os = if target.is_android() {
+                "linux"
+            } else {
+                target.get_python_os()
+            };
+            let target_env = target.get_python_target_env(interpreter_kind, python_version);
+            Some(format!(
+                ".cpython-{abi_tag}-{python_ext_arch}-{os}-{target_env}.{file_ext}",
+            ))
+        }
+        (Os::Linux | Os::Android | Os::Hurd, PyPy) => {
+            let os = if target.is_android() {
+                "linux"
+            } else {
+                target.get_python_os()
+            };
+            let target_env = target.get_python_target_env(interpreter_kind, python_version);
+            Some(format!(
+                ".pypy{major}{minor}-{abi_tag}-{python_ext_arch}-{os}-{target_env}.{file_ext}",
+            ))
+        }
+        (Os::Linux | Os::Android | Os::Hurd, GraalPy) => Some(format!(
+            ".{}-{python_ext_arch}-{}.{file_ext}",
+            abi_tag.replace('_', "-"),
+            target.get_python_os(),
+        )),
+        (Os::Macos, CPython) => Some(format!(".cpython-{abi_tag}-darwin.{file_ext}")),
+        (Os::Macos, PyPy) => Some(format!(".pypy{major}{minor}-{abi_tag}-darwin.{file_ext}")),
+        (Os::Macos, GraalPy) => Some(format!(
+            ".{}-{python_ext_arch}-darwin.{file_ext}",
+            abi_tag.replace('_', "-"),
+        )),
+        (Os::Windows, CPython) => {
+            let is_debug = abi_tag.contains('d');
+            let prefix = if is_debug { "_d" } else { "" };
+            if python_version < (3, 8) {
+                Some(format!("{prefix}.pyd"))
+            } else {
+                let platform = match target.target_arch() {
+                    Arch::Aarch64 => "win_arm64",
+                    Arch::X86 => "win32",
+                    Arch::X86_64 => "win_amd64",
+                    _ => return None,
+                };
+                let abi_no_d = abi_tag.replace('d', "");
+                Some(format!("{prefix}.cp{abi_no_d}-{platform}.pyd"))
+            }
+        }
+        (Os::Windows, PyPy) => {
+            if target.target_arch() != Arch::X86_64 {
+                // PyPy on Windows only supports x86_64
+                return None;
+            }
+            Some(format!(".pypy{major}{minor}-{abi_tag}-win_amd64.pyd"))
+        }
+        (Os::FreeBsd, CPython) => {
+            if python_version < (3, 8) {
+                Some(".so".to_string())
+            } else {
+                Some(format!(".cpython-{abi_tag}.so"))
+            }
+        }
+        (Os::NetBsd, CPython) => Some(".so".to_string()),
+        (Os::OpenBsd, CPython) => Some(format!(".cpython-{abi_tag}.so")),
+        (Os::Emscripten, CPython) => Some(format!(
+            ".cpython-{abi_tag}-{python_ext_arch}-{}.{file_ext}",
+            target.get_python_os(),
+        )),
+        (_, _) => None,
+    }
+}
+
 /// Some of the sysconfigdata of Python interpreter we care about
 #[derive(Debug, Clone, Deserialize, Eq, PartialEq)]
 pub struct InterpreterConfig {
@@ -83,214 +174,57 @@ impl InterpreterConfig {
             // Python 2 is not supported
             return None;
         }
-        let python_ext_arch = target.get_python_ext_arch(python_impl);
-        let target_env = target.get_python_target_env(python_impl, python_version);
+        // Only these OSes have well-known sysconfig entries in `lookup_one`
+        if !matches!(
+            target.target_os(),
+            Os::Linux
+                | Os::Macos
+                | Os::Windows
+                | Os::FreeBsd
+                | Os::NetBsd
+                | Os::OpenBsd
+                | Os::Emscripten
+        ) {
+            return None;
+        }
         let gil_disabled = abiflags.contains('t');
         if gil_disabled && (python_impl != CPython || python_version < (3, 13)) {
             return None;
         }
-        match (target.target_os(), python_impl) {
-            (Os::Linux, CPython) => {
-                let abiflags = if python_version < (3, 8) {
+        let normalized_abiflags = match python_impl {
+            CPython => {
+                if python_version < (3, 8)
+                    && matches!(
+                        target.target_os(),
+                        Os::Linux | Os::Macos | Os::Windows | Os::FreeBsd
+                    )
+                {
                     format!("{}m", abiflags.trim_end_matches('m'))
                 } else {
                     abiflags.to_string()
-                };
-                let ldversion = format!("{major}{minor}{abiflags}");
-                let ext_suffix =
-                    format!(".cpython-{ldversion}-{python_ext_arch}-linux-{target_env}.so");
-                Some(Self {
-                    major,
-                    minor,
-                    interpreter_kind: CPython,
-                    abiflags,
-                    ext_suffix,
-                    pointer_width: Some(target.pointer_width()),
-                    gil_disabled,
-                })
-            }
-            (Os::Linux, PyPy) => {
-                let abi_tag = format!("pypy{major}{minor}-{}", pypy_abi_tag(minor));
-                let ext_suffix = format!(".{abi_tag}-{python_ext_arch}-linux-{target_env}.so");
-                Some(Self {
-                    major,
-                    minor,
-                    interpreter_kind: PyPy,
-                    abiflags: String::new(),
-                    ext_suffix,
-                    pointer_width: Some(target.pointer_width()),
-                    gil_disabled,
-                })
-            }
-            (Os::Linux, GraalPy) => {
-                let (graalpy_major, graalpy_minor) =
-                    graalpy_version_for_python_version(major, minor)?;
-                let ext_suffix = format!(
-                    ".graalpy{graalpy_major}{graalpy_minor}-{major}{minor}-native-{python_ext_arch}-linux.so"
-                );
-                Some(Self {
-                    major,
-                    minor,
-                    interpreter_kind: GraalPy,
-                    abiflags: String::new(),
-                    ext_suffix,
-                    pointer_width: Some(target.pointer_width()),
-                    gil_disabled,
-                })
-            }
-            (Os::Macos, CPython) => {
-                let abiflags = if python_version < (3, 8) {
-                    format!("{}m", abiflags.trim_end_matches('m'))
-                } else {
-                    abiflags.to_string()
-                };
-                let ldversion = format!("{major}{minor}{abiflags}");
-                let ext_suffix = format!(".cpython-{ldversion}-darwin.so");
-                Some(Self {
-                    major,
-                    minor,
-                    interpreter_kind: CPython,
-                    abiflags,
-                    ext_suffix,
-                    pointer_width: Some(target.pointer_width()),
-                    gil_disabled,
-                })
-            }
-            (Os::Macos, PyPy) => {
-                let ext_suffix = format!(".pypy{major}{minor}-{}-darwin.so", pypy_abi_tag(minor));
-                Some(Self {
-                    major,
-                    minor,
-                    interpreter_kind: PyPy,
-                    abiflags: String::new(),
-                    ext_suffix,
-                    pointer_width: Some(target.pointer_width()),
-                    gil_disabled,
-                })
-            }
-            (Os::Macos, GraalPy) => {
-                let (graalpy_major, graalpy_minor) =
-                    graalpy_version_for_python_version(major, minor)?;
-                let ext_suffix = format!(
-                    ".graalpy{graalpy_major}{graalpy_minor}-{major}{minor}-native-{python_ext_arch}-darwin.so"
-                );
-                Some(Self {
-                    major,
-                    minor,
-                    interpreter_kind: GraalPy,
-                    abiflags: String::new(),
-                    ext_suffix,
-                    pointer_width: Some(target.pointer_width()),
-                    gil_disabled,
-                })
-            }
-            (Os::Windows, CPython) => {
-                let abiflags = if python_version < (3, 8) {
-                    format!("{}m", abiflags.trim_end_matches('m'))
-                } else {
-                    abiflags.to_string()
-                };
-                let ext_suffix = if python_version < (3, 8) {
-                    ".pyd".to_string()
-                } else {
-                    let platform = match target.target_arch() {
-                        Arch::Aarch64 => "win_arm64",
-                        Arch::X86 => "win32",
-                        Arch::X86_64 => "win_amd64",
-                        _ => return None,
-                    };
-                    format!(".cp{major}{minor}{abiflags}-{platform}.pyd")
-                };
-                Some(Self {
-                    major,
-                    minor,
-                    interpreter_kind: CPython,
-                    abiflags,
-                    ext_suffix,
-                    pointer_width: Some(target.pointer_width()),
-                    gil_disabled,
-                })
-            }
-            (Os::Windows, PyPy) => {
-                if target.target_arch() != Arch::X86_64 {
-                    // PyPy on Windows only supports x86_64
-                    return None;
                 }
-                let ext_suffix =
-                    format!(".pypy{major}{minor}-{}-win_amd64.pyd", pypy_abi_tag(minor));
-                Some(Self {
-                    major,
-                    minor,
-                    interpreter_kind: PyPy,
-                    abiflags: String::new(),
-                    ext_suffix,
-                    pointer_width: Some(target.pointer_width()),
-                    gil_disabled,
-                })
             }
-            (Os::FreeBsd, CPython) => {
-                let (abiflags, ext_suffix) = if python_version < (3, 8) {
-                    (
-                        format!("{}m", abiflags.trim_end_matches('m')),
-                        ".so".to_string(),
-                    )
-                } else {
-                    (
-                        abiflags.to_string(),
-                        format!(".cpython-{major}{minor}{abiflags}.so"),
-                    )
-                };
-                Some(Self {
-                    major,
-                    minor,
-                    interpreter_kind: CPython,
-                    abiflags,
-                    ext_suffix,
-                    pointer_width: Some(target.pointer_width()),
-                    gil_disabled,
-                })
+            PyPy | GraalPy => String::new(),
+        };
+        let abi_tag = match python_impl {
+            CPython => format!("{major}{minor}{normalized_abiflags}"),
+            PyPy => pypy_abi_tag(minor).to_string(),
+            GraalPy => {
+                let (graalpy_major, graalpy_minor) =
+                    graalpy_version_for_python_version(major, minor)?;
+                format!("graalpy{graalpy_major}{graalpy_minor}_{major}{minor}_native")
             }
-            (Os::NetBsd, CPython) => {
-                let ext_suffix = ".so".to_string();
-                Some(Self {
-                    major,
-                    minor,
-                    interpreter_kind: CPython,
-                    abiflags: abiflags.to_string(),
-                    ext_suffix,
-                    pointer_width: Some(target.pointer_width()),
-                    gil_disabled,
-                })
-            }
-            (Os::OpenBsd, CPython) => {
-                let ldversion = format!("{major}{minor}");
-                let ext_suffix = format!(".cpython-{ldversion}{abiflags}.so");
-                Some(Self {
-                    major,
-                    minor,
-                    interpreter_kind: CPython,
-                    abiflags: abiflags.to_string(),
-                    ext_suffix,
-                    pointer_width: Some(target.pointer_width()),
-                    gil_disabled,
-                })
-            }
-            (Os::Emscripten, CPython) => {
-                let ldversion = format!("{major}{minor}");
-                let ext_suffix =
-                    format!(".cpython-{ldversion}{abiflags}-{python_ext_arch}-emscripten.so");
-                Some(Self {
-                    major,
-                    minor,
-                    interpreter_kind: CPython,
-                    abiflags: abiflags.to_string(),
-                    ext_suffix,
-                    pointer_width: Some(target.pointer_width()),
-                    gil_disabled,
-                })
-            }
-            (_, _) => None,
-        }
+        };
+        let ext_suffix = synthesize_ext_suffix(target, python_impl, python_version, &abi_tag)?;
+        Some(Self {
+            major,
+            minor,
+            interpreter_kind: python_impl,
+            abiflags: normalized_abiflags,
+            ext_suffix,
+            pointer_width: Some(target.pointer_width()),
+            gil_disabled,
+        })
     }
 
     /// Lookup wellknown sysconfigs for a given target
@@ -425,72 +359,10 @@ impl InterpreterConfig {
                 format!("graalpy{graalpy_major}{graalpy_minor}_{major}{minor}_native")
             }),
         };
-        let file_ext = if target.is_windows() { "pyd" } else { "so" };
-        let ext_suffix = if target.is_macos() {
-            match interpreter_kind {
-                InterpreterKind::CPython => {
-                    ext_suffix.unwrap_or_else(|| format!(".cpython-{abi_tag}-darwin.{file_ext}"))
-                }
-                InterpreterKind::PyPy => ext_suffix
-                    .unwrap_or_else(|| format!(".pypy{major}{minor}-{abi_tag}-darwin.{file_ext}")),
-                InterpreterKind::GraalPy => ext_suffix.unwrap_or_else(|| {
-                    format!(
-                        ".{}-{}-darwin.{file_ext}",
-                        abi_tag.replace('_', "-"),
-                        target.get_python_ext_arch(interpreter_kind),
-                    )
-                }),
-            }
-        } else if target.is_linux() || target.is_android() || target.is_hurd() {
-            let target_env = target.get_python_target_env(interpreter_kind, (major, minor));
-            match interpreter_kind {
-                InterpreterKind::CPython => ext_suffix.unwrap_or_else(|| {
-                    // Eg: .cpython-38-x86_64-linux-gnu.so
-                    format!(
-                        ".cpython-{}-{}-{}-{}.{}",
-                        abi_tag,
-                        target.get_python_ext_arch(interpreter_kind),
-                        target.get_python_os(),
-                        target_env,
-                        file_ext,
-                    )
-                }),
-                InterpreterKind::PyPy => ext_suffix.unwrap_or_else(|| {
-                    // Eg: .pypy38-pp73-x86_64-linux-gnu.so
-                    format!(
-                        ".pypy{}{}-{}-{}-{}-{}.{}",
-                        major,
-                        minor,
-                        abi_tag,
-                        target.get_python_ext_arch(interpreter_kind),
-                        target.get_python_os(),
-                        target_env,
-                        file_ext,
-                    )
-                }),
-                InterpreterKind::GraalPy => ext_suffix.unwrap_or_else(|| {
-                    // e.g. .graalpy230-310-native-x86_64-linux.so
-                    format!(
-                        ".{}-{}-{}.{}",
-                        abi_tag.replace('_', "-"),
-                        target.get_python_ext_arch(interpreter_kind),
-                        target.get_python_os(),
-                        file_ext,
-                    )
-                }),
-            }
-        } else if target.is_emscripten() && matches!(interpreter_kind, InterpreterKind::CPython) {
-            ext_suffix.unwrap_or_else(|| {
-                format!(
-                    ".cpython-{}-{}-{}.{}",
-                    abi_tag,
-                    target.get_python_ext_arch(interpreter_kind),
-                    target.get_python_os(),
-                    file_ext
-                )
-            })
-        } else {
-            ext_suffix.context("missing value for ext_suffix")?
+        let ext_suffix = match ext_suffix {
+            Some(s) => s,
+            None => synthesize_ext_suffix(target, interpreter_kind, (major, minor), &abi_tag)
+                .context("missing value for ext_suffix")?,
         };
         Ok(Self {
             major,
@@ -1378,5 +1250,26 @@ mod tests {
             lib_name=python3.13
             pointer_width=64"#]];
         expected.assert_eq(&config_file);
+    }
+
+    #[test]
+    fn test_synthesize_ext_suffix_android_uses_linux_os_segment() {
+        let aarch64_android = Target::from_resolved_target_triple("aarch64-linux-android").unwrap();
+        assert_eq!(
+            synthesize_ext_suffix(&aarch64_android, InterpreterKind::CPython, (3, 13), "313")
+                .as_deref(),
+            Some(".cpython-313-aarch64-linux-android.so")
+        );
+        assert_eq!(
+            synthesize_ext_suffix(&aarch64_android, InterpreterKind::PyPy, (3, 11), "pp73")
+                .as_deref(),
+            Some(".pypy311-pp73-aarch64-linux-gnu.so")
+        );
+        let armv7_android = Target::from_resolved_target_triple("armv7-linux-androideabi").unwrap();
+        assert_eq!(
+            synthesize_ext_suffix(&armv7_android, InterpreterKind::CPython, (3, 13), "313")
+                .as_deref(),
+            Some(".cpython-313-arm-linux-androideabi.so")
+        );
     }
 }

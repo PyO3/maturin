@@ -57,28 +57,39 @@ pub(crate) fn hash_file(path: impl AsRef<Path>) -> Result<String, io::Error> {
     Ok(sha256_hex(w.0.finalize().as_slice()))
 }
 
+/// Parse the `SOURCE_DATE_EPOCH` environment variable if set.
+///
+/// Logs a warning and returns `None` if the variable is non-UTF-8 or not a valid integer.
+pub(crate) fn source_date_epoch() -> Option<i64> {
+    let raw = match std::env::var("SOURCE_DATE_EPOCH") {
+        Ok(val) => val,
+        Err(std::env::VarError::NotPresent) => return None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            crate::ui::warning!("⚠️  Warning: ignoring non-UTF-8 SOURCE_DATE_EPOCH");
+            return None;
+        }
+    };
+    match raw.trim().parse::<i64>() {
+        Ok(v) => Some(v),
+        Err(err) => {
+            crate::ui::warning!("⚠️  Warning: ignoring invalid SOURCE_DATE_EPOCH={raw:?}: {err}");
+            None
+        }
+    }
+}
+
 /// Returns a DateTime representing the value of the `SOURCE_DATE_EPOCH` environment variable.
 /// Note that the earliest timestamp a zip file can represent is 1980-01-01.
 pub(crate) fn zip_mtime() -> DateTime {
-    let raw = match std::env::var("SOURCE_DATE_EPOCH") {
-        Ok(val) => val,
-        Err(std::env::VarError::NotPresent) => return DateTime::default(),
-        Err(std::env::VarError::NotUnicode(_)) => {
-            eprintln!("⚠️  Warning: ignoring non-UTF-8 SOURCE_DATE_EPOCH");
-            return DateTime::default();
-        }
-    };
-    let epoch: i64 = match raw.trim().parse() {
-        Ok(v) => v,
-        Err(err) => {
-            eprintln!("⚠️  Warning: ignoring invalid SOURCE_DATE_EPOCH={raw:?}: {err}");
-            return DateTime::default();
-        }
+    let Some(epoch) = source_date_epoch() else {
+        return DateTime::default();
     };
     let dt = match time::OffsetDateTime::from_unix_timestamp(epoch) {
         Ok(dt) => dt,
         Err(err) => {
-            eprintln!("⚠️  Warning: ignoring out-of-range SOURCE_DATE_EPOCH={epoch}: {err}");
+            crate::ui::warning!(
+                "⚠️  Warning: ignoring out-of-range SOURCE_DATE_EPOCH={epoch}: {err}"
+            );
             return DateTime::default();
         }
     };

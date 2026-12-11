@@ -33,8 +33,10 @@ pub struct BuildContextBuilder {
     strip: Option<bool>,
     editable: bool,
     sdist_only: bool,
+    all_features_for_path_deps: bool,
     pyproject_toml_path: Option<PathBuf>,
     pgo: bool,
+    pre_existing_metadata_dir: Option<PathBuf>,
 }
 
 impl BuildContextBuilder {
@@ -44,8 +46,10 @@ impl BuildContextBuilder {
             strip: None,
             editable: false,
             sdist_only: false,
+            all_features_for_path_deps: false,
             pyproject_toml_path: None,
             pgo: false,
+            pre_existing_metadata_dir: None,
         }
     }
 
@@ -64,6 +68,13 @@ impl BuildContextBuilder {
         self
     }
 
+    /// Enable `--all-features` when local path dependencies exist so optional
+    /// path dependencies are included when building a standalone sdist.
+    pub fn all_features_for_path_deps(mut self, enable: bool) -> Self {
+        self.all_features_for_path_deps = enable;
+        self
+    }
+
     pub fn pyproject_toml_path(mut self, path: Option<PathBuf>) -> Self {
         self.pyproject_toml_path = path;
         self
@@ -74,6 +85,12 @@ impl BuildContextBuilder {
         self
     }
 
+    /// Pass a pre-generated `.dist-info` directory (PEP 517 `metadata_directory`).
+    pub fn pre_existing_metadata_dir(mut self, path: Option<PathBuf>) -> Self {
+        self.pre_existing_metadata_dir = path;
+        self
+    }
+
     #[instrument(skip_all)]
     pub fn build(self) -> Result<BuildContext> {
         let Self {
@@ -81,10 +98,12 @@ impl BuildContextBuilder {
             strip,
             editable,
             sdist_only,
+            all_features_for_path_deps,
             pyproject_toml_path: explicit_pyproject_path,
             pgo,
+            pre_existing_metadata_dir,
         } = self;
-        build_options.compression.validate();
+        build_options.compression.validate()?;
         let ProjectResolver {
             project_layout,
             cargo_toml_path,
@@ -95,26 +114,27 @@ impl BuildContextBuilder {
             metadata24,
             mut cargo_options,
             cargo_metadata,
-            mut pyproject_toml_maturin_options,
+            mut merged_pyproject_options,
         } = ProjectResolver::resolve(
             build_options.cargo.manifest_path.clone(),
             build_options.cargo.clone(),
             editable,
             explicit_pyproject_path,
+            all_features_for_path_deps,
         )?;
         let pyproject = pyproject_toml.as_ref();
 
         let bindings = build_options.python.bindings.or_else(|| {
             pyproject.and_then(|x| {
                 if x.bindings().is_some() {
-                    pyproject_toml_maturin_options.push("bindings");
+                    merged_pyproject_options.push("bindings");
                 }
                 x.bindings()
             })
         });
 
-        let cli_overrides_pyproject_features = !cargo_options.features.is_empty()
-            && !pyproject_toml_maturin_options.contains(&"features");
+        let cli_overrides_pyproject_features =
+            !cargo_options.features.is_empty() && !merged_pyproject_options.features_from_pyproject;
         let pyproject_for_stable_abi = if cli_overrides_pyproject_features {
             None
         } else {
@@ -169,20 +189,22 @@ impl BuildContextBuilder {
         if let Some(stable_abi) = bridge.pyo3().and_then(|p| p.stable_abi.as_ref()) {
             match stable_abi.version {
                 StableAbiVersion::Version(major, minor) => {
-                    eprintln!(
+                    crate::ui::status!(
                         "🔗 Found {bridge} bindings with {}-py{}.{} support",
-                        stable_abi.kind, major, minor
+                        stable_abi.kind,
+                        major,
+                        minor
                     );
                 }
                 StableAbiVersion::CurrentPython => {
-                    eprintln!(
+                    crate::ui::status!(
                         "🔗 Found {bridge} bindings with {} support",
                         stable_abi.kind
                     );
                 }
             }
         } else {
-            eprintln!("🔗 Found {bridge} bindings");
+            crate::ui::status!("🔗 Found {bridge} bindings");
         }
 
         if cargo_options.args.is_empty() {
@@ -190,7 +212,7 @@ impl BuildContextBuilder {
             let tool_maturin = pyproject.and_then(|p| p.maturin());
             if let Some(args) = tool_maturin.and_then(|x| x.rustc_args.as_ref()) {
                 cargo_options.args.extend(args.iter().cloned());
-                pyproject_toml_maturin_options.push("rustc-args");
+                merged_pyproject_options.push("rustc-args");
             }
         }
 
@@ -207,7 +229,7 @@ impl BuildContextBuilder {
             &target,
             &bridge,
             pyproject,
-            &mut pyproject_toml_maturin_options,
+            &mut merged_pyproject_options.applied,
             #[cfg(feature = "zig")]
             build_options.platform.zig,
         )?;
@@ -219,10 +241,10 @@ impl BuildContextBuilder {
             bail!("Cannot mix linux and manylinux/musllinux platform tags",);
         }
 
-        if !pyproject_toml_maturin_options.is_empty() {
-            eprintln!(
+        if !merged_pyproject_options.is_empty() {
+            crate::ui::status!(
                 "📡 Using build options {} from pyproject.toml",
-                pyproject_toml_maturin_options.join(", ")
+                merged_pyproject_options.applied.join(", ")
             );
         }
 
@@ -238,7 +260,7 @@ impl BuildContextBuilder {
         let include_import_lib = pyproject
             .map(|p| p.include_import_lib())
             .unwrap_or_default();
-        let conditional_features = if pyproject_toml_maturin_options.contains(&"features") {
+        let conditional_features = if merged_pyproject_options.features_from_pyproject {
             pyproject_toml
                 .as_ref()
                 .and_then(|p| p.maturin())
@@ -300,6 +322,7 @@ impl BuildContextBuilder {
                 pgo_phase: None,
                 pgo_command,
                 generate_stubs: build_options.generate_stubs,
+                pre_existing_metadata_dir,
             },
             python: PythonContext {
                 auditwheel,
@@ -552,9 +575,9 @@ fn resolve_platform_tags(
 
     for platform_tag in &platform_tags {
         if !platform_tag.is_supported() {
-            eprintln!("⚠️  Warning: {platform_tag} is unsupported by the Rust compiler.");
+            crate::ui::warning!("⚠️  Warning: {platform_tag} is unsupported by the Rust compiler.");
         } else if platform_tag.is_musllinux() && !target.is_musl_libc() {
-            eprintln!("⚠️  Warning: {target} is not compatible with {platform_tag}.");
+            crate::ui::warning!("⚠️  Warning: {target} is not compatible with {platform_tag}.");
         }
     }
 

@@ -1177,16 +1177,12 @@ pub fn source_distribution(
         })?
         .into_path_buf();
 
-    let source_date_epoch: Option<u64> =
-        env::var("SOURCE_DATE_EPOCH")
-            .ok()
-            .and_then(|var| match var.parse() {
-                Err(_) => {
-                    warn!("SOURCE_DATE_EPOCH is malformed, ignoring");
-                    None
-                }
-                Ok(val) => Some(val),
-            });
+    let source_date_epoch: Option<u64> = crate::util::source_date_epoch().and_then(|epoch| {
+        u64::try_from(epoch).ok().or_else(|| {
+            warn!("SOURCE_DATE_EPOCH={epoch} is negative, ignoring for sdist");
+            None
+        })
+    });
 
     let metadata24 = &project.metadata24;
     let writer = SDistWriter::new(&artifact.out, metadata24, source_date_epoch)?;

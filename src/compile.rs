@@ -223,7 +223,7 @@ pub(crate) fn filter_cargo_targets(
                 .iter()
                 .map(|target| target.name.as_str())
                 .collect::<Vec<_>>();
-            eprintln!(
+            crate::ui::status!(
                 "🎯 Found {} Cargo targets in `Cargo.toml`: {}",
                 targets.len(),
                 target_names.join(", ")
@@ -505,6 +505,10 @@ fn cargo_build_command(
     configure_debuginfo_flags(&mut rustflags, target, context.artifact.include_debuginfo)?;
 
     let mut build_command = create_build_command(context, cargo_rustc, target_triple)?;
+    // Prevent PEP 517 IPC variables from leaking into build scripts or nested builds.
+    build_command
+        .env_remove("MATURIN_PEP517_METADATA_DIR")
+        .env_remove("MATURIN_PEP517_RESULT_FILE");
 
     if !rustflags.flags.is_empty() && rustflags.flags != original_rustflags {
         build_command.env("CARGO_ENCODED_RUSTFLAGS", rustflags.encode()?);
@@ -608,7 +612,9 @@ fn configure_platform_linker_args(
         let def_path = maturin_dir.join(format!("{module_name}.def"));
         let def_contents = format!("LIBRARY {module_name}\nEXPORTS\n    {py_init}\n");
         if let Err(e) = fs::write(&def_path, def_contents) {
-            eprintln!("⚠️  Warning: Failed to write .def file for zig windows-gnu workaround: {e}");
+            crate::ui::warning!(
+                "⚠️  Warning: Failed to write .def file for zig windows-gnu workaround: {e}"
+            );
         } else {
             debug!(
                 "Generated .def file at {} for zig windows-gnu export workaround",
@@ -897,7 +903,7 @@ fn create_build_command(
                     .is_ok();
             let force_xwin = env::var("MATURIN_USE_XWIN").ok().as_deref() == Some("1");
             if !native_compile || force_xwin {
-                eprintln!("🛠️ Using xwin for cross-compiling to {target_triple}");
+                crate::ui::status!("🛠️ Using xwin for cross-compiling to {target_triple}");
                 let xwin_options = {
                     use clap::Parser;
 
@@ -936,7 +942,7 @@ fn create_build_command(
                     build.cargo.target = vec![target_triple.to_string()];
                 }
             } else {
-                eprintln!("🛠️ Using zig for cross-compiling to {target_triple}");
+                crate::ui::status!("🛠️ Using zig for cross-compiling to {target_triple}");
                 build.enable_zig_ar = true;
                 let zig_triple = if target.is_linux() && !target.is_musl_libc() {
                     match context
@@ -1103,7 +1109,7 @@ fn configure_pyo3_env(
         && env::var_os("MACOSX_DEPLOYMENT_TARGET").is_none()
     {
         let (deployment_target, source) = macos_deployment_target(context, target_triple);
-        eprintln!(
+        crate::ui::status!(
             "💻 Using `MACOSX_DEPLOYMENT_TARGET={deployment_target}` for {target_triple} by {source}"
         );
         build_command.env("MACOSX_DEPLOYMENT_TARGET", deployment_target);
@@ -1307,7 +1313,7 @@ pub fn warn_missing_py_init(artifact: &Path, module_name: &str) -> Result<()> {
     let found = native_library_has_python_entrypoint(artifact, module_name)?;
 
     if !found {
-        eprintln!(
+        crate::ui::warning!(
             "⚠️  Warning: Couldn't find the symbol `{py_init}` or `{py_modexport}` in the native library. \
              Python will fail to import this module. \
              If you're using pyo3, check that `#[pymodule]` uses `{module_name}` as module name"

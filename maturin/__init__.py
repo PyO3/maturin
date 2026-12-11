@@ -1,7 +1,10 @@
 """
 maturin's implementation of the PEP 517 interface. Calls maturin through subprocess
 
-Currently, the "return value" of the rust implementation is the last line of stdout
+The Rust implementation writes its return value as JSON (`{"artifact": "..."}`)
+to the temporary file specified by `MATURIN_PEP517_RESULT_FILE` (falling back to
+the last line of stdout for older `maturin` binaries that don't recognize the
+environment variable).
 
 On windows, apparently pip's subprocess handling sets stdout to some windows encoding (e.g. cp1252 on my machine),
 even though the terminal supports utf8. Writing directly to the binary stdout buffer avoids encoding errors due to
@@ -10,6 +13,7 @@ maturin's emojis.
 
 from __future__ import annotations
 
+import json
 import os
 import platform
 import shlex
@@ -18,6 +22,7 @@ import struct
 import subprocess
 import sys
 import sysconfig
+import tempfile
 from subprocess import SubprocessError
 from typing import Any, Mapping
 
@@ -251,20 +256,31 @@ def _get_env() -> dict[str, str] | None:
 
 
 def _run_maturin(command: list[str], env: dict[str, str] | None) -> str:
-    print("Running `{}`".format(" ".join(command)))
-    sys.stdout.flush()
-    result = subprocess.run(command, stdout=subprocess.PIPE, env=env, check=False)
-    sys.stdout.buffer.write(result.stdout)
-    sys.stdout.flush()
-    if result.returncode != 0:
-        sys.stderr.write(f"Error: command {command} returned non-zero exit status {result.returncode}\n")
-        sys.exit(result.returncode)
-    output = result.stdout.decode(errors="replace").strip()
-    lines = output.splitlines()
-    if not lines:
-        sys.stderr.write(f"Error: command {command} produced no output\n")
-        sys.exit(1)
-    return lines[-1]
+    with tempfile.TemporaryDirectory() as tmpdir:
+        result_path = os.path.join(tmpdir, "result.json")
+        run_env = dict(os.environ if env is None else env)
+        run_env["MATURIN_PEP517_RESULT_FILE"] = result_path
+        print("Running `{}`".format(" ".join(command)))
+        sys.stdout.flush()
+        result = subprocess.run(command, stdout=subprocess.PIPE, env=run_env, check=False)
+        sys.stdout.buffer.write(result.stdout)
+        sys.stdout.flush()
+        if result.returncode != 0:
+            sys.stderr.write(f"Error: command {command} returned non-zero exit status {result.returncode}\n")
+            sys.exit(result.returncode)
+        if os.path.isfile(result_path):
+            with open(result_path, encoding="utf-8") as fp:
+                data = json.load(fp)
+            if isinstance(data, dict):
+                artifact = data.get("artifact")
+                if isinstance(artifact, str) and artifact:
+                    return artifact
+        output = result.stdout.decode(errors="replace").strip()
+        lines = output.splitlines()
+        if not lines:
+            sys.stderr.write(f"Error: command {command} produced no output\n")
+            sys.exit(1)
+        return lines[-1]
 
 
 # noinspection PyUnusedLocal
@@ -297,13 +313,17 @@ def _build_wheel(
     if not _has_out_arg(options):
         options = ["--out", wheel_directory, *options]
 
-    command = [*base_command, *options]
-
     env = _get_env()
     if metadata_directory is not None:
-        if env is None:
-            env = os.environ.copy()
+        env = dict(os.environ if env is None else env)
         env["MATURIN_PEP517_METADATA_DIR"] = metadata_directory
+    elif (env is not None and "MATURIN_PEP517_METADATA_DIR" in env) or (
+        env is None and "MATURIN_PEP517_METADATA_DIR" in os.environ
+    ):
+        env = dict(os.environ if env is None else env)
+        env.pop("MATURIN_PEP517_METADATA_DIR", None)
+
+    command = [*base_command, *options]
 
     wheel_path = _run_maturin(command, env)
     filename = os.path.basename(wheel_path)

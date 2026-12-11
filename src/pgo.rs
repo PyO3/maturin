@@ -187,7 +187,7 @@ impl PgoContext {
         let project_dir = build_context.project.project_layout.project_root.as_path();
 
         // Install the instrumented wheel
-        eprintln!("📦 Installing instrumented wheel into temporary venv...");
+        crate::ui::status!("📦 Installing instrumented wheel into temporary venv...");
         let status = self.pip_install(
             &uv,
             &venv_python,
@@ -243,7 +243,7 @@ impl PgoContext {
                     .status()
                     .context("Failed to export PGO dependency group with uv")?;
                 if !status.success() {
-                    eprintln!(
+                    crate::ui::warning!(
                         "⚠️  Warning: failed to export {dependency_group} dependency group with uv"
                     );
                 } else {
@@ -255,7 +255,7 @@ impl PgoContext {
                         &[requirements_path.as_path()],
                     )?;
                     if !status.success() {
-                        eprintln!(
+                        crate::ui::warning!(
                             "⚠️  Warning: failed to install {dependency_group} dependency group"
                         );
                     }
@@ -271,7 +271,7 @@ impl PgoContext {
                     .status()
                     .context("Failed to install PGO dependency group")?;
                 if !status.success() {
-                    eprintln!(
+                    crate::ui::warning!(
                         "⚠️  Warning: failed to install {dependency_group} dependency group \
                          (pip >= 25.1 required for --group support)"
                     );
@@ -281,7 +281,7 @@ impl PgoContext {
 
         self.run_pgo_command(project_dir, venv_path, &venv_bin_dir, &venv_python)?;
 
-        eprintln!("✅ PGO instrumentation completed successfully");
+        crate::ui::status!("✅ PGO instrumentation completed successfully");
         Ok(())
     }
 
@@ -297,7 +297,7 @@ impl PgoContext {
         // (e.g. by proc macros or build scripts) before running the training command.
         self.clear_profraw_files()?;
 
-        eprintln!("🏃 Running instrumentation command: {}", self.pgo_command);
+        crate::ui::status!("🏃 Running instrumentation command: {}", self.pgo_command);
         let profraw_pattern = self
             .profdata_dir
             .path()
@@ -328,7 +328,9 @@ impl PgoContext {
             .env("LLVM_PROFILE_FILE", &profraw_pattern)
             .env("PATH", &path_env)
             .env("VIRTUAL_ENV", venv_path)
-            .env("UV_PYTHON", venv_python);
+            .env("UV_PYTHON", venv_python)
+            .env_remove("MATURIN_PEP517_METADATA_DIR")
+            .env_remove("MATURIN_PEP517_RESULT_FILE");
 
         let status = cmd.status().with_context(|| {
             format!(
@@ -424,7 +426,7 @@ impl PgoContext {
 
     /// Merge .profraw files into a single .profdata file
     pub(crate) fn merge_profiles(&self) -> Result<()> {
-        eprintln!("🔗 Merging PGO profiles...");
+        crate::ui::status!("🔗 Merging PGO profiles...");
 
         let llvm_profdata = Self::find_llvm_profdata()?;
 
@@ -465,7 +467,7 @@ impl PgoContext {
             self.merged_profdata.display(),
             metadata.len()
         );
-        eprintln!("✅ Merged PGO profiles successfully");
+        crate::ui::status!("✅ Merged PGO profiles successfully");
         Ok(())
     }
 }

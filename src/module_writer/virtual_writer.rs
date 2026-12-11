@@ -30,7 +30,7 @@ use super::WheelWriter;
 #[cfg(test)]
 use super::mock_writer::MockWriter;
 use super::py_preamble::find_python_insertion_point;
-use super::write_dist_info;
+use super::write_dist_info_with_preexisting;
 
 /// A 'virtual' module writer that tracks entries to be added to the archive
 /// and writes them to the underlying archive at the end.
@@ -105,7 +105,7 @@ impl<W: ModuleWriterInternal> VirtualWriter<W> {
         if self.exclude(&target) {
             if !self.target_exclusion_warning_emitted {
                 self.target_exclusion_warning_emitted = true;
-                eprintln!(
+                crate::ui::warning!(
                     "⚠️ Warning: A file was excluded from the archive by the target path in the archive\n\
                      ⚠️ instead of the source path on the filesystem. This behavior is deprecated and\n\
                      ⚠️ will be removed in future versions of maturin.",
@@ -429,8 +429,15 @@ impl VirtualWriter<WheelWriter> {
         metadata24: &Metadata24,
         pyproject_dir: &Path,
         tags: &[crate::WheelTag],
+        pre_existing_metadata_dir: Option<&Path>,
     ) -> Result<PathBuf> {
-        let dist_info_dir = write_dist_info(&mut self, pyproject_dir, metadata24, tags)?;
+        let dist_info_dir = write_dist_info_with_preexisting(
+            &mut self,
+            pyproject_dir,
+            metadata24,
+            tags,
+            pre_existing_metadata_dir,
+        )?;
         let mut comparator = self.inner.file_ordering(&dist_info_dir);
         let inner = self.finish_internal(&mut comparator)?;
         inner.finish(&dist_info_dir)

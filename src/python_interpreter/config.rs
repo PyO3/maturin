@@ -49,17 +49,25 @@ fn synthesize_ext_suffix(
 
     match (target.target_os(), interpreter_kind) {
         (Os::Linux | Os::Android | Os::Hurd, CPython) => {
+            let os = if target.is_android() {
+                "linux"
+            } else {
+                target.get_python_os()
+            };
             let target_env = target.get_python_target_env(interpreter_kind, python_version);
             Some(format!(
-                ".cpython-{abi_tag}-{python_ext_arch}-{}-{target_env}.{file_ext}",
-                target.get_python_os(),
+                ".cpython-{abi_tag}-{python_ext_arch}-{os}-{target_env}.{file_ext}",
             ))
         }
         (Os::Linux | Os::Android | Os::Hurd, PyPy) => {
+            let os = if target.is_android() {
+                "linux"
+            } else {
+                target.get_python_os()
+            };
             let target_env = target.get_python_target_env(interpreter_kind, python_version);
             Some(format!(
-                ".pypy{major}{minor}-{abi_tag}-{python_ext_arch}-{}-{target_env}.{file_ext}",
-                target.get_python_os(),
+                ".pypy{major}{minor}-{abi_tag}-{python_ext_arch}-{os}-{target_env}.{file_ext}",
             ))
         }
         (Os::Linux | Os::Android | Os::Hurd, GraalPy) => Some(format!(
@@ -1242,5 +1250,26 @@ mod tests {
             lib_name=python3.13
             pointer_width=64"#]];
         expected.assert_eq(&config_file);
+    }
+
+    #[test]
+    fn test_synthesize_ext_suffix_android_uses_linux_os_segment() {
+        let aarch64_android = Target::from_resolved_target_triple("aarch64-linux-android").unwrap();
+        assert_eq!(
+            synthesize_ext_suffix(&aarch64_android, InterpreterKind::CPython, (3, 13), "313")
+                .as_deref(),
+            Some(".cpython-313-aarch64-linux-android.so")
+        );
+        assert_eq!(
+            synthesize_ext_suffix(&aarch64_android, InterpreterKind::PyPy, (3, 11), "pp73")
+                .as_deref(),
+            Some(".pypy311-pp73-aarch64-linux-gnu.so")
+        );
+        let armv7_android = Target::from_resolved_target_triple("armv7-linux-androideabi").unwrap();
+        assert_eq!(
+            synthesize_ext_suffix(&armv7_android, InterpreterKind::CPython, (3, 13), "313")
+                .as_deref(),
+            Some(".cpython-313-arm-linux-androideabi.so")
+        );
     }
 }

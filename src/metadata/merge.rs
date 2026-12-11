@@ -15,7 +15,7 @@ fn import_name(entry: &str) -> Result<&str> {
         regex::Regex::new(r"\A[_\p{XID_Start}]\p{XID_Continue}*\z").unwrap()
     });
     let name = match entry.split_once(';') {
-        Some((name, marker)) if marker.trim_start() == "private" => name.trim_end(),
+        Some((name, marker)) if marker.trim() == "private" => name.trim_end(),
         Some(_) => bail!("invalid privacy marker in import name '{entry}'"),
         None => entry,
     };
@@ -197,7 +197,11 @@ impl Metadata24 {
         dynamic: &HashSet<&str>,
     ) -> Result<()> {
         if dynamic.contains("import-names") || dynamic.contains("import-namespaces") {
-            bail!("maturin does not infer dynamic import names or namespaces");
+            bail!(
+                "maturin does not infer dynamic import names or namespaces; \
+                 remove them from `project.dynamic` and list them in \
+                 `project.import-names` or `project.import-namespaces` instead"
+            );
         }
         let names = project.import_names.as_deref();
         let namespaces = project.import_namespaces.as_deref();
@@ -206,10 +210,17 @@ impl Metadata24 {
         }
         let mut exclusive = HashSet::new();
         for entry in names.unwrap_or_default() {
-            exclusive.insert(import_name(entry)?);
+            let name = import_name(entry)?;
+            if !exclusive.insert(name) {
+                bail!("'{name}' occurs more than once in project.import-names");
+            }
         }
+        let mut shared = HashSet::new();
         for entry in namespaces.unwrap_or_default() {
             let name = import_name(entry)?;
+            if !shared.insert(name) {
+                bail!("'{name}' occurs more than once in project.import-namespaces");
+            }
             if exclusive.contains(name) {
                 bail!("'{name}' occurs in both project.import-names and project.import-namespaces");
             }

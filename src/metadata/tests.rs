@@ -44,6 +44,14 @@ import-namespaces = ["acme"]"#,
     assert!(fields.contains("Import-Name: acme.widgets\nImport-Name: _工具 ; private\n"));
     assert!(fields.contains("Import-Namespace: acme\n"));
 
+    let padded = merge("import-names = ['acme;private ']").unwrap();
+    assert!(
+        padded
+            .to_file_contents()
+            .unwrap()
+            .contains("Import-Name: acme;private")
+    );
+
     let shared = merge("import-namespaces = ['acme']").unwrap();
     assert_eq!(shared.metadata_version, "2.5");
     assert!(!shared.to_file_contents().unwrap().contains("Import-Name:"));
@@ -55,6 +63,8 @@ import-namespaces = ["acme"]"#,
         "import-names = ['a..b']",
         "import-names = ['for']",
         "import-namespaces = ['acme ; maybe']",
+        "import-names = ['acme', 'acme ; private']",
+        "import-namespaces = ['acme', 'acme']",
     ] {
         assert!(merge(invalid).is_err(), "{invalid}");
     }

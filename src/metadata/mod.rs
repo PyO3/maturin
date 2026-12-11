@@ -55,9 +55,7 @@ pub struct Metadata24 {
     pub requires_external: Vec<String>,
     pub project_url: IndexMap<String, String>,
     pub provides_extra: Vec<String>,
-    #[serde(default)]
     pub import_names: Option<Vec<String>>,
-    #[serde(default)]
     pub import_namespaces: Vec<String>,
     pub scripts: IndexMap<String, String>,
     pub gui_scripts: IndexMap<String, String>,

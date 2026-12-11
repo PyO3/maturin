@@ -584,9 +584,25 @@ mod tests {
         bridge: &BridgeModel,
         interpreter: &PythonInterpreter,
     ) -> (Vec<String>, Vec<String>) {
+        linker_args_with_user_flags(triple, bridge, interpreter, &[], &[])
+    }
+
+    /// Like `linker_args`, but starts from user-supplied rustflags and
+    /// `cargo rustc` args (`maturin build -- <args>`).
+    fn linker_args_with_user_flags(
+        triple: &str,
+        bridge: &BridgeModel,
+        interpreter: &PythonInterpreter,
+        user_rustflags: &[&str],
+        user_args: &[&str],
+    ) -> (Vec<String>, Vec<String>) {
         let target = Target::from_resolved_target_triple(triple).unwrap();
-        let mut cargo_rustc = cargo_options::Rustc::default();
+        let mut cargo_rustc = cargo_options::Rustc {
+            args: user_args.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
         let mut rustflags = cargo_config2::Flags::default();
+        rustflags.flags = user_rustflags.iter().map(|s| s.to_string()).collect();
         configure_platform_linker_args(
             &mut cargo_rustc,
             &mut rustflags,
@@ -859,7 +875,74 @@ mod tests {
             &pyo3_bridge(Some(StableAbi::from_abi3_version(3, 9))),
             &android_interpreter(false),
         );
-        assert_eq!(args, ANDROID_NO_AS_NEEDED_LIBPYTHON3);
+        assert_eq!(
+            args,
+            [
+                ANDROID_NO_AS_NEEDED_LIBPYTHON3.as_slice(),
+                ANDROID_16K_PAGE_SIZE.as_slice()
+            ]
+            .concat()
+        );
+        assert!(flags.is_empty(), "{flags:?}");
+    }
+
+    /// Expected `cargo rustc` args that link 64-bit Android with 16 KB pages.
+    const ANDROID_16K_PAGE_SIZE: [&str; 2] = ["-C", "link-arg=-Wl,-z,max-page-size=16384"];
+
+    #[test]
+    fn android_64bit_sets_16k_max_page_size() {
+        // NDK r27 and older link with 4 KB `PT_LOAD` alignment by default,
+        // which Android refuses to load on 16 KB page size devices.
+        for triple in ["aarch64-linux-android", "x86_64-linux-android"] {
+            for bridge in [pyo3_bridge(None), BridgeModel::Cffi, BridgeModel::Bin(None)] {
+                let (args, flags) = linker_args(triple, &bridge, &android_interpreter(false));
+                assert_eq!(args, ANDROID_16K_PAGE_SIZE, "{triple}");
+                assert!(flags.is_empty(), "{triple}: {flags:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn android_32bit_and_non_android_omit_max_page_size() {
+        // Like the NDK r28+ default, only 64-bit Android gets 16 KB pages.
+        for triple in [
+            "armv7-linux-androideabi",
+            "i686-linux-android",
+            "aarch64-unknown-linux-gnu",
+        ] {
+            let (args, flags) =
+                linker_args(triple, &BridgeModel::Cffi, &android_interpreter(false));
+            assert!(args.is_empty(), "{triple}: {args:?}");
+            assert!(flags.is_empty(), "{triple}: {flags:?}");
+        }
+    }
+
+    #[test]
+    fn android_user_max_page_size_is_kept_and_not_duplicated() {
+        let bridge = pyo3_bridge(None);
+        let interp = android_interpreter(false);
+        // `RUSTFLAGS` or `[target.<triple>] rustflags`, in the forms users write.
+        for user_rustflags in [
+            &["-C", "link-arg=-Wl,-z,max-page-size=16384"][..],
+            &["-Clink-arg=-Wl,-z,max-page-size=16384"],
+            &["-C", "link-arg=-z", "-C", "link-arg=max-page-size=16384"],
+            &["-C", "link-args=-Wl,-z,max-page-size=65536"],
+        ] {
+            let (args, flags) = linker_args_with_user_flags(
+                "aarch64-linux-android",
+                &bridge,
+                &interp,
+                user_rustflags,
+                &[],
+            );
+            assert!(args.is_empty(), "{user_rustflags:?}: {args:?}");
+            assert_eq!(flags, user_rustflags);
+        }
+        // `maturin build -- -C link-arg=...`
+        let user_args = ["-C", "link-arg=-Wl,-z,max-page-size=65536"];
+        let (args, flags) =
+            linker_args_with_user_flags("aarch64-linux-android", &bridge, &interp, &[], &user_args);
+        assert_eq!(args, user_args);
         assert!(flags.is_empty(), "{flags:?}");
     }
 

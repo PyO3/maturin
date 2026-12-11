@@ -2,7 +2,7 @@
 use super::ensure_target_maturin_dir;
 use super::pyo3_env::{should_generate_pyo3_config, user_pyo3_config_file};
 use crate::python_interpreter::InterpreterKind;
-use crate::target::RUST_1_93_0;
+use crate::target::{Arch, RUST_1_93_0};
 use crate::{BridgeModel, PythonInterpreter, Target};
 use anyhow::{Context, Result, bail};
 #[cfg(feature = "zig")]
@@ -79,6 +79,7 @@ pub(super) fn configure_platform_linker_args(
                 user_pyo3_config_file(),
             );
         }
+        configure_android_page_size_linker_args(cargo_rustc, rustflags, target);
     } else if target.is_emscripten() {
         configure_emscripten_args(cargo_rustc, rustflags, target);
     }
@@ -261,6 +262,45 @@ pub(super) fn configure_android_pyo3_linker_args(
         android_args
     );
     cargo_rustc.args.extend(android_args);
+}
+
+/// Link 64-bit Android extension modules and binaries with 16 KB page alignment.
+///
+/// Android 15+ supports 16 KB page size devices, where the dynamic linker
+/// refuses ELF files whose `PT_LOAD` segments are aligned to less than the page
+/// size. The NDK r28+ clang driver passes `-z max-page-size=16384` for
+/// `aarch64` and `x86_64` by default, but NDK r27 and older do not, and rustc
+/// adds no such flag, so the output ends up 4 KB aligned. The flag is harmless
+/// with newer NDKs and on 4 KB page size devices.
+///
+/// Skipped when the user already sets `max-page-size` in rustflags or in the
+/// `cargo rustc` args, so their choice is neither overridden nor duplicated.
+/// See https://developer.android.com/guide/practices/page-sizes
+fn configure_android_page_size_linker_args(
+    cargo_rustc: &mut cargo_options::Rustc,
+    rustflags: &cargo_config2::Flags,
+    target: &Target,
+) {
+    if !matches!(target.target_arch(), Arch::Aarch64 | Arch::X86_64) {
+        return;
+    }
+    let user_set = rustflags
+        .flags
+        .iter()
+        .chain(&cargo_rustc.args)
+        .any(|f| f.contains("max-page-size"));
+    if user_set {
+        return;
+    }
+    let page_size_args = [
+        "-C".to_string(),
+        "link-arg=-Wl,-z,max-page-size=16384".to_string(),
+    ];
+    debug!(
+        "Setting Android 16 KB page size linker args: {:?}",
+        page_size_args
+    );
+    cargo_rustc.args.extend(page_size_args);
 }
 
 /// Configure Emscripten-specific linker arguments and rustflags.

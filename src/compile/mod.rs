@@ -110,7 +110,8 @@ fn cargo_build_command(
 
     let target = &context.project.target;
 
-    let user_specified_target = if target.user_specified {
+    let explicit_target = target.user_specified || pgo_phase.is_some();
+    let explicit_target_triple = if explicit_target {
         Some(target.target_triple().to_string())
     } else {
         None
@@ -141,7 +142,7 @@ fn cargo_build_command(
         }
     }
 
-    let mut cargo_rustc = cargo_options.into_rustc_options(user_specified_target);
+    let mut cargo_rustc = cargo_options.into_rustc_options(explicit_target_triple);
     cargo_rustc.message_format = vec!["json-render-diagnostics".to_string()];
 
     // Add `--crate-type cdylib` if available
@@ -217,7 +218,8 @@ fn cargo_build_command(
 
     configure_debuginfo_flags(&mut rustflags, target, context.artifact.include_debuginfo)?;
 
-    let mut build_command = create_build_command(context, cargo_rustc, target_triple)?;
+    let mut build_command =
+        create_build_command(context, cargo_rustc, target_triple, explicit_target)?;
     // Prevent PEP 517 IPC variables from leaking into build scripts or nested builds.
     build_command
         .env_remove("MATURIN_PEP517_METADATA_DIR")
@@ -244,6 +246,7 @@ fn create_build_command(
     context: &BuildContext,
     cargo_rustc: cargo_options::Rustc,
     target_triple: &str,
+    explicit_target: bool,
 ) -> Result<Command> {
     let target = &context.project.target;
 
@@ -278,7 +281,7 @@ fn create_build_command(
                 build.build_command()?
             } else {
                 let mut cargo_rustc = cargo_rustc;
-                if target.user_specified {
+                if explicit_target {
                     cargo_rustc.target = vec![target_triple.to_string()];
                 }
                 cargo_rustc.command()
@@ -287,7 +290,7 @@ fn create_build_command(
         #[cfg(not(feature = "xwin"))]
         {
             let mut cargo_rustc = cargo_rustc;
-            if target.user_specified {
+            if explicit_target {
                 cargo_rustc.target = vec![target_triple.to_string()];
             }
             cargo_rustc.command()
@@ -298,7 +301,7 @@ fn create_build_command(
             let mut build = cargo_zigbuild::Rustc::from(cargo_rustc);
             if !context.platform.zig {
                 build.disable_zig_linker = true;
-                if target.user_specified {
+                if explicit_target {
                     build.cargo.target = vec![target_triple.to_string()];
                 }
             } else {
@@ -330,7 +333,7 @@ fn create_build_command(
         #[cfg(not(feature = "zig"))]
         {
             let mut cargo_rustc = cargo_rustc;
-            if target.user_specified {
+            if explicit_target {
                 cargo_rustc.target = vec![target_triple.to_string()];
             }
             cargo_rustc.command()
@@ -956,5 +959,71 @@ mod tests {
             "PyInit__core",
             "PyModExport__core"
         ));
+    }
+
+    #[test]
+    fn cargo_build_command_passes_explicit_target_for_pgo_phases() {
+        let manifest_path = crate::test_utils::test_crate_path("hello-world").join("Cargo.toml");
+        let mut context = crate::BuildOptions {
+            cargo: crate::CargoOptions {
+                manifest_path: Some(manifest_path),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .into_build_context()
+        .build()
+        .unwrap();
+        context.project.target = Target::from_target_triple(None).unwrap();
+        context.project.universal2 = false;
+        #[cfg(feature = "zig")]
+        {
+            context.platform.zig = false;
+        }
+        assert!(!context.project.target.user_specified);
+
+        let host_triple = context.project.target.target_triple().to_string();
+        let cargo_target = context.project.compile_targets[0].clone();
+
+        let default_cmd = super::cargo_build_command(&context, None, &cargo_target, None).unwrap();
+        let default_args: Vec<_> = default_cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !default_args
+                .iter()
+                .any(|arg| arg == "--target" || arg.starts_with("--target=")),
+            "expected no --target without PGO, got {default_args:?}"
+        );
+
+        let generate_phase = super::PgoPhase::Generate(PathBuf::from("/tmp/maturin-pgo"));
+        let generate_cmd =
+            super::cargo_build_command(&context, None, &cargo_target, Some(&generate_phase))
+                .unwrap();
+        let generate_args: Vec<_> = generate_cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            generate_args
+                .windows(2)
+                .any(|pair| pair == ["--target", host_triple.as_str()]),
+            "expected `--target {host_triple}` during PGO generate phase, got {generate_args:?}"
+        );
+
+        let use_phase = super::PgoPhase::Use(PathBuf::from("/tmp/maturin-pgo/merged.profdata"));
+        let use_cmd =
+            super::cargo_build_command(&context, None, &cargo_target, Some(&use_phase)).unwrap();
+        let use_args: Vec<_> = use_cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            use_args
+                .windows(2)
+                .any(|pair| pair == ["--target", host_triple.as_str()]),
+            "expected `--target {host_triple}` during PGO use phase, got {use_args:?}"
+        );
     }
 }

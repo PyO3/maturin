@@ -22,8 +22,7 @@ pub enum PgoPhase {
 /// Build orchestration (the three-phase PGO loop) lives in the build orchestrator;
 /// this struct is only responsible for the profiling toolchain mechanics.
 pub struct PgoContext {
-    /// Temporary directory for .profraw files
-    profdata_dir: TempDir,
+    profdata_dir: PathBuf,
     /// Path to the merged .profdata file
     merged_profdata: PathBuf,
     /// The instrumentation command to run
@@ -31,21 +30,25 @@ pub struct PgoContext {
 }
 
 impl PgoContext {
-    /// Create a new PGO context with a temporary directory for profile data
-    pub(crate) fn new(pgo_command: String) -> Result<Self> {
-        let profdata_dir =
-            TempDir::new().context("Failed to create temporary directory for PGO profdata")?;
-        let merged_profdata = profdata_dir.path().join("merged.profdata");
-        Ok(Self {
+    pub(crate) fn new(profdata_dir: PathBuf, pgo_command: String) -> Result<Self> {
+        fs::create_dir_all(&profdata_dir).context("Failed to create PGO profdata directory")?;
+        let merged_profdata = profdata_dir.join("merged.profdata");
+        let ctx = Self {
             profdata_dir,
             merged_profdata,
             pgo_command,
-        })
+        };
+        ctx.clear_profraw_files()?;
+        if ctx.merged_profdata.is_file() {
+            fs::remove_file(&ctx.merged_profdata)
+                .context("Failed to remove stale merged profdata file")?;
+        }
+        Ok(ctx)
     }
 
     /// Returns the path to the profdata directory
     pub(crate) fn profdata_dir_path(&self) -> &Path {
-        self.profdata_dir.path()
+        &self.profdata_dir
     }
 
     /// Returns the path to the merged profdata file
@@ -291,7 +294,6 @@ impl PgoContext {
         crate::ui::status!("🏃 Running instrumentation command: {}", self.pgo_command);
         let profraw_pattern = self
             .profdata_dir
-            .path()
             .join("%m_%p.profraw")
             .to_string_lossy()
             .to_string();
@@ -344,7 +346,7 @@ impl PgoContext {
     fn collect_profraw_files(&self) -> Result<Vec<PathBuf>> {
         let mut profraws = Vec::new();
         for entry in
-            fs::read_dir(self.profdata_dir.path()).context("Failed to read profdata directory")?
+            fs::read_dir(&self.profdata_dir).context("Failed to read profdata directory")?
         {
             let entry = entry.context("Failed to read entry in profdata directory")?;
             let path = entry.path();
@@ -381,7 +383,7 @@ impl PgoContext {
             debug!(
                 "Removed {} build-time .profraw file(s) from {} before instrumentation",
                 profraws.len(),
-                self.profdata_dir.path().display()
+                self.profdata_dir.display()
             );
         }
         Ok(profraws.len())
@@ -469,14 +471,16 @@ mod tests {
 
     #[test]
     fn test_clear_profraw_files_empty_dir() {
-        let pgo_ctx = PgoContext::new("true".to_string()).unwrap();
+        let tmp = TempDir::new().unwrap();
+        let pgo_ctx = PgoContext::new(tmp.path().to_path_buf(), "true".to_string()).unwrap();
         assert_eq!(pgo_ctx.clear_profraw_files().unwrap(), 0);
         assert!(pgo_ctx.collect_profraw_files().unwrap().is_empty());
     }
 
     #[test]
     fn test_clear_profraw_files_removes_only_top_level_profraw_files() {
-        let pgo_ctx = PgoContext::new("true".to_string()).unwrap();
+        let tmp = TempDir::new().unwrap();
+        let pgo_ctx = PgoContext::new(tmp.path().to_path_buf(), "true".to_string()).unwrap();
         let dir = pgo_ctx.profdata_dir_path();
 
         let build_1 = dir.join("default_1_100.profraw");
@@ -504,7 +508,8 @@ mod tests {
 
     #[test]
     fn test_run_pgo_command_clears_build_time_profraws_before_training() {
-        let mut pgo_ctx = PgoContext::new(String::new()).unwrap();
+        let tmp = TempDir::new().unwrap();
+        let mut pgo_ctx = PgoContext::new(tmp.path().to_path_buf(), String::new()).unwrap();
         let dir = pgo_ctx.profdata_dir_path().to_path_buf();
 
         let stale_1 = dir.join("default_1_100.profraw");
@@ -538,5 +543,36 @@ mod tests {
         assert!(!stale_2.exists());
         assert!(non_profraw.exists());
         assert_eq!(pgo_ctx.collect_profraw_files().unwrap(), vec![training]);
+    }
+
+    #[test]
+    fn test_new_creates_dir_clears_stale_profiles_and_preserves_path() {
+        let root = TempDir::new().unwrap();
+        let profdata_dir = root.path().join("maturin").join("pgo");
+        assert!(!profdata_dir.exists());
+
+        let first = PgoContext::new(profdata_dir.clone(), "true".to_string()).unwrap();
+        assert!(profdata_dir.is_dir());
+        assert_eq!(first.profdata_dir_path(), profdata_dir.as_path());
+        assert_eq!(
+            first.merged_profdata_path(),
+            profdata_dir.join("merged.profdata").as_path()
+        );
+
+        let stale_profraw = profdata_dir.join("stale_1.profraw");
+        let stale_merged = first.merged_profdata_path().to_path_buf();
+        let unrelated = profdata_dir.join("keep.txt");
+        fs::write(&stale_profraw, b"old-profraw").unwrap();
+        fs::write(&stale_merged, b"old-merged").unwrap();
+        fs::write(&unrelated, b"keep").unwrap();
+
+        drop(first);
+        assert!(profdata_dir.is_dir());
+
+        let second = PgoContext::new(profdata_dir.clone(), "true".to_string()).unwrap();
+        assert_eq!(second.profdata_dir_path(), profdata_dir.as_path());
+        assert!(!stale_profraw.exists());
+        assert!(!stale_merged.exists());
+        assert!(unrelated.exists());
     }
 }

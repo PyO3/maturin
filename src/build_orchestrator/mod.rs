@@ -113,7 +113,10 @@ impl<'a> BuildOrchestrator<'a> {
         BuildInstrumented: for<'ctx> FnOnce(&BuildOrchestrator<'ctx>) -> Result<PathBuf>,
         BuildOptimized: for<'ctx> FnOnce(&BuildOrchestrator<'ctx>) -> Result<T>,
     {
-        let pgo_ctx = PgoContext::new(pgo_command)?;
+        let pgo_ctx = PgoContext::new(
+            self.context.project.target_dir.join("maturin").join("pgo"),
+            pgo_command,
+        )?;
 
         ui::status!("📊 Phase 1/3: Building instrumented wheel...");
         let mut instrumented_ctx = self.clone_context_without_pgo();

@@ -63,14 +63,20 @@ jobs:
             python-version: pypy3.11
           - os: windows-11-arm
             python-version: pypy3.11
+          - os: macos-15-intel
+            python-version: "3.15-dev"
+          - os: macos-15-intel
+            python-version: "3.15t-dev"
+          - os: macos-15-intel
+            python-version: pypy3.11
     runs-on: ${{ matrix.os }}
     env:
       RUST_BACKTRACE: "1"
-      PIP_NO_CACHE_DIR: "1"
       SCCACHE_GHA_ENABLED: "true"
       # sccache expands Rust response files past Windows' command-line limit.
       # https://github.com/mozilla/sccache/issues/2397
       RUSTC_WRAPPER: ${{ !startsWith(matrix.os, 'windows') && 'sccache' || '' }}
+      MATURIN_TEST_SKIP_MULTI_PYTHON: ${{ !(matrix.python-version == '3.10' || (matrix.os == 'macos-latest' && matrix.python-version == '3.15-dev') || (matrix.os == 'windows-11-arm' && matrix.python-version == '3.15-dev')) && '1' || '' }}
     steps:
       - name: Enable long paths
         if: startsWith(matrix.os, 'windows')
@@ -96,7 +102,7 @@ jobs:
       # enough. micromamba installs in seconds where miniconda took up to two
       # minutes; the test harness falls back to micromamba when conda is absent.
       - uses: mamba-org/setup-micromamba@add3a49764cedee8ee24e82dfde87f5bc2914462 # v2
-        if: ${{ matrix.os != 'windows-11-arm' && !contains(matrix.python-version, '-dev') }}
+        if: ${{ (matrix.os != 'windows-11-arm' && matrix.python-version == '3.10') || (matrix.os == 'macos-latest' && matrix.python-version == 'pypy3.11') }}
       - id: setup-python
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6
         with:
@@ -236,6 +242,10 @@ jobs:
           name: maturin-build
           path: bin
       - run: chmod +x bin/maturin
+      - uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5
+        with:
+          path: ~/.cache/cargo-xwin
+          key: cargo-xwin-crt-v1
       - name: test cross compiling windows wheel
         run: |
           set -ex
@@ -253,6 +263,7 @@ jobs:
 
   test-emscripten:
     name: Test Emscripten (Pyodide ${{ matrix.pyodide-version }})
+    needs: build-maturin
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -279,6 +290,11 @@ jobs:
       NODE_VERSION: 18
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: maturin-build
+          path: bin
+      - run: chmod +x bin/maturin
       - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6
         id: setup-python
         with:
@@ -301,10 +317,9 @@ jobs:
         with:
           version: ${{ env.EMSCRIPTEN_VERSION }}
           actions-cache-folder: emsdk-cache
-      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6
-        with:
-          node-version: ${{ env.NODE_VERSION }}
       - name: Run tests
+        env:
+          MATURIN_BIN: ${{ github.workspace }}/bin/maturin
         run: nox -s test-emscripten
 
   test-alpine:

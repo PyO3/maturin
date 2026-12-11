@@ -175,6 +175,13 @@ def test_emscripten(session: nox.Session):
     tests_dir = Path("./tests").resolve()
     expected_tag = os.getenv("EXPECTED_PLATFORM_TAG")
 
+    env_bin = os.getenv("MATURIN_BIN")
+    if env_bin:
+        maturin_bin = Path(env_bin).resolve()
+    else:
+        session.run("cargo", "build", external=True)
+        maturin_bin = tests_dir.parent / "target" / "debug" / "maturin"
+
     test_crates = [
         "test-crates/pyo3-pure",
         "test-crates/pyo3-mixed",
@@ -182,9 +189,8 @@ def test_emscripten(session: nox.Session):
     for crate in test_crates:
         crate = Path(crate).resolve()
         ver = sys.version_info
-        session.run("cargo", "build", external=True)
         session.run(
-            tests_dir.parent / "target" / "debug" / "maturin",
+            maturin_bin,
             "build",
             "-m",
             str(crate / "Cargo.toml"),

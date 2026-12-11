@@ -273,8 +273,14 @@ pub(super) fn configure_android_pyo3_linker_args(
 /// adds no such flag, so the output ends up 4 KB aligned. The flag is harmless
 /// with newer NDKs and on 4 KB page size devices.
 ///
+/// The flag is passed as `-z max-page-size=16384` rather than `-Wl,...`
+/// because both cc-style linker drivers and a linker invoked directly, such as
+/// `ld.lld`, accept the `-z` form.
+///
 /// Skipped when the user already sets `max-page-size` in rustflags or in the
 /// `cargo rustc` args, so their choice is neither overridden nor duplicated.
+/// A value set through `cargo --config` or inside a linker wrapper script is
+/// not seen, so the linker then also receives this flag.
 /// See https://developer.android.com/guide/practices/page-sizes
 fn configure_android_page_size_linker_args(
     cargo_rustc: &mut cargo_options::Rustc,
@@ -294,7 +300,9 @@ fn configure_android_page_size_linker_args(
     }
     let page_size_args = [
         "-C".to_string(),
-        "link-arg=-Wl,-z,max-page-size=16384".to_string(),
+        "link-arg=-z".to_string(),
+        "-C".to_string(),
+        "link-arg=max-page-size=16384".to_string(),
     ];
     debug!(
         "Setting Android 16 KB page size linker args: {:?}",

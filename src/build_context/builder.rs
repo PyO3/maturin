@@ -1,27 +1,39 @@
-use crate::auditwheel::{AuditWheelMode, CompatibilityTag, PlatformTag};
 use crate::bridge::{
     CrateDependencies, StableAbiVersion, find_bridge_with_deps, has_windows_import_lib_support,
     upgrade_bridge_stable_abi,
 };
 use crate::build_options::{BuildOptions, TargetTriple};
-use crate::compile::filter_cargo_targets;
 use crate::metadata::Metadata24;
 use crate::project_layout::ProjectResolver;
-use crate::pyproject_toml::{FeatureSpec, SbomConfig};
-use crate::python_interpreter::{InterpreterResolver, PythonInterpreter};
-use crate::target::{
-    detect_arch_from_python, detect_target_from_cross_python, is_arch_supported_by_pypi,
+use crate::pyproject_toml::{CargoTarget, FeatureSpec, SbomConfig};
+use crate::python_interpreter::{
+    InterpreterResolver, PythonInterpreter, detect_arch_from_python,
+    detect_target_from_cross_python,
 };
+use crate::target::{AuditWheelMode, CompatibilityTag, PlatformTag, is_arch_supported_by_pypi};
 use crate::{
-    ArtifactContext, BridgeModel, BuildContext, ProjectContext, PyProjectToml, PythonContext,
-    Target,
+    ArtifactContext, BridgeModel, BuildContext, PlatformContext, ProjectContext, PyProjectToml,
+    PythonContext, Target,
 };
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
+use cargo_metadata::CrateType;
 use std::collections::HashSet;
 use std::env;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tracing::{debug, instrument};
+
+impl BuildOptions {
+    /// Start building a [`BuildContext`] from these options.
+    ///
+    /// Returns a [`BuildContextBuilder`] with fluent setters for build-mode
+    /// flags (`strip`, `editable`, `sdist_only`, `pyproject_toml_path`, `pgo`,
+    /// `pre_existing_metadata_dir`, `default_profile`)
+    /// before calling [`.build()`](BuildContextBuilder::build).
+    pub fn into_build_context(self) -> BuildContextBuilder {
+        BuildContextBuilder::new(self)
+    }
+}
 
 /// Builder for constructing a [`BuildContext`] from [`BuildOptions`].
 ///
@@ -37,6 +49,7 @@ pub struct BuildContextBuilder {
     pyproject_toml_path: Option<PathBuf>,
     pgo: bool,
     pre_existing_metadata_dir: Option<PathBuf>,
+    default_profile: Option<String>,
 }
 
 impl BuildContextBuilder {
@@ -50,19 +63,23 @@ impl BuildContextBuilder {
             pyproject_toml_path: None,
             pgo: false,
             pre_existing_metadata_dir: None,
+            default_profile: None,
         }
     }
 
+    /// Override whether compiled artifacts should be stripped.
     pub fn strip(mut self, strip: Option<bool>) -> Self {
         self.strip = strip;
         self
     }
 
+    /// Build an editable wheel instead of a standard wheel.
     pub fn editable(mut self, editable: bool) -> Self {
         self.editable = editable;
         self
     }
 
+    /// Skip Python interpreter discovery when only building an sdist.
     pub fn sdist_only(mut self, sdist_only: bool) -> Self {
         self.sdist_only = sdist_only;
         self
@@ -75,11 +92,13 @@ impl BuildContextBuilder {
         self
     }
 
+    /// Use an explicit `pyproject.toml` path instead of discovering one relative to `Cargo.toml`.
     pub fn pyproject_toml_path(mut self, path: Option<PathBuf>) -> Self {
         self.pyproject_toml_path = path;
         self
     }
 
+    /// Enable Profile-Guided Optimization (PGO) using `tool.maturin.pgo-command`.
     pub fn pgo(mut self, pgo: bool) -> Self {
         self.pgo = pgo;
         self
@@ -91,6 +110,13 @@ impl BuildContextBuilder {
         self
     }
 
+    /// Fallback Cargo profile to use when neither CLI flags nor `pyproject.toml` specify one.
+    pub fn default_profile(mut self, profile: impl Into<String>) -> Self {
+        self.default_profile = Some(profile.into());
+        self
+    }
+
+    /// Resolve project layout, cargo metadata, target, interpreters, and build flags into a [`BuildContext`].
     #[instrument(skip_all)]
     pub fn build(self) -> Result<BuildContext> {
         let Self {
@@ -102,6 +128,7 @@ impl BuildContextBuilder {
             pyproject_toml_path: explicit_pyproject_path,
             pgo,
             pre_existing_metadata_dir,
+            default_profile,
         } = self;
         build_options.compression.validate()?;
         let ProjectResolver {
@@ -178,6 +205,7 @@ impl BuildContextBuilder {
             &metadata24,
             &cargo_metadata,
             &crate_deps,
+            pyproject_for_stable_abi,
         )?;
 
         // Select the stable ABI after interpreter resolution. This allows
@@ -271,11 +299,15 @@ impl BuildContextBuilder {
             Vec::new()
         };
 
-        if pgo && cargo_options.profile.is_none() {
-            // PGO-optimizing a debug build makes no sense, so `--pgo` defaults
-            // to the release profile unless another profile was requested via
-            // CLI (`--profile`/`--release`) or `[tool.maturin] profile`.
-            cargo_options.profile = Some("release".to_string());
+        if cargo_options.profile.is_none() {
+            if let Some(default_profile) = default_profile {
+                cargo_options.profile = Some(default_profile);
+            } else if pgo {
+                // PGO-optimizing a debug build makes no sense, so `--pgo` defaults
+                // to the release profile unless another profile was requested via
+                // CLI (`--profile`/`--release`) or `[tool.maturin] profile`.
+                cargo_options.profile = Some("release".to_string());
+            }
         }
 
         let pgo_command = if pgo {
@@ -319,24 +351,26 @@ impl BuildContextBuilder {
                 sbom,
                 include_import_lib,
                 include_debuginfo,
-                pgo_phase: None,
                 pgo_command,
                 generate_stubs: build_options.generate_stubs,
                 pre_existing_metadata_dir,
             },
-            python: PythonContext {
+            platform: PlatformContext {
                 auditwheel,
                 #[cfg(feature = "zig")]
                 zig: build_options.platform.zig,
                 platform_tag: platform_tags,
+                pypi_validation,
+            },
+            python: PythonContext {
                 interpreter,
                 host_python,
-                pypi_validation,
             },
         })
     }
 
     /// Resolve Python interpreters for the build.
+    #[allow(clippy::too_many_arguments)]
     fn resolve_interpreters(
         build_options: &BuildOptions,
         sdist_only: bool,
@@ -345,6 +379,7 @@ impl BuildContextBuilder {
         metadata24: &Metadata24,
         cargo_metadata: &cargo_metadata::Metadata,
         crate_deps: &CrateDependencies,
+        pyproject_for_stable_abi: Option<&PyProjectToml>,
     ) -> Result<(Vec<PythonInterpreter>, Option<PathBuf>)> {
         let has_import_lib_support = has_windows_import_lib_support(cargo_metadata, crate_deps)?;
         if sdist_only {
@@ -361,7 +396,14 @@ impl BuildContextBuilder {
             build_options.python.find_interpreter,
             has_import_lib_support,
         );
-        resolver.resolve()
+        resolver.resolve_with_bridge_upgrade(|interpreters| {
+            upgrade_bridge_stable_abi(
+                bridge.clone(),
+                crate_deps,
+                pyproject_for_stable_abi,
+                interpreters,
+            )
+        })
     }
 
     /// Resolve strip, debuginfo, and auditwheel mode from CLI + pyproject.toml.
@@ -585,6 +627,84 @@ fn resolve_platform_tags(
         platform_tags,
         pypi_validation,
     })
+}
+
+/// Filter cargo targets based on bridge model and optional `[tool.maturin] targets` configuration.
+fn filter_cargo_targets(
+    cargo_metadata: &cargo_metadata::Metadata,
+    bridge: &BridgeModel,
+    config_targets: Option<&[CargoTarget]>,
+) -> Result<Vec<cargo_metadata::Target>> {
+    let root_pkg = cargo_metadata
+        .root_package()
+        .ok_or_else(|| anyhow!("No root package found in cargo metadata"))?;
+    let resolved_features: Vec<String> = cargo_metadata
+        .resolve
+        .as_ref()
+        .and_then(|resolve| resolve.nodes.iter().find(|&node| node.id == root_pkg.id))
+        .map(|node| node.features.iter().map(|f| f.to_string()).collect())
+        .unwrap_or_default();
+    let mut targets: Vec<_> = root_pkg
+        .targets
+        .iter()
+        .filter(|&target| match bridge {
+            BridgeModel::Bin(_) => {
+                let is_bin = target.is_bin();
+                if target.required_features.is_empty() {
+                    is_bin
+                } else {
+                    is_bin
+                        && target
+                            .required_features
+                            .iter()
+                            .all(|f| resolved_features.contains(f))
+                }
+            }
+            _ => target.crate_types.contains(&CrateType::CDyLib),
+        })
+        .cloned()
+        .collect();
+    if targets.is_empty() && !bridge.is_bin() {
+        // No `crate-type = ["cdylib"]` in `Cargo.toml`; try compiling a lib target with `--crate-type cdylib`.
+        let lib_target = root_pkg.targets.iter().find(|target| {
+            target
+                .crate_types
+                .iter()
+                .any(|crate_type| crate::artifact::LIB_CRATE_TYPES.contains(crate_type))
+        });
+        if let Some(target) = lib_target {
+            targets.push(target.clone());
+        }
+    }
+
+    if let Some(config_targets) = config_targets {
+        targets.retain(|target| {
+            config_targets.iter().any(|config_target| {
+                let name_eq = config_target.name == target.name;
+                match &config_target.kind {
+                    Some(kind) => name_eq && target.crate_types.contains(&CrateType::from(*kind)),
+                    None => name_eq,
+                }
+            })
+        });
+        if targets.is_empty() {
+            bail!(
+                "No Cargo targets matched by `package.metadata.maturin.targets`, please check your `Cargo.toml`"
+            );
+        } else {
+            let target_names = targets
+                .iter()
+                .map(|target| target.name.as_str())
+                .collect::<Vec<_>>();
+            crate::ui::status!(
+                "🎯 Found {} Cargo targets in `Cargo.toml`: {}",
+                targets.len(),
+                target_names.join(", ")
+            );
+        }
+    }
+
+    Ok(targets)
 }
 
 /// Checks for bridge/platform type edge cases

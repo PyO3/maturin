@@ -1,11 +1,9 @@
-use crate::auditwheel::{AuditWheelMode, CompatibilityTag};
 use crate::bridge::Bindings;
-use crate::build_context::BuildContextBuilder;
 pub use crate::cargo_options::{CargoOptions, TargetTriple};
 use crate::compression::CompressionOptions;
+use crate::target::{AuditWheelMode, CompatibilityTag};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use tracing::instrument;
 
 /// Options for configuring the target Python environment and bindings.
 ///
@@ -128,14 +126,6 @@ pub struct BuildOptions {
     /// Auto generate Python type stubs by introspecting the binary. Requires PyO3 and its "experimental-inspect" feature
     #[arg(long)]
     pub generate_stubs: bool,
-}
-
-impl BuildOptions {
-    /// Tries to fill the missing metadata for a BuildContext by querying cargo and python
-    #[instrument(skip_all)]
-    pub fn into_build_context(self) -> BuildContextBuilder {
-        BuildContextBuilder::new(self)
-    }
 }
 
 #[cfg(test)]
@@ -341,7 +331,7 @@ mod tests {
     #[test]
     fn test_upgrade_bridge_pyo3_combined_abi3_and_abi3t_selects_single_abi() {
         use crate::bridge::upgrade_bridge_stable_abi;
-        use crate::python_interpreter::{InterpreterConfig, InterpreterKind};
+        use crate::python_interpreter::{InterpreterKind, TargetPythonAbi};
 
         let metadata = MetadataCommand::new()
             .manifest_path(test_crate_path("pyo3-abi3-and-abi3t").join("Cargo.toml"))
@@ -351,7 +341,7 @@ mod tests {
         let target = Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
         let cpython = |minor, abiflags| {
             crate::PythonInterpreter::from_config(
-                InterpreterConfig::lookup_one(
+                TargetPythonAbi::lookup_one(
                     &target,
                     InterpreterKind::CPython,
                     (3, minor),
@@ -427,26 +417,26 @@ mod tests {
     #[test]
     fn test_stable_abi_for_interpreter_distinguishes_kinds() {
         use crate::bridge::{PyO3Metadata, PyO3VersionMetadata};
-        use crate::python_interpreter::{InterpreterConfig, InterpreterKind};
+        use crate::python_interpreter::{InterpreterKind, TargetPythonAbi};
         use crate::{PythonInterpreter, Target};
 
         let target = Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
 
         // GIL-enabled CPython 3.15 - supports abi3 and abi3t
         let py315 = PythonInterpreter::from_config(
-            InterpreterConfig::lookup_one(&target, InterpreterKind::CPython, (3, 15), "").unwrap(),
+            TargetPythonAbi::lookup_one(&target, InterpreterKind::CPython, (3, 15), "").unwrap(),
         );
         // Free-threaded CPython 3.15 - supports abi3t and does NOT support abi3
         let py315t = PythonInterpreter::from_config(
-            InterpreterConfig::lookup_one(&target, InterpreterKind::CPython, (3, 15), "t").unwrap(),
+            TargetPythonAbi::lookup_one(&target, InterpreterKind::CPython, (3, 15), "t").unwrap(),
         );
         // Free-threaded CPython 3.14 — does NOT support abi3 or abi3t
         let py314t = PythonInterpreter::from_config(
-            InterpreterConfig::lookup_one(&target, InterpreterKind::CPython, (3, 14), "t").unwrap(),
+            TargetPythonAbi::lookup_one(&target, InterpreterKind::CPython, (3, 14), "t").unwrap(),
         );
         // GIL-enabled CPython 3.14 - supports abi3 and does NOT support abi3t
         let py314 = PythonInterpreter::from_config(
-            InterpreterConfig::lookup_one(&target, InterpreterKind::CPython, (3, 14), "").unwrap(),
+            TargetPythonAbi::lookup_one(&target, InterpreterKind::CPython, (3, 14), "").unwrap(),
         );
 
         let metadata = PyO3Metadata {
@@ -614,7 +604,7 @@ mod tests {
     #[test]
     fn test_find_bridge_conditional_abi3_filtered_by_interpreter() {
         use crate::bridge::upgrade_bridge_stable_abi;
-        use crate::python_interpreter::InterpreterConfig;
+        use crate::python_interpreter::TargetPythonAbi;
 
         // A pyproject.toml with pyo3/abi3-py311 gated on python-version >= 3.11
         let pyproject: crate::PyProjectToml = toml::from_str(
@@ -647,7 +637,7 @@ mod tests {
 
         // With a Python 3.10 interpreter, condition doesn't match → no abi3
         let py310 = crate::PythonInterpreter::from_config(
-            InterpreterConfig::lookup_one(
+            TargetPythonAbi::lookup_one(
                 &target,
                 crate::python_interpreter::InterpreterKind::CPython,
                 (3, 10),
@@ -670,7 +660,7 @@ mod tests {
 
         // With a Python 3.11 interpreter, condition matches → abi3
         let py311 = crate::PythonInterpreter::from_config(
-            InterpreterConfig::lookup_one(
+            TargetPythonAbi::lookup_one(
                 &target,
                 crate::python_interpreter::InterpreterKind::CPython,
                 (3, 11),
@@ -709,7 +699,7 @@ mod tests {
         let interpreter = vec![PathBuf::from("nonexistent-python-xyz")];
 
         let resolver = InterpreterResolver::new(&target, &bridge, None, &interpreter, false, false);
-        let result = resolver.resolve();
+        let result = resolver.resolve_with_bridge_upgrade(|_| Ok(bridge.clone()));
         let err_msg = result.unwrap_err().to_string();
         assert_snapshot!(err_msg, @"Failed to find a python interpreter from `nonexistent-python-xyz`");
     }

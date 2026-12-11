@@ -373,7 +373,7 @@ pub fn test_integration(case: &IntegrationCase<'_>) -> Result<()> {
             &venv_name,
             TestEnvKind::Venv,
             &[],
-            Some(python_interpreter.executable.clone()),
+            python_interpreter.executable().map(Path::to_path_buf),
         )?;
 
         install_and_check_wheel(package, filename, &venv_dir, &python)?;
@@ -525,9 +525,10 @@ pub fn test_integration_conda(
 
     let mut conda_wheels: Vec<(PathBuf, PathBuf)> = vec![];
     for (wheel, python_interpreter) in wheels.iter().zip(build_context.python.interpreter) {
-        let executable = python_interpreter.executable;
-        if executable.to_string_lossy().contains(case_id) {
-            conda_wheels.push((wheel.path.clone(), executable))
+        if let Some(executable) = python_interpreter.executable()
+            && executable.to_string_lossy().contains(case_id)
+        {
+            conda_wheels.push((wheel.path.clone(), executable.to_path_buf()))
         }
     }
 

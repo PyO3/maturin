@@ -12,7 +12,7 @@ use super::musllinux::host_musl_version;
 use super::policy::{MANYLINUX_POLICIES, MUSLLINUX_POLICIES, Policy};
 use super::repair::{AuditResult, AuditedArtifact, GraftedLib, PatchKind, WheelRepairer};
 use super::{PlatformTag, patchelf};
-use crate::compile::BuildArtifact;
+use crate::artifact::BuildArtifact;
 use crate::target::{Arch, Target};
 use anyhow::{Context, Result, bail};
 use fs_err::File;
@@ -502,7 +502,7 @@ impl WheelRepairer for ElfRepairer {
             ld_paths,
             self.allow_linking_libpython,
         )?;
-        Ok(AuditResult::new(policy, external_libs))
+        Ok(AuditResult::with_policy(policy, external_libs))
     }
 
     fn patch_required(&self, audited: &[AuditedArtifact], kind: &PatchKind<'_>) -> Vec<bool> {

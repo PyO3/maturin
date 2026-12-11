@@ -1,35 +1,6 @@
 use crate::target::Target;
 use anyhow::{Context, Result, bail};
-use serde::{Deserialize, Serialize};
-use std::fmt;
 use std::path::{Path, PathBuf};
-
-/// Auditwheel mode
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-#[serde(rename_all = "lowercase")]
-pub enum AuditWheelMode {
-    /// Audit and repair wheel for manylinux compliance
-    #[default]
-    Repair,
-    /// Check wheel for manylinux compliance, but do not repair
-    Check,
-    /// Audit wheel and warn about external libraries, but do not fail or repair
-    Warn,
-    /// Don't check for manylinux compliance
-    Skip,
-}
-
-impl fmt::Display for AuditWheelMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            AuditWheelMode::Repair => write!(f, "repair"),
-            AuditWheelMode::Check => write!(f, "check"),
-            AuditWheelMode::Warn => write!(f, "warn"),
-            AuditWheelMode::Skip => write!(f, "skip"),
-        }
-    }
-}
 
 /// Get sysroot path from target C compiler
 ///

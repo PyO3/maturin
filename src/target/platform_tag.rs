@@ -7,10 +7,8 @@
 //! It also contains the deployment-target / version helpers for macOS, iOS,
 //! Emscripten, and Android that feed into the tag generation.
 
-use crate::PyProjectToml;
-use crate::auditwheel::PlatformTag;
 use crate::target::legacy_py::ALLOWED_PLATFORMS;
-use crate::target::{Arch, Os, Target};
+use crate::target::{Arch, Os, PlatformTag, Target};
 use anyhow::{Context, Result, anyhow, bail};
 use once_cell::sync::Lazy;
 use platform_info::*;
@@ -19,16 +17,25 @@ use std::collections::BTreeSet;
 use std::env;
 use std::path::Path;
 
+/// Optional macOS deployment target overrides from `[tool.maturin.target.<triple>]`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct MacosDeploymentTargets<'a> {
+    /// Override for `x86_64-apple-darwin`
+    pub x86_64: Option<&'a str>,
+    /// Override for `aarch64-apple-darwin`
+    pub arm64: Option<&'a str>,
+}
+
 /// Returns the platform tags for the given target.
 ///
 /// This is a standalone function so that it can be called without a full
-/// `BuildContext`.  The `BuildContext::get_platform_tag` method delegates
+/// `BuildContext`.  The `ProjectContext::get_platform_tag` method delegates
 /// here.
 pub fn get_platform_tag(
     target: &Target,
     platform_tags: &[PlatformTag],
     universal2: bool,
-    pyproject_toml: Option<&PyProjectToml>,
+    macos_deployment_targets: MacosDeploymentTargets<'_>,
     manifest_path: &Path,
     is_bin: bool,
 ) -> Result<BTreeSet<String>> {
@@ -80,10 +87,7 @@ pub fn get_platform_tag(
             let env_deploy = env::var("MACOSX_DEPLOYMENT_TARGET").ok();
             let ((x86_64_major, x86_64_minor), (arm64_major, arm64_minor)) =
                 macosx_deployment_target(env_deploy.as_deref(), universal2)?;
-            let x86_64_tag = if let Some(deployment_target) = pyproject_toml
-                .and_then(|x| x.target_config("x86_64-apple-darwin"))
-                .and_then(|config| config.macos_deployment_target.as_ref())
-            {
+            let x86_64_tag = if let Some(deployment_target) = macos_deployment_targets.x86_64 {
                 let parsed = parse_apple_deployment_target(
                     deployment_target,
                     "macos-deployment-target is invalid",
@@ -93,10 +97,7 @@ pub fn get_platform_tag(
             } else {
                 format!("{x86_64_major}_{x86_64_minor}")
             };
-            let arm64_tag = if let Some(deployment_target) = pyproject_toml
-                .and_then(|x| x.target_config("aarch64-apple-darwin"))
-                .and_then(|config| config.macos_deployment_target.as_ref())
-            {
+            let arm64_tag = if let Some(deployment_target) = macos_deployment_targets.arm64 {
                 let parsed = parse_apple_deployment_target(
                     deployment_target,
                     "macos-deployment-target is invalid",
@@ -281,7 +282,7 @@ fn python_macosx_target_version(version: (u16, u16)) -> (u16, u16) {
 
 /// Query `rustc` for its default macOS deployment target for the given target triple.
 ///
-/// This is also used by `compile.rs` to set `MACOSX_DEPLOYMENT_TARGET` for
+/// This is also used by `compile::pyo3_env` to set `MACOSX_DEPLOYMENT_TARGET` for
 /// the cargo build, so it has `pub(crate)` visibility.
 pub(crate) fn rustc_macosx_target_version(target: &str) -> (u16, u16) {
     use std::collections::HashMap;
@@ -670,9 +671,9 @@ fn aix_tag_from_lslpp_output(stdout: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Target, aix_tag_from_lslpp_output, emscripten_platform_tag, extract_android_api_level,
-        get_platform_tag, iphoneos_deployment_target, macosx_deployment_target,
-        pep783_emscripten_platform_tag, wasi_platform_tag,
+        MacosDeploymentTargets, Target, aix_tag_from_lslpp_output, emscripten_platform_tag,
+        extract_android_api_level, get_platform_tag, iphoneos_deployment_target,
+        macosx_deployment_target, pep783_emscripten_platform_tag, wasi_platform_tag,
     };
     use pretty_assertions::assert_eq;
     use std::collections::BTreeSet;
@@ -720,13 +721,27 @@ mod tests {
             let target = Target::from_resolved_target_triple(triple).unwrap();
 
             // `bindings = "bin"` ships a wasmtime launcher and stays host-portable.
-            let bin_tag = get_platform_tag(&target, &[], false, None, Path::new("."), true)
-                .unwrap_or_else(|e| panic!("{triple}: {e}"));
+            let bin_tag = get_platform_tag(
+                &target,
+                &[],
+                false,
+                MacosDeploymentTargets::default(),
+                Path::new("."),
+                true,
+            )
+            .unwrap_or_else(|e| panic!("{triple}: {e}"));
             assert_eq!(bin_tag, BTreeSet::from(["any".to_string()]), "{triple}");
 
             // PyO3/cffi/uniffi extension modules need a real WASI tag.
-            let ext_tag = get_platform_tag(&target, &[], false, None, Path::new("."), false)
-                .unwrap_or_else(|e| panic!("{triple}: {e}"));
+            let ext_tag = get_platform_tag(
+                &target,
+                &[],
+                false,
+                MacosDeploymentTargets::default(),
+                Path::new("."),
+                false,
+            )
+            .unwrap_or_else(|e| panic!("{triple}: {e}"));
             assert_eq!(
                 ext_tag,
                 BTreeSet::from(["wasi_0_0_0_wasm32".to_string()]),

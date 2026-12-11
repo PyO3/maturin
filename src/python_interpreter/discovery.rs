@@ -6,8 +6,9 @@
 
 use super::abiflags::fun_with_abiflags;
 use super::{
-    FREE_THREADED_MINIMUM_PYTHON_MINOR, InterpreterConfig, InterpreterKind, MAXIMUM_PYPY_MINOR,
+    FREE_THREADED_MINIMUM_PYTHON_MINOR, InterpreterKind, InterpreterProbe, MAXIMUM_PYPY_MINOR,
     MAXIMUM_PYTHON_MINOR, MINIMUM_PYPY_MINOR, MINIMUM_PYTHON_MINOR, PythonInterpreter,
+    TargetPythonAbi,
 };
 use crate::target::Arch;
 use crate::{BridgeModel, Target};
@@ -101,7 +102,7 @@ impl<'a> WindowsInterpreterFinder<'a> {
                 })
             {
                 // Track the canonical path of accepted interpreters
-                if let Ok(canonical) = interp.executable.canonicalize() {
+                if let Some(Ok(canonical)) = interp.executable().map(Path::canonicalize) {
                     self.seen_executables.insert(canonical);
                 }
                 self.versions_found.insert(key);
@@ -422,7 +423,7 @@ pub(super) fn lookup_target(
     let supports_free_threaded = bridge
         .map(|bridge| bridge.supports_free_threaded())
         .unwrap_or(false);
-    InterpreterConfig::lookup_target(target)
+    TargetPythonAbi::lookup_target(target)
         .into_iter()
         .filter_map(|config| match requires_python {
             Some(requires_python) => {
@@ -680,44 +681,69 @@ fn from_metadata_message(
         Some(message.platform.to_lowercase().replace(['-', '.'], "_"))
     };
 
-    // The pointer width reported by the interpreter describes the host it runs on.
-    // When cross compiling (e.g. a host Python used with cross sysconfigdata for
-    // armv7, or for wasm32-unknown-emscripten), use the target's pointer width
-    // instead, otherwise PyO3 rejects the 32-bit target as mismatching a 64-bit
-    // interpreter.
-    let is_cross = target.cross_compiling() || target.target_triple() != target.host_triple();
-    let pointer_width = message.pointer_width.map(|width| {
-        if is_cross {
-            target.pointer_width()
-        } else {
-            width
-        }
-    });
+    // The pointer width reported by the interpreter describes the machine it runs
+    // on, so it is only meaningful for native builds. There, a mismatch (e.g. a
+    // 32-bit Python with a 64-bit Rust target) can never produce a loadable
+    // extension, so skip the interpreter like the Windows arch check above.
+    // It is not stored: `TargetPythonAbi` users derive it from `Target`.
+    if !target.cross_compiling()
+        && let Some(width) = message.pointer_width
+        && width != target.pointer_width()
+    {
+        crate::ui::status!(
+            "👽 '{}' is a {width}-bit interpreter, while the Rust target '{triple}' is {target_width}-bit. Skipping.",
+            executable.display(),
+            triple = target.target_triple(),
+            target_width = target.pointer_width(),
+        );
+        return Ok(None);
+    }
 
     debug!(
         "Found {} interpreter at {}",
         interpreter,
         executable.display()
     );
+    let host_ext_suffix = message
+        .ext_suffix
+        .context("syconfig didn't define an `EXT_SUFFIX` ಠ_ಠ")?;
+    let (ext_suffix, soabi) = if target.cross_compiling() {
+        if let Some(target_ext_suffix) = TargetPythonAbi::synthesize_target_ext_suffix(
+            target,
+            interpreter,
+            (message.major, message.minor),
+            &abiflags,
+            &host_ext_suffix,
+        ) {
+            let soabi = TargetPythonAbi::soabi_from_ext_suffix(&target_ext_suffix);
+            (target_ext_suffix, soabi)
+        } else {
+            (host_ext_suffix, message.soabi)
+        }
+    } else {
+        (host_ext_suffix, message.soabi)
+    };
+    // Everything below is a target fact. Host-only facts (`executable`,
+    // `platform`) go into the probe; facts that are only sometimes valid for the
+    // target are filtered here, so later consumers can use them as-is.
     Ok(Some(PythonInterpreter {
-        config: InterpreterConfig {
+        abi: TargetPythonAbi {
             major: message.major,
             minor: message.minor,
             interpreter_kind: interpreter,
             abiflags,
-            ext_suffix: message
-                .ext_suffix
-                .context("syconfig didn't define an `EXT_SUFFIX` ಠ_ಠ")?,
-            pointer_width,
+            ext_suffix,
             gil_disabled: message.gil_disabled,
         },
-        executable,
-        platform,
-        runnable: true,
         implementation_name: message.implementation_name,
-        soabi: message.soabi,
-        soabi_platform: message.soabi_platform,
-        lib_dir: message.libdir,
+        soabi,
+        // A host interpreter's `SOABI_PLATFORM` names the host, not the target.
+        soabi_platform: message.soabi_platform.filter(|_| !target.cross_compiling()),
+        lib_dir: target_lib_dir(target, message.libdir),
+        probe: Some(InterpreterProbe {
+            executable,
+            platform,
+        }),
     }))
 }
 
@@ -757,6 +783,87 @@ fn parse_conda_env_paths(stdout: &str) -> Vec<String> {
         }
     }
     paths
+}
+
+/// Returns the probed interpreter's `LIBDIR` if PyO3 should search it for
+/// libpython when building for `target`.
+///
+/// PyO3 always links libpython on iOS, Android, AIX, and Cygwin. On iOS,
+/// cibuildwheel uses a runnable cross-venv whose `LIBDIR` points at the target
+/// `Python.xcframework` even when cross compiling. On Android, AIX, and Cygwin,
+/// an abi3 cross-compile may fall back to a runnable host interpreter whose
+/// `LIBDIR` belongs to the host OS, so only keep it for native builds. Other
+/// targets don't link libpython, so the `LIBDIR` is never needed.
+/// Returns whether `target` links libpython from a probed `LIBDIR` (iOS, or
+/// native Android / AIX / Cygwin builds).
+pub(super) fn target_needs_lib_dir(target: &Target) -> bool {
+    target.is_ios()
+        || (!target.cross_compiling()
+            && (target.is_android() || target.is_aix() || target.is_cygwin()))
+}
+
+fn target_lib_dir(target: &Target, lib_dir: Option<String>) -> Option<String> {
+    lib_dir.filter(|_| target_needs_lib_dir(target))
+}
+
+pub(crate) fn detect_arch_from_python(
+    python: &Path,
+    target: &Target,
+) -> Option<crate::target::TargetTriple> {
+    use crate::target::{Arch, TargetTriple};
+
+    match python_command(python)
+        .arg("-c")
+        .arg("import sysconfig; print(sysconfig.get_platform(), end='')")
+        .output()
+    {
+        Ok(output) if output.status.success() => {
+            let platform = String::from_utf8_lossy(&output.stdout);
+            if platform.contains("macos") {
+                if platform.contains("x86_64") && target.target_arch() != Arch::X86_64 {
+                    return Some(TargetTriple::Regular("x86_64-apple-darwin".to_string()));
+                } else if platform.contains("arm64") && target.target_arch() != Arch::Aarch64 {
+                    return Some(TargetTriple::Regular("aarch64-apple-darwin".to_string()));
+                }
+            } else if platform.contains("win") {
+                // Detect Windows arch mismatches (32-bit win32, x86_64 win-amd64, ARM64 win-arm64)
+                if platform.trim() == "win32" && target.target_arch() != Arch::X86 {
+                    return Some(TargetTriple::Regular("i686-pc-windows-msvc".to_string()));
+                } else if platform.contains("amd64") && target.target_arch() != Arch::X86_64 {
+                    return Some(TargetTriple::Regular("x86_64-pc-windows-msvc".to_string()));
+                } else if platform.contains("arm64") && target.target_arch() != Arch::Aarch64 {
+                    return Some(TargetTriple::Regular("aarch64-pc-windows-msvc".to_string()));
+                }
+            }
+        }
+        _ => crate::ui::warning!("⚠️  Warning: Failed to determine python platform"),
+    }
+    None
+}
+
+pub(crate) fn detect_target_from_cross_python(
+    python: &Path,
+) -> Option<crate::target::TargetTriple> {
+    use crate::target::TargetTriple;
+
+    match python_command(python)
+        .arg("-c")
+        .arg("import sys, sysconfig; print(sysconfig.get_platform(), end='') if getattr(sys, 'cross_compiling', False) else ''")
+        .output()
+    {
+        Ok(output) if output.status.success() => {
+            let platform = String::from_utf8_lossy(&output.stdout);
+            if platform.ends_with("-arm64-iphoneos") {
+                return Some(TargetTriple::Regular("aarch64-apple-ios".to_string()));
+            } else if platform.ends_with("-arm64-iphonesimulator") {
+                return Some(TargetTriple::Regular("aarch64-apple-ios-sim".to_string()));
+            } else if platform.ends_with("-x86_64-iphonesimulator") {
+                return Some(TargetTriple::Regular("x86_64-apple-ios".to_string()));
+            }
+        }
+        _ => crate::ui::warning!("⚠️  Warning: Failed to determine python platform"),
+    }
+    None
 }
 
 #[cfg(test)]
@@ -989,10 +1096,15 @@ mod tests {
 
     #[test]
     fn test_interpreter_from_metadata_windows() {
-        // Test cases for different scenarios
-        let target_x64 = Target::from_resolved_target_triple("x86_64-pc-windows-msvc").unwrap();
-        let target_x86 = Target::from_resolved_target_triple("i686-pc-windows-msvc").unwrap();
-        let target_arm64 = Target::from_resolved_target_triple("aarch64-pc-windows-msvc").unwrap();
+        // Test cases for native Windows interpreter discovery
+        let native_target = |triple| {
+            let mut target = Target::from_resolved_target_triple(triple).unwrap();
+            target.set_cross_compiling(false);
+            target
+        };
+        let target_x64 = native_target("x86_64-pc-windows-msvc");
+        let target_x86 = native_target("i686-pc-windows-msvc");
+        let target_arm64 = native_target("aarch64-pc-windows-msvc");
 
         let bridge = BridgeModel::PyO3(PyO3 {
             crate_name: PyO3Crate::PyO3,
@@ -1056,22 +1168,22 @@ mod tests {
                     .unwrap()
                     .unwrap(),
                 PythonInterpreter {
-                    config: InterpreterConfig {
+                    abi: TargetPythonAbi {
                         major: 3,
                         minor: 10,
                         interpreter_kind: InterpreterKind::CPython,
                         abiflags: "".to_string(),
                         ext_suffix: ".pyd".to_string(),
-                        pointer_width: None,
                         gil_disabled: false,
                     },
-                    executable: PathBuf::from("python3.10"),
-                    platform: Some(platform.replace("-", "_")),
-                    runnable: true,
                     implementation_name: "CPython".to_string(),
                     soabi: None,
                     soabi_platform: None,
                     lib_dir: None,
+                    probe: Some(InterpreterProbe {
+                        executable: PathBuf::from("python3.10"),
+                        platform: Some(platform.replace("-", "_")),
+                    }),
                 }
             );
         }
@@ -1103,22 +1215,22 @@ mod tests {
             .unwrap()
             .unwrap(),
             PythonInterpreter {
-                config: InterpreterConfig {
+                abi: TargetPythonAbi {
                     major: 3,
                     minor: 10,
                     interpreter_kind: InterpreterKind::CPython,
                     abiflags: "".to_string(),
                     ext_suffix: ".pyd".to_string(),
-                    pointer_width: None,
                     gil_disabled: false,
                 },
-                executable: PathBuf::from("python3.10"),
-                platform: Some("unknown_platform".to_string()),
-                runnable: true,
                 implementation_name: "CPython".to_string(),
                 soabi: None,
                 soabi_platform: None,
                 lib_dir: None,
+                probe: Some(InterpreterProbe {
+                    executable: PathBuf::from("python3.10"),
+                    platform: Some("unknown_platform".to_string()),
+                }),
             }
         );
     }
@@ -1221,57 +1333,125 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_discovery_pointer_width_uses_target_when_cross_compiling() {
-        let message = |platform: &str, system: &str| InterpreterMetadataMessage {
+    fn probed_message(system: &str, pointer_width: usize) -> InterpreterMetadataMessage {
+        InterpreterMetadataMessage {
             major: 3,
-            minor: 13,
+            minor: 15,
             interpreter: "cpython".to_string(),
             implementation_name: "cpython".to_string(),
             abiflags: Some(String::new()),
-            ext_suffix: Some(".cpython-313-x86_64-linux-gnu.so".to_string()),
-            platform: platform.to_string(),
-            executable: None,
-            soabi: None,
-            soabi_platform: None,
-            libdir: None,
+            ext_suffix: Some(".cpython-315-x86_64-linux-gnu.so".to_string()),
+            platform: "linux-x86_64".to_string(),
+            executable: Some("/usr/bin/python3.15".to_string()),
+            soabi: Some("cpython-315-x86_64-linux-gnu".to_string()),
+            soabi_platform: Some("x86_64-linux-gnu".to_string()),
+            libdir: Some("/usr/lib".to_string()),
             gil_disabled: false,
             debug: false,
             system: system.to_string(),
-            pointer_width: Some(64),
-        };
+            pointer_width: Some(pointer_width),
+        }
+    }
 
-        // A 64-bit host interpreter used to cross compile for 32-bit targets must
-        // not leak its pointer width into the PyO3 config.
-        for triple in ["armv7-unknown-linux-gnueabihf", "wasm32-unknown-emscripten"] {
+    #[test]
+    fn test_discovery_cross_keeps_only_target_facts() {
+        // A 64-bit host interpreter used to cross compile: it stays runnable,
+        // but nothing it measured about the host may describe the target.
+        for triple in [
+            "armv7-unknown-linux-gnueabihf",
+            "wasm32-unknown-emscripten",
+            "aarch64-linux-android",
+        ] {
             let mut target = Target::from_resolved_target_triple(triple).unwrap();
             target.set_cross_compiling(true);
             let interpreter = from_metadata_message(
-                "python3.13",
+                "python3.15",
                 &target,
                 &BridgeModel::Bin(None),
-                message("linux-x86_64", "linux"),
+                probed_message("linux", 64),
             )
             .unwrap()
             .unwrap();
-            assert_eq!(interpreter.config.pointer_width, Some(32), "{triple}");
+            assert_eq!(
+                interpreter.executable(),
+                Some(Path::new("/usr/bin/python3.15")),
+                "{triple}"
+            );
+            assert_eq!(interpreter.soabi_platform, None, "{triple}");
+            assert_eq!(interpreter.lib_dir, None, "{triple}");
+            let config = interpreter.pyo3_config_file(&target, None, true);
+            assert!(
+                config
+                    .lines()
+                    .any(|line| line == format!("pointer_width={}", target.pointer_width())),
+                "{triple}: {config}"
+            );
         }
+    }
 
-        // Native builds keep the interpreter's own pointer width so PyO3 can
-        // catch a genuine mismatch.
+    #[test]
+    fn test_discovery_native_trusts_probe() {
         let mut target = Target::from_target_triple(None).unwrap();
         target.set_cross_compiling(false);
         let host_system = match std::env::consts::OS {
             "macos" => "darwin",
             os => os,
         };
-        let mut msg = message("linux-x86_64", host_system);
-        msg.pointer_width = Some(32);
-        let interpreter =
-            from_metadata_message("python3.13", &target, &BridgeModel::Bin(None), msg)
-                .unwrap()
-                .unwrap();
-        assert_eq!(interpreter.config.pointer_width, Some(32));
+
+        // A genuine mismatch (e.g. a 32-bit Python for a 64-bit host target)
+        // skips the interpreter instead of failing inside pyo3's build script.
+        let other_width = if target.pointer_width() == 64 { 32 } else { 64 };
+        assert!(
+            from_metadata_message(
+                "python3.15",
+                &target,
+                &BridgeModel::Bin(None),
+                probed_message(host_system, other_width),
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        let interpreter = from_metadata_message(
+            "python3.15",
+            &target,
+            &BridgeModel::Bin(None),
+            probed_message(host_system, target.pointer_width()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            interpreter.soabi_platform.as_deref(),
+            Some("x86_64-linux-gnu")
+        );
+    }
+
+    #[test]
+    fn test_target_lib_dir() {
+        let lib_dir = || Some("/usr/lib".to_string());
+        for (triple, cross_compiling, kept) in [
+            // iOS cross-venvs report the target framework's LIBDIR
+            ("aarch64-apple-ios-sim", true, true),
+            ("aarch64-apple-ios", false, true),
+            // Android, AIX, Cygwin: only a native interpreter's LIBDIR is the target's
+            ("aarch64-linux-android", false, true),
+            ("powerpc64-ibm-aix", false, true),
+            ("x86_64-pc-cygwin", false, true),
+            ("aarch64-linux-android", true, false),
+            ("powerpc64-ibm-aix", true, false),
+            ("x86_64-pc-cygwin", true, false),
+            // Other targets don't link libpython
+            ("x86_64-unknown-linux-gnu", false, false),
+            ("x86_64-pc-windows-msvc", false, false),
+        ] {
+            let mut target = Target::from_resolved_target_triple(triple).unwrap();
+            target.set_cross_compiling(cross_compiling);
+            assert_eq!(
+                target_lib_dir(&target, lib_dir()),
+                if kept { lib_dir() } else { None },
+                "{triple} (cross: {cross_compiling})"
+            );
+        }
     }
 
     #[test]
@@ -1436,5 +1616,154 @@ with-space               C:\\Program Files\\Conda Envs\\py312
             parse_py_list_paths_line("Installed Pythons found by py Launcher:"),
             None
         );
+    }
+
+    #[test]
+    fn test_from_metadata_message_cross_compile_synthesizes_target_ext_suffix() {
+        // Cross-compiling from a macOS host CPython 3.14 to Linux must not copy
+        // host `.cpython-314-darwin.so` / `SOABI` into target ABI fields.
+        let mut linux_target =
+            Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
+        linux_target.set_cross_compiling(true);
+        let cpython_msg = InterpreterMetadataMessage {
+            major: 3,
+            minor: 14,
+            interpreter: "cpython".to_string(),
+            implementation_name: "cpython".to_string(),
+            abiflags: Some(String::new()),
+            ext_suffix: Some(".cpython-314-darwin.so".to_string()),
+            platform: "macosx-14.0-arm64".to_string(),
+            executable: Some("/opt/homebrew/bin/python3.14".to_string()),
+            soabi: Some("cpython-314-darwin".to_string()),
+            soabi_platform: Some("darwin".to_string()),
+            libdir: Some("/opt/homebrew/lib".to_string()),
+            debug: false,
+            gil_disabled: false,
+            system: "darwin".to_string(),
+            pointer_width: Some(64),
+        };
+        let interp = from_metadata_message(
+            "/opt/homebrew/bin/python3.14",
+            &linux_target,
+            &BridgeModel::Bin(None),
+            cpython_msg,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(interp.ext_suffix, ".cpython-314-x86_64-linux-gnu.so");
+        assert_eq!(
+            interp.soabi.as_deref(),
+            Some("cpython-314-x86_64-linux-gnu")
+        );
+        assert_eq!(interp.soabi_platform, None);
+        assert_eq!(interp.lib_dir, None);
+
+        // Cross-compiling CPython 3.13 to Android must produce
+        // `.cpython-313-aarch64-linux-android.so` (using `-linux-`, not `-android-`).
+        let mut android_target =
+            Target::from_resolved_target_triple("aarch64-linux-android").unwrap();
+        android_target.set_cross_compiling(true);
+        let android_msg = InterpreterMetadataMessage {
+            major: 3,
+            minor: 13,
+            interpreter: "cpython".to_string(),
+            implementation_name: "cpython".to_string(),
+            abiflags: Some(String::new()),
+            ext_suffix: Some(".cpython-313-darwin.so".to_string()),
+            platform: "macosx-14.0-arm64".to_string(),
+            executable: Some("/opt/homebrew/bin/python3.13".to_string()),
+            soabi: Some("cpython-313-darwin".to_string()),
+            soabi_platform: Some("darwin".to_string()),
+            libdir: Some("/opt/homebrew/lib".to_string()),
+            debug: false,
+            gil_disabled: false,
+            system: "darwin".to_string(),
+            pointer_width: Some(64),
+        };
+        let android_interp = from_metadata_message(
+            "/opt/homebrew/bin/python3.13",
+            &android_target,
+            &BridgeModel::Bin(None),
+            android_msg,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            android_interp.ext_suffix,
+            ".cpython-313-aarch64-linux-android.so"
+        );
+        assert_eq!(
+            android_interp.soabi.as_deref(),
+            Some("cpython-313-aarch64-linux-android")
+        );
+        assert_eq!(android_interp.soabi_platform, None);
+        assert_eq!(android_interp.lib_dir, None);
+
+        // Cross-compiling with a probed GraalPy preserves its probed GraalVM
+        // release tag (`graalpy241`) rather than substituting the hardcoded table.
+        let mut arm_linux =
+            Target::from_resolved_target_triple("aarch64-unknown-linux-gnu").unwrap();
+        arm_linux.set_cross_compiling(true);
+        let graalpy_msg = InterpreterMetadataMessage {
+            major: 3,
+            minor: 11,
+            interpreter: "graalvm".to_string(),
+            implementation_name: "graalpy".to_string(),
+            abiflags: Some(String::new()),
+            ext_suffix: Some(".graalpy241-311-native-x86_64-darwin.so".to_string()),
+            platform: "macosx-14.0-x86_64".to_string(),
+            executable: Some("/opt/graalpy/bin/graalpy".to_string()),
+            soabi: Some("graalpy241-311-native-x86_64-darwin".to_string()),
+            soabi_platform: None,
+            libdir: None,
+            debug: false,
+            gil_disabled: false,
+            system: "darwin".to_string(),
+            pointer_width: Some(64),
+        };
+        let graal = from_metadata_message(
+            "/opt/graalpy/bin/graalpy",
+            &arm_linux,
+            &BridgeModel::Bin(None),
+            graalpy_msg,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(graal.implementation_name, "graalpy");
+        assert_eq!(graal.ext_suffix, ".graalpy241-311-native-aarch64-linux.so");
+        assert_eq!(
+            graal.soabi.as_deref(),
+            Some("graalpy241-311-native-aarch64-linux")
+        );
+
+        // Unmapped OS (e.g. CFFI on illumos) falls back cleanly without erroring.
+        let mut illumos = Target::from_resolved_target_triple("x86_64-unknown-illumos").unwrap();
+        illumos.set_cross_compiling(true);
+        let cffi_msg = InterpreterMetadataMessage {
+            major: 3,
+            minor: 12,
+            interpreter: "cpython".to_string(),
+            implementation_name: "cpython".to_string(),
+            abiflags: Some(String::new()),
+            ext_suffix: Some(".cpython-312-darwin.so".to_string()),
+            platform: "macosx-14.0-arm64".to_string(),
+            executable: Some("/usr/bin/python3.12".to_string()),
+            soabi: Some("cpython-312-darwin".to_string()),
+            soabi_platform: None,
+            libdir: None,
+            debug: false,
+            gil_disabled: false,
+            system: "darwin".to_string(),
+            pointer_width: Some(64),
+        };
+        let cffi_interp = from_metadata_message(
+            "/usr/bin/python3.12",
+            &illumos,
+            &BridgeModel::Cffi,
+            cffi_msg,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(cffi_interp.ext_suffix, ".cpython-312-darwin.so");
     }
 }

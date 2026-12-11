@@ -19,8 +19,8 @@
 //! - sbom: Generates a CycloneDX software bill of materials for the built wheel.
 //!
 //! - auditwheel: Enables dependency auditing and wheel repair for macOS (install-name/rpath
-//!   rewriting) and Windows (PE import patching and DLL bundling); Linux auditing and
-//!   patchelf-based repair work without it. Includes pure-Rust ad-hoc code signing for macOS
+//!   rewriting); Linux auditing/patchelf repair and Windows PE import patching/DLL bundling
+//!   work without it. Includes pure-Rust ad-hoc code signing for macOS
 //!   wheels when cross-compiling from a non-macOS host (native builds use Apple's codesign).
 //!
 //! - scaffolding: Enables the `maturin new`/`init`/`generate-ci` project scaffolding commands.
@@ -42,38 +42,44 @@
 
 #![deny(missing_docs)]
 
+pub use crate::artifact::{BuildArtifact, ThinArtifact};
 pub use crate::binding_generator::layout_stub_files;
 pub use crate::bridge::{
-    Bindings, BridgeModel, PyO3, PyO3Crate, StableAbi, StableAbiKind, StableAbiVersion,
+    Bindings, BridgeModel, InterpreterAbiInfo, PyO3, PyO3Crate, StableAbi, StableAbiKind,
+    StableAbiVersion,
 };
 pub use crate::build_context::{
-    ArtifactContext, BuildContext, BuiltArtifactTag, BuiltWheel, ProjectContext, PythonContext,
+    ArtifactContext, BuildContext, BuildContextBuilder, BuiltArtifactTag, BuiltWheel,
+    PlatformContext, ProjectContext, PythonContext,
 };
 pub use crate::build_options::{BuildOptions, OutputOptions, PlatformOptions, PythonOptions};
 pub use crate::build_orchestrator::BuildOrchestrator;
 pub use crate::cargo_options::{CargoOptions, TargetTriple};
 pub use crate::cargo_toml::CargoToml;
-pub use crate::compile::{BuildArtifact, CompileResult, ThinArtifact, compile};
+pub use crate::compile::{CompileResult, compile};
 pub use crate::compression::{CompressionMethod, CompressionOptions};
 pub use crate::develop::{DevelopOptions, develop};
 #[cfg(feature = "schemars")]
 pub use crate::generate_json_schema::{GenerateJsonSchemaOptions, Mode, generate_json_schema};
-pub use crate::metadata::{Metadata24, WheelMetadata};
+pub use crate::metadata::Metadata24;
 pub use crate::module_writer::{
     ModuleWriter, PathWriter, SDistWriter, VirtualWriter, WheelWriter, write_dist_info,
     write_dist_info_with_preexisting,
 };
 #[cfg(feature = "scaffolding")]
 pub use crate::new_project::{GenerateProjectOptions, init_project, new_project};
+pub use crate::project_layout::ProjectLayout;
 pub use crate::pyproject_toml::PyProjectToml;
-pub use crate::python_interpreter::PythonInterpreter;
+pub use crate::python_interpreter::{
+    InterpreterKind, InterpreterProbe, PythonInterpreter, TargetPythonAbi,
+};
 pub use crate::source_distribution::{UnpackedSdist, find_path_deps, unpack_sdist};
 #[cfg(feature = "upload")]
 pub use crate::upload::{PublishOpt, Registry, UploadError, upload, upload_ui};
-pub use auditwheel::{CompatibilityTag, PlatformTag};
-pub use target::{Target, WheelTag};
+pub use target::{AuditWheelMode, CompatibilityTag, PlatformTag, Target, WheelTag};
 
 mod archive_source;
+mod artifact;
 mod auditwheel;
 mod binding_generator;
 mod bridge;
@@ -86,11 +92,12 @@ mod cargo_toml;
 #[cfg(feature = "scaffolding")]
 /// Generate CI configuration
 pub mod ci;
+mod ci_config;
 mod compile;
 mod compression;
-mod cross_compile;
 pub(crate) mod develop;
 mod generate_json_schema;
+mod install_backend;
 mod metadata;
 mod module_writer;
 #[cfg(feature = "scaffolding")]

@@ -1,33 +1,9 @@
 use crate::pyproject_toml::{FeatureSpec, ToolMaturin};
+pub use crate::target::TargetTriple;
 use anyhow::Result;
 use cargo_options::heading;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::str::FromStr;
-
-/// A Rust target triple or a virtual target triple.
-#[derive(Debug, Serialize, Deserialize, Clone, Eq, PartialEq)]
-pub enum TargetTriple {
-    /// The virtual `universal2-apple-darwin` target triple, build a fat binary of
-    /// `aarch64-apple-darwin` and `x86_64-apple-darwin`.
-    Universal2,
-    /// Any target triple supported by Rust.
-    ///
-    /// It's not guaranteed that the value exists, it's passed verbatim to Cargo.
-    Regular(String),
-}
-
-impl FromStr for TargetTriple {
-    // TODO: Use the never type once stabilized
-    type Err = String;
-
-    fn from_str(triple: &str) -> std::result::Result<Self, Self::Err> {
-        match triple {
-            "universal2-apple-darwin" => Ok(TargetTriple::Universal2),
-            triple => Ok(TargetTriple::Regular(triple.to_string())),
-        }
-    }
-}
 
 /// Cargo options for the build process
 #[derive(Debug, Default, Serialize, Deserialize, clap::Parser, Clone, Eq, PartialEq)]

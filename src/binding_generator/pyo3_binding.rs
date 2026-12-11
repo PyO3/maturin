@@ -85,7 +85,12 @@ fn ext_suffix(
             _ => format!("{ext_name}.pyd"),
         }
     } else {
-        let suffix = target.stable_abi_extension_suffix(kind, min_version, interpreter);
+        let suffix = crate::python_interpreter::stable_abi_extension_suffix(
+            target,
+            kind,
+            min_version,
+            interpreter,
+        );
         format!("{ext_name}{suffix}")
     }
 }

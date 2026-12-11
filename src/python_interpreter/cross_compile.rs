@@ -1,5 +1,4 @@
-use crate::python_interpreter::{InterpreterConfig, InterpreterKind};
-use crate::target::Os;
+use crate::python_interpreter::{InterpreterKind, TargetPythonAbi};
 use crate::{PythonInterpreter, Target};
 use anyhow::{Context, Result, bail};
 use fs_err::{self as fs, DirEntry};
@@ -9,50 +8,6 @@ use std::collections::HashMap;
 use std::env;
 use std::path::{Path, PathBuf};
 use tracing::debug;
-
-pub fn is_cross_compiling(target: &Target) -> Result<bool> {
-    let target_triple = target.target_triple();
-    let host = target.host_triple();
-    if target_triple == host {
-        // Not cross-compiling
-        return Ok(false);
-    }
-
-    if target_triple == "x86_64-apple-darwin" && host == "aarch64-apple-darwin" {
-        // Not cross-compiling to compile for x86-64 Python from macOS arm64
-        return Ok(false);
-    }
-    if target_triple == "aarch64-apple-darwin" && host == "x86_64-apple-darwin" {
-        // Not cross-compiling to compile for arm64 Python from macOS x86_64
-        return Ok(false);
-    }
-
-    if target_triple.starts_with("i686-pc-windows") && host.starts_with("x86_64-pc-windows") {
-        // Not cross-compiling to compile for 32-bit Python from windows 64-bit
-        return Ok(false);
-    }
-    if target_triple.starts_with("x86_64-pc-windows") && host.starts_with("aarch64-pc-windows") {
-        // Not cross-compiling to compile for x86-64 Python from Windows arm64,
-        // Windows arm64 can run x86-64 binaries natively
-        return Ok(false);
-    }
-    if target_triple.ends_with("windows-gnu")
-        && host.ends_with("windows-msvc")
-        && target_triple.split('-').next() == host.split('-').next()
-    {
-        // Not cross-compiling to compile for Windows GNU from same-arch Windows MSVC host
-        return Ok(false);
-    }
-
-    if target.target_os() == Os::Ios {
-        // Not cross-compiling to compile for iOS. There's no on-device compilation,
-        // so compilation will always be in a "fake" cross-platform venv with a
-        // working python/sysconfig that can interrogated.
-        return Ok(false);
-    }
-
-    Ok(true)
-}
 
 /// Parse sysconfigdata file
 ///
@@ -359,18 +314,18 @@ fn find_build_details_inner(
     Ok(None)
 }
 
-/// Read and parse a PEP 739 `build-details.json` file into an `InterpreterConfig`.
-pub fn parse_build_details_json_file(path: &Path) -> Result<InterpreterConfig> {
+/// Read and parse a PEP 739 `build-details.json` file into a `TargetPythonAbi`.
+pub fn parse_build_details_json_file(path: &Path) -> Result<TargetPythonAbi> {
     let content =
         fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?;
     parse_build_details(&content).with_context(|| format!("Failed to parse {}", path.display()))
 }
 
-/// Parse PEP 739 `build-details.json` content into an `InterpreterConfig`.
+/// Parse PEP 739 `build-details.json` content into a `TargetPythonAbi`.
 ///
 /// This allows cross-compilation without needing a host Python interpreter,
 /// since the file is static JSON that can be read directly.
-pub fn parse_build_details(content: &str) -> Result<InterpreterConfig> {
+pub fn parse_build_details(content: &str) -> Result<TargetPythonAbi> {
     let details: BuildDetails =
         serde_json::from_str(content).context("Invalid build-details.json")?;
 
@@ -406,13 +361,12 @@ pub fn parse_build_details(content: &str) -> Result<InterpreterConfig> {
         "Parsed build-details.json: {interpreter_kind} {major}.{minor}, ext_suffix={ext_suffix}, abiflags={abiflags}"
     );
 
-    Ok(InterpreterConfig {
+    Ok(TargetPythonAbi {
         major,
         minor,
         interpreter_kind,
         abiflags,
         ext_suffix,
-        pointer_width: None,
         gil_disabled,
     })
 }

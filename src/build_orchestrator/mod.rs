@@ -255,22 +255,15 @@ impl<'a> BuildOrchestrator<'a> {
                     .context("no python interpreter resolved for tag computation")?;
                 match bindings.stable_abi {
                     Some(stable_abi) => {
-                        let min_version = stable_abi.version.min_version();
-                        let (stable_abi_interps, version_specific_interps): (Vec<_>, Vec<_>) = self
-                            .context
-                            .python
-                            .interpreter
-                            .iter()
-                            .partition(|interp| bridge.is_stable_abi_for_interpreter(interp));
+                        let plan = self.plan_stable_abi_wheels(stable_abi);
                         let abi_tag = stable_abi.kind.wheel_tag();
-                        let stable_abi_tag = stable_abi_interps.first().map(|interp| {
-                            let (major, minor) =
-                                min_version.unwrap_or((interp.major as u8, interp.minor as u8));
+                        let stable_abi_tag = plan.stable_abi.map(|(_, major, minor)| {
                             WheelTag::new([format!("cp{major}{minor}")], abi_tag, platform.clone())
                         });
                         // Some interpreters in this build may not support the selected stable ABI
                         // family, e.g. 3.14t when abi3t was selected for 3.15.
-                        let version_specific_tags = version_specific_interps
+                        let version_specific_tags = plan
+                            .version_specific
                             .iter()
                             .map(|interpreter| {
                                 self.context
@@ -368,6 +361,30 @@ impl<'a> BuildOrchestrator<'a> {
         }
     }
 
+    /// Partitions resolved interpreters into the optional stable-ABI wheel
+    /// (its matching interpreters and resolved minimum `(major, minor)` version)
+    /// and any remaining interpreters that fall back to version-specific wheels.
+    fn plan_stable_abi_wheels(&self, stable_abi: StableAbi) -> StableAbiWheelPlan<'_> {
+        let min_version = stable_abi.version.min_version();
+        // With mixed abi3 and abi3t features, selecting abi3t for a 3.15+
+        // interpreter intentionally sends older interpreters to version-specific wheels.
+        let bridge = self.context.project.bridge();
+        let (stable_abi_interps, version_specific): (Vec<_>, Vec<_>) = self
+            .context
+            .python
+            .interpreter
+            .iter()
+            .partition(|interp| bridge.is_stable_abi_for_interpreter(interp));
+        let stable_abi = stable_abi_interps.first().copied().map(|first| {
+            let (major, minor) = min_version.unwrap_or((first.major as u8, first.minor as u8));
+            (stable_abi_interps, major, minor)
+        });
+        StableAbiWheelPlan {
+            stable_abi,
+            version_specific,
+        }
+    }
+
     /// Build at most one stable ABI wheel, with non-matching interpreters
     /// falling back to version-specific wheels.
     #[instrument(skip_all)]
@@ -376,18 +393,9 @@ impl<'a> BuildOrchestrator<'a> {
         stable_abi: &StableAbi,
         sbom_data: &Option<SbomData>,
     ) -> Result<Vec<BuiltWheel>> {
-        let min_version = stable_abi.version.min_version();
-        // With mixed abi3 and abi3t features, selecting abi3t for a 3.15+
-        // interpreter intentionally sends older interpreters to version-specific wheels.
-        let bridge = self.context.project.bridge();
-        let (stable_abi_interps, version_specific_abi_interps): (Vec<_>, Vec<_>) = self
-            .context
-            .python
-            .interpreter
-            .iter()
-            .partition(|interp| bridge.is_stable_abi_for_interpreter(interp));
+        let plan = self.plan_stable_abi_wheels(*stable_abi);
 
-        if stable_abi_interps.is_empty() && version_specific_abi_interps.is_empty() {
+        if plan.stable_abi.is_none() && plan.version_specific.is_empty() {
             if let Some((major, minor)) = stable_abi.version.min_version() {
                 bail!(
                     "No Python interpreters found for {} build (minimum version >= {}.{}). \
@@ -406,8 +414,8 @@ impl<'a> BuildOrchestrator<'a> {
         }
 
         let mut built_wheels = Vec::new();
-        if let Some(first) = stable_abi_interps.first() {
-            let (major, minor) = min_version.unwrap_or((first.major as u8, first.minor as u8));
+        if let Some((stable_abi_interps, major, minor)) = plan.stable_abi {
+            let first = stable_abi_interps[0];
             built_wheels.push(self.build_single_wheel(Some(first), |orchestrator| {
                 orchestrator.build_pyo3_wheel_stable_abi(
                     &stable_abi_interps,
@@ -418,6 +426,7 @@ impl<'a> BuildOrchestrator<'a> {
                 )
             })?);
         }
+        let version_specific_abi_interps = plan.version_specific;
         if !version_specific_abi_interps.is_empty() {
             let interp_names: HashSet<_> = version_specific_abi_interps
                 .iter()
@@ -531,6 +540,41 @@ impl<'a> BuildOrchestrator<'a> {
         )
     }
 
+    /// Writes a PyO3 wheel for a stable ABI (`abi3` or `abi3t`).
+    #[allow(clippy::too_many_arguments)]
+    fn write_pyo3_wheel_stable_abi(
+        &self,
+        stable_abi: StableAbi,
+        python_interpreter: Option<&PythonInterpreter>,
+        major: u8,
+        min_minor: u8,
+        audited: &mut [AuditedArtifact],
+        platform_tags: &[PlatformTag],
+        sbom_data: &Option<SbomData>,
+        out_dirs: &HashMap<String, PathBuf>,
+    ) -> Result<(PathBuf, WheelTag)> {
+        let platform = self.context.project.get_platform_tag(platform_tags)?;
+        let abi_tag = stable_abi.kind.wheel_tag();
+        let tag = WheelTag::new([format!("cp{major}{min_minor}")], abi_tag, platform);
+
+        let path = self.write_wheel(
+            &tag,
+            audited,
+            python_interpreter,
+            |temp_dir| {
+                Ok(Pyo3BindingGenerator::new_stable_abi(
+                    stable_abi.kind,
+                    (major, min_minor),
+                    python_interpreter,
+                    temp_dir,
+                ))
+            },
+            sbom_data,
+            out_dirs,
+        )?;
+        Ok((path, tag))
+    }
+
     /// For abi3 and abi3t we only need to build a single wheel and we don't
     /// even need a python interpreter for it
     #[instrument(skip_all)]
@@ -549,23 +593,14 @@ impl<'a> BuildOrchestrator<'a> {
         )?;
         let platform_tags = self.resolve_platform_tags(policy.as_ref());
 
-        let platform = self.context.project.get_platform_tag(&platform_tags)?;
-        let abi_tag = stable_abi.kind.wheel_tag();
-        let tag = WheelTag::new([format!("cp{major}{min_minor}")], abi_tag, platform);
-
         let mut audited = [audited_artifact];
-        let wheel_path = self.write_wheel(
-            &tag,
-            &mut audited,
+        let (wheel_path, tag) = self.write_pyo3_wheel_stable_abi(
+            stable_abi,
             python_interpreter,
-            |temp_dir| {
-                Ok(Pyo3BindingGenerator::new_stable_abi(
-                    stable_abi.kind,
-                    (major, min_minor),
-                    python_interpreter,
-                    temp_dir,
-                ))
-            },
+            major,
+            min_minor,
+            &mut audited,
+            &platform_tags,
             sbom_data,
             &out_dirs,
         )?;
@@ -959,6 +994,11 @@ impl<'a> BuildOrchestrator<'a> {
     }
 }
 
+struct StableAbiWheelPlan<'a> {
+    stable_abi: Option<(Vec<&'a PythonInterpreter>, u8, u8)>,
+    version_specific: Vec<&'a PythonInterpreter>,
+}
+
 fn should_use_bin_shim(auditwheel: AuditWheelMode, is_wasi: bool, has_external_libs: bool) -> bool {
     matches!(auditwheel, AuditWheelMode::Repair) && !is_wasi && has_external_libs
 }
@@ -1116,19 +1156,21 @@ mod tests {
                     StableAbi::from_abi3_version(3, 8),
                     vec![linux_cpython(&target, 12, "", Some("x86_64-linux-gnu"))],
                     vec!["cp38-abi3-linux_x86_64"],
-                    "pyo3_abi3_and_abi3t/pyo3_abi3_and_abi3t.abi3.so",
+                    vec!["pyo3_abi3_and_abi3t/pyo3_abi3_and_abi3t.abi3.so"],
                 ),
                 (
                     StableAbi::from_abi3_version(3, 8),
                     vec![linux_cpython(&target, 14, "t", Some("x86_64-linux-gnu"))],
                     vec!["cp314-cp314t-linux_x86_64"],
-                    "pyo3_abi3_and_abi3t/pyo3_abi3_and_abi3t.cpython-314t-x86_64-linux-gnu.so",
+                    vec![
+                        "pyo3_abi3_and_abi3t/pyo3_abi3_and_abi3t.cpython-314t-x86_64-linux-gnu.so",
+                    ],
                 ),
                 (
                     abi3t,
                     vec![linux_cpython(&target, 15, "", Some("x86_64-linux-gnu"))],
                     vec!["cp315-abi3.abi3t-linux_x86_64"],
-                    "pyo3_abi3_and_abi3t/pyo3_abi3_and_abi3t.abi3t-x86_64-linux-gnu.so",
+                    vec!["pyo3_abi3_and_abi3t/pyo3_abi3_and_abi3t.abi3t-x86_64-linux-gnu.so"],
                 ),
                 (
                     abi3t,
@@ -1139,13 +1181,15 @@ mod tests {
                         Some("x86_64-custom-linux-gnu"),
                     )],
                     vec!["cp315-abi3.abi3t-linux_x86_64"],
-                    "pyo3_abi3_and_abi3t/pyo3_abi3_and_abi3t.abi3t-x86_64-custom-linux-gnu.so",
+                    vec![
+                        "pyo3_abi3_and_abi3t/pyo3_abi3_and_abi3t.abi3t-x86_64-custom-linux-gnu.so",
+                    ],
                 ),
                 (
                     abi3t,
                     vec![linux_cpython(&target, 15, "t", None)],
                     vec!["cp315-abi3.abi3t-linux_x86_64"],
-                    "pyo3_abi3_and_abi3t/pyo3_abi3_and_abi3t.abi3t-x86_64-linux-gnu.so",
+                    vec!["pyo3_abi3_and_abi3t/pyo3_abi3_and_abi3t.abi3t-x86_64-linux-gnu.so"],
                 ),
                 (
                     abi3t,
@@ -1154,7 +1198,10 @@ mod tests {
                         linux_cpython(&target, 15, "t", Some("x86_64-linux-gnu")),
                     ],
                     vec!["cp315-abi3.abi3t-linux_x86_64", "cp314-cp314-linux_x86_64"],
-                    "pyo3_abi3_and_abi3t/pyo3_abi3_and_abi3t.abi3t-x86_64-linux-gnu.so",
+                    vec![
+                        "pyo3_abi3_and_abi3t/pyo3_abi3_and_abi3t.abi3t-x86_64-linux-gnu.so",
+                        "pyo3_abi3_and_abi3t/pyo3_abi3_and_abi3t.cpython-314-x86_64-linux-gnu.so",
+                    ],
                 ),
             ];
 
@@ -1170,62 +1217,68 @@ mod tests {
                     .collect();
                 assert_eq!(tags, expected_tags);
 
-                let artifact = BuildArtifact {
-                    path: dummy_cdylib.clone(),
-                    import_lib_path: None,
-                    debuginfo_path: None,
-                    linked_paths: Vec::new(),
-                    thin_artifacts: Vec::new(),
-                    staging: CargoOutputState::NotStaged,
-                };
-                let interp = ctx
-                    .python
-                    .interpreter
-                    .iter()
-                    .find(|i| ctx.project.bridge().is_stable_abi_for_interpreter(*i));
-                let mut audited = [AuditedArtifact {
-                    artifact,
-                    external_libs: Vec::new(),
-                    arch_requirements: HashMap::new(),
-                }];
-                let wheel_tag = orchestrator.tags_from_bridge().unwrap().remove(0);
-                let wheel_path = orchestrator
-                    .write_wheel(
-                        &wheel_tag,
-                        &mut audited,
-                        interp.or_else(|| ctx.python.interpreter.first()),
-                        |td| match interp {
-                            Some(i) => {
-                                let (major, minor) = selected_abi
-                                    .version
-                                    .min_version()
-                                    .unwrap_or((i.major as u8, i.minor as u8));
-                                Ok(Pyo3BindingGenerator::new_stable_abi(
-                                    selected_abi.kind,
-                                    (major, minor),
-                                    Some(i),
-                                    td,
-                                ))
-                            }
-                            None => Ok(Pyo3BindingGenerator::new_version_specific(
-                                &ctx.python.interpreter[0],
-                                td,
-                            )),
+                let plan = orchestrator.plan_stable_abi_wheels(selected_abi);
+                let make_audited = || {
+                    [AuditedArtifact {
+                        artifact: BuildArtifact {
+                            path: dummy_cdylib.clone(),
+                            import_lib_path: None,
+                            debuginfo_path: None,
+                            linked_paths: Vec::new(),
+                            thin_artifacts: Vec::new(),
+                            staging: CargoOutputState::NotStaged,
                         },
-                        &None,
-                        &HashMap::new(),
-                    )
-                    .unwrap();
-                let archive =
-                    zip::ZipArchive::new(fs_err::File::open(&wheel_path).unwrap()).unwrap();
-                let extensions: Vec<_> = archive
-                    .file_names()
-                    .collect::<zip::result::ZipResult<Vec<_>>>()
-                    .unwrap()
-                    .into_iter()
-                    .filter(|name| name.ends_with(".so"))
+                        external_libs: Vec::new(),
+                        arch_requirements: HashMap::new(),
+                    }]
+                };
+                let platform_tags = [PlatformTag::Linux];
+                let mut wheel_paths = Vec::new();
+                if let Some((stable_interps, major, minor)) = plan.stable_abi {
+                    let mut audited = make_audited();
+                    let (wheel_path, _) = orchestrator
+                        .write_pyo3_wheel_stable_abi(
+                            selected_abi,
+                            stable_interps.first().copied(),
+                            major,
+                            minor,
+                            &mut audited,
+                            &platform_tags,
+                            &None,
+                            &HashMap::new(),
+                        )
+                        .unwrap();
+                    wheel_paths.push(wheel_path);
+                }
+                for interp in plan.version_specific {
+                    let mut audited = make_audited();
+                    let (wheel_path, _) = orchestrator
+                        .write_pyo3_wheel(
+                            interp,
+                            &mut audited,
+                            &platform_tags,
+                            &None,
+                            &HashMap::new(),
+                        )
+                        .unwrap();
+                    wheel_paths.push(wheel_path);
+                }
+                let extensions: Vec<String> = wheel_paths
+                    .iter()
+                    .flat_map(|wheel_path| {
+                        let archive =
+                            zip::ZipArchive::new(fs_err::File::open(wheel_path).unwrap()).unwrap();
+                        archive
+                            .file_names()
+                            .collect::<zip::result::ZipResult<Vec<_>>>()
+                            .unwrap()
+                            .into_iter()
+                            .filter(|name| name.ends_with(".so"))
+                            .map(|name| name.into_owned())
+                            .collect::<Vec<_>>()
+                    })
                     .collect();
-                assert_eq!(extensions, [expected_so]);
+                assert_eq!(extensions, expected_so);
             }
         }
     }

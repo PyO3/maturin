@@ -172,7 +172,6 @@ pub fn build_source_distribution(
         cargo: CargoOptions {
             manifest_path: Some(manifest_path),
             quiet: true,
-            offline: true,
             target_dir: Some(target_dir),
             ..Default::default()
         },

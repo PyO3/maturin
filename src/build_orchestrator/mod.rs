@@ -27,7 +27,7 @@ use ignore::overrides::{Override, OverrideBuilder};
 use itertools::Itertools;
 use normpath::PathExt;
 use pyo3_introspection::{introspect_cdylib, module_stub_files};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use tracing::instrument;
@@ -246,13 +246,13 @@ impl<'a> BuildOrchestrator<'a> {
         };
         let tags = match bridge {
             BridgeModel::PyO3(bindings) | BridgeModel::Bin(Some(bindings)) => {
-                let platform = self.context.project.get_platform_tag(platform_tags)?;
                 let interp = self
                     .context
                     .python
                     .interpreter
                     .first()
                     .context("no python interpreter resolved for tag computation")?;
+                let platform = self.platform_tag_for(Some(interp), platform_tags)?;
                 match bindings.stable_abi {
                     Some(stable_abi) => {
                         let plan = self.plan_stable_abi_wheels(stable_abi);
@@ -340,9 +340,30 @@ impl<'a> BuildOrchestrator<'a> {
         Ok(excludes.build()?)
     }
 
+    /// Platform tags for stable ABI and universal wheels, which are not tagged
+    /// through `PythonInterpreter::get_wheel_tag`. Native Cygwin still uses the
+    /// interpreter's `sysconfig.get_platform()`, the only tag Cygwin's pip accepts.
+    fn platform_tag_for(
+        &self,
+        interpreter: Option<&PythonInterpreter>,
+        platform_tags: &[PlatformTag],
+    ) -> Result<BTreeSet<String>> {
+        let target = &self.context.project.target;
+        if target.is_cygwin()
+            && !target.cross_compiling()
+            && let Some(platform) = interpreter
+                .and_then(|interpreter| interpreter.probe.as_ref())
+                .and_then(|probe| probe.platform.clone())
+        {
+            return Ok(BTreeSet::from([platform]));
+        }
+        self.context.project.get_platform_tag(platform_tags)
+    }
+
     /// Returns the universal Python 3 wheel tag for the given platform tags.
     fn get_universal_tag(&self, platform_tags: &[PlatformTag]) -> Result<WheelTag> {
-        let platform = self.context.project.get_platform_tag(platform_tags)?;
+        let platform =
+            self.platform_tag_for(self.context.python.interpreter.first(), platform_tags)?;
         Ok(WheelTag::new(
             ["py3".to_string()],
             ["none".to_string()],
@@ -553,7 +574,7 @@ impl<'a> BuildOrchestrator<'a> {
         sbom_data: &Option<SbomData>,
         out_dirs: &HashMap<String, PathBuf>,
     ) -> Result<(PathBuf, WheelTag)> {
-        let platform = self.context.project.get_platform_tag(platform_tags)?;
+        let platform = self.platform_tag_for(python_interpreter, platform_tags)?;
         let abi_tag = stable_abi.kind.wheel_tag();
         let tag = WheelTag::new([format!("cp{major}{min_minor}")], abi_tag, platform);
 

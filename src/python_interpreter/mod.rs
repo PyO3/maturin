@@ -360,21 +360,24 @@ impl PythonInterpreter {
     /// Structured PEP 425 wheel tag for this interpreter.
     ///
     /// Uses the interpreter's own `sysconfig.get_platform()` on Windows, illumos,
-    /// and non-portable Linux; otherwise falls back to `resolve_platform`.
+    /// Cygwin, and non-portable Linux; otherwise falls back to `resolve_platform`.
+    /// Cygwin's pip only accepts that tag, which includes the Cygwin release on
+    /// upstream Cygwin (`cygwin_3_6_12_x86_64`) but not on MSYS2 (`cygwin_x86_64`).
     pub fn get_wheel_tag(
         &self,
         target: &Target,
         platform_tags: &[PlatformTag],
         resolve_platform: impl FnOnce() -> Result<BTreeSet<String>>,
     ) -> Result<WheelTag> {
-        // Restrict `sysconfig.get_platform()` usage to native Windows, illumos, and
-        // non-portable Linux builds: during cross-compilation `probe.platform` describes
+        // Restrict `sysconfig.get_platform()` usage to native Windows, illumos, Cygwin,
+        // and non-portable Linux builds: during cross-compilation `probe.platform` describes
         // the host interpreter, never the target, and on macOS we compute the deployment
         // target tag ourselves.
         let use_sysconfig_platform = !target.cross_compiling()
             && (target.is_windows()
                 || (target.is_linux() && platform_tags.iter().any(|tag| !tag.is_portable()))
-                || target.is_illumos());
+                || target.is_illumos()
+                || target.is_cygwin());
         let platform = if use_sysconfig_platform {
             if let Some(platform) = self.probe.as_ref().and_then(|probe| probe.platform.clone()) {
                 BTreeSet::from_iter([platform])
@@ -1154,6 +1157,18 @@ mod tests {
             })
             .unwrap();
         assert_eq!(tag.to_string(), "cp312-cp312-gnu_x86_64");
+
+        // Native Cygwin uses sysconfig.get_platform(), the only tag Cygwin's pip
+        // accepts; it includes the runtime release on upstream Cygwin (#3375)
+        let cygwin = target_with_cross("x86_64-pc-cygwin", false);
+        let mut cygwin_interp = PythonInterpreter::placeholder(3, 12, &cygwin);
+        cygwin_interp.probe = Some(probe("/usr/bin/python3.12", Some("cygwin_3_6_12_x86_64")));
+        let tag = cygwin_interp
+            .get_wheel_tag(&cygwin, &[], || {
+                Ok(BTreeSet::from(["cygwin_x86_64".to_string()]))
+            })
+            .unwrap();
+        assert_eq!(tag.to_string(), "cp312-cp312-cygwin_3_6_12_x86_64");
 
         // Windows free-threaded CPython 3.14t preserves abiflags in wheel tag
         let win = target_with_cross("x86_64-pc-windows-msvc", true);

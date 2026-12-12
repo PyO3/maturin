@@ -414,4 +414,39 @@ mod tests {
         assert_eq!(sdist_mode, expected_mode);
         Ok(())
     }
+
+    #[test]
+    fn sdist_writer_applies_default_and_source_date_epoch_mtimes() -> anyhow::Result<()> {
+        use crate::module_writer::ModuleWriter as _;
+        use tar::Archive;
+
+        let out_dir = TempDir::new()?;
+        let metadata = Metadata24::new("pkg".to_string(), Version::new([0, 1, 0]));
+
+        for (mtime_override, expected_mtime) in
+            [(None, super::SDIST_DETERMINISTIC_TIMESTAMP), (Some(1), 1)]
+        {
+            let case_dir = out_dir.path().join(format!("case_{expected_mtime}"));
+            let mut writer = SDistWriter::new(&case_dir, &metadata, mtime_override)?;
+            writer.add_directory(Path::new("pkg-0.1.0/empty_dir"))?;
+            writer.add_bytes(
+                "pkg-0.1.0/PKG-INFO",
+                None,
+                b"Metadata-Version: 2.4\n",
+                false,
+            )?;
+            let sdist = writer.finish()?;
+
+            let mut archive = Archive::new(GzDecoder::new(fs::File::open(&sdist)?));
+            let mut count = 0;
+            for entry in archive.entries()? {
+                let entry = entry?;
+                assert_eq!(entry.header().mtime()?, expected_mtime);
+                count += 1;
+            }
+            assert_eq!(count, 2);
+        }
+
+        Ok(())
+    }
 }

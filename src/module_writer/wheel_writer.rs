@@ -168,4 +168,62 @@ mod tests {
 
         Ok(())
     }
+
+    #[test]
+    fn wheel_writer_applies_source_date_epoch_and_forward_slash_records() -> anyhow::Result<()> {
+        use crate::WheelTag;
+        use crate::module_writer::{ModuleWriter as _, VirtualWriter};
+        use crate::util::zip_mtime_from_epoch;
+        use ignore::overrides::Override;
+        use std::collections::BTreeSet;
+        use std::io::Read as _;
+        use std::path::PathBuf;
+        use time::PrimitiveDateTime;
+        use time::macros::datetime;
+
+        let metadata = Metadata24::new("dummy_pkg".to_string(), Version::new([0, 1, 0]));
+        let tmp_dir = TempDir::new()?;
+
+        for (epoch, expected_dt) in [
+            (Some(0), datetime!(1980-01-01 0:00)),
+            (Some(1_700_000_000), datetime!(2023-11-14 22:13:20)),
+        ] {
+            let out_dir = tmp_dir.path().join(format!("out_{}", epoch.unwrap()));
+            fs_err::create_dir_all(&out_dir)?;
+            let file_options = CompressionOptions::default()
+                .get_file_options()
+                .last_modified_time(zip_mtime_from_epoch(epoch));
+            let wheel_writer = WheelWriter::new("py3-none-any", &out_dir, &metadata, file_options)?;
+            let mut writer = VirtualWriter::new(wheel_writer, Override::empty());
+            let nested_path = PathBuf::from("dummy_pkg").join("sub").join("__init__.py");
+            writer.add_bytes(&nested_path, None, b"x = 1\n", false)?;
+            let wheel_path = writer.finish(
+                &metadata,
+                tmp_dir.path(),
+                &[WheelTag::new(
+                    ["py3".to_string()],
+                    ["none".to_string()],
+                    ["any".to_string()],
+                )],
+                None,
+            )?;
+
+            let mut archive = zip::ZipArchive::new(fs_err::File::open(&wheel_path)?)?;
+            let mut mtimes = BTreeSet::<PrimitiveDateTime>::new();
+            for idx in 0..archive.len() {
+                let mtime = archive.by_index(idx)?.last_modified().unwrap().try_into()?;
+                mtimes.insert(mtime);
+            }
+            assert_eq!(mtimes, BTreeSet::from([expected_dt]));
+
+            let mut record = String::new();
+            archive
+                .by_name("dummy_pkg-0.1.0.dist-info/RECORD")?
+                .read_to_string(&mut record)?;
+            assert!(!record.contains('\\'), "RECORD had backslashes:\n{record}");
+            assert!(record.contains("dummy_pkg/sub/__init__.py,sha256="));
+        }
+
+        Ok(())
+    }
 }

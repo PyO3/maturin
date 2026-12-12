@@ -221,51 +221,8 @@ impl ProjectResolver {
         } else {
             manifest_dir
         };
-        let python_packages = pyproject
-            .and_then(|x| x.python_packages())
-            .unwrap_or_default()
-            .to_vec();
-        let py_root = match pyproject.and_then(|x| x.python_source()) {
-            Some(py_src) => project_root
-                .join(py_src)
-                .normalize()
-                .with_context(|| {
-                    format!(
-                        "python-source is set to `{}` but the directory does not exist. \
-                        Either create the directory or remove the `python-source` setting \
-                        from pyproject.toml.",
-                        py_src.display()
-                    )
-                })?
-                .into_path_buf(),
-            None => match pyproject.and_then(|x| x.project_name()) {
-                Some(project_name) => {
-                    // Detect src layout
-                    if has_python_src_layout(project_root, project_name, &python_packages) {
-                        project_root.join("src")
-                    } else {
-                        project_root.to_path_buf()
-                    }
-                }
-                None => project_root.to_path_buf(),
-            },
-        };
-        let data = pyproject.and_then(|x| x.data()).map(|data| {
-            if data.is_absolute() {
-                data.to_path_buf()
-            } else {
-                project_root.join(data)
-            }
-        });
-        let custom_python_source = pyproject.and_then(|x| x.python_source()).is_some();
-        let project_layout = ProjectLayout::determine(
-            project_root,
-            &module_name,
-            py_root,
-            python_packages,
-            data,
-            custom_python_source,
-        )?;
+        let project_layout =
+            ProjectLayout::resolve_from_pyproject(project_root, &module_name, pyproject)?;
         Ok(Self {
             project_layout,
             cargo_toml_path: manifest_file,
@@ -544,6 +501,57 @@ impl ProjectLayout {
         }
     }
 
+    pub(crate) fn resolve_from_pyproject(
+        project_root: &Path,
+        module_name: &str,
+        pyproject: Option<&PyProjectToml>,
+    ) -> Result<ProjectLayout> {
+        let python_packages = pyproject
+            .and_then(|x| x.python_packages())
+            .unwrap_or_default()
+            .to_vec();
+        let py_root = match pyproject.and_then(|x| x.python_source()) {
+            Some(py_src) => project_root
+                .join(py_src)
+                .normalize()
+                .with_context(|| {
+                    format!(
+                        "python-source is set to `{}` but the directory does not exist. \
+                        Either create the directory or remove the `python-source` setting \
+                        from pyproject.toml.",
+                        py_src.display()
+                    )
+                })?
+                .into_path_buf(),
+            None => match pyproject.and_then(|x| x.project_name()) {
+                Some(project_name) => {
+                    if has_python_src_layout(project_root, project_name, &python_packages) {
+                        project_root.join("src")
+                    } else {
+                        project_root.to_path_buf()
+                    }
+                }
+                None => project_root.to_path_buf(),
+            },
+        };
+        let data = pyproject.and_then(|x| x.data()).map(|data| {
+            if data.is_absolute() {
+                data.to_path_buf()
+            } else {
+                project_root.join(data)
+            }
+        });
+        let custom_python_source = pyproject.and_then(|x| x.python_source()).is_some();
+        Self::determine(
+            project_root,
+            module_name,
+            py_root,
+            python_packages,
+            data,
+            custom_python_source,
+        )
+    }
+
     /// Checks whether a python module exists besides Cargo.toml with the right name
     fn determine(
         project_root: &Path,
@@ -751,5 +759,45 @@ mod tests {
             "overridden all-features=false must not be reported as applied from pyproject.toml: {:?}",
             resolved.merged_pyproject_options.applied
         );
+    }
+
+    #[test]
+    fn custom_python_source_errors_when_directory_or_module_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pyproject: PyProjectToml = toml::from_str(
+            "[build-system]\nrequires = [\"maturin\"]\nbuild-backend = \"maturin\"\n[tool.maturin]\npython-source = \"python\"\n",
+        )
+        .unwrap();
+
+        let missing_dir_err =
+            ProjectLayout::resolve_from_pyproject(root, "my_module", Some(&pyproject)).unwrap_err();
+        assert!(
+            missing_dir_err
+                .to_string()
+                .contains("python-source is set to `python` but the directory does not exist"),
+            "unexpected error: {missing_dir_err}"
+        );
+
+        let py_root = root.join("python");
+        fs::create_dir_all(&py_root).unwrap();
+        let missing_mod_err =
+            ProjectLayout::resolve_from_pyproject(root, "my_module", Some(&pyproject)).unwrap_err();
+        assert!(
+            missing_mod_err
+                .to_string()
+                .contains("python-source is set to"),
+            "unexpected error: {missing_mod_err}"
+        );
+        assert!(
+            missing_mod_err
+                .to_string()
+                .contains("but the python module at"),
+            "unexpected error: {missing_mod_err}"
+        );
+
+        let without_custom =
+            ProjectLayout::resolve_from_pyproject(root, "my_module", None).unwrap();
+        assert!(without_custom.python_module.is_none());
     }
 }

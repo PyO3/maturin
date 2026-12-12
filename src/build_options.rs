@@ -333,11 +333,6 @@ mod tests {
         use crate::bridge::upgrade_bridge_stable_abi;
         use crate::python_interpreter::{InterpreterKind, TargetPythonAbi};
 
-        let metadata = MetadataCommand::new()
-            .manifest_path(test_crate_path("pyo3-abi3-and-abi3t").join("Cargo.toml"))
-            .exec()
-            .unwrap();
-        let bridge = find_bridge(&metadata, None, &CargoOptions::default()).unwrap();
         let target = Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
         let cpython = |minor, abiflags| {
             crate::PythonInterpreter::from_config(
@@ -350,40 +345,70 @@ mod tests {
                 .unwrap(),
             )
         };
-        let cases = [
+        let feature_sets = [
+            (None, StableAbi::from_abi3t_version(3, 15)),
             (
-                "only GIL-enabled 3.14",
-                vec![cpython(14, "")],
-                StableAbi::from_abi3_version(3, 8),
-            ),
-            (
-                "only free-threaded 3.14",
-                vec![cpython(14, "t")],
-                StableAbi::from_abi3_version(3, 8),
-            ),
-            (
-                "only free-threaded 3.15",
-                vec![cpython(15, "t")],
-                StableAbi::from_abi3t_version(3, 15),
-            ),
-            (
-                "only GIL-enabled 3.15",
-                vec![cpython(15, "")],
-                StableAbi::from_abi3t_version(3, 15),
-            ),
-            (
-                "GIL-enabled 3.14 and free-threaded 3.15",
-                vec![cpython(14, ""), cpython(15, "t")],
-                StableAbi::from_abi3t_version(3, 15),
+                Some("abi3-and-current-abi3t"),
+                StableAbi {
+                    kind: StableAbiKind::Abi3t,
+                    version: StableAbiVersion::CurrentPython,
+                },
             ),
         ];
 
-        let deps = CrateDependencies::resolve(&metadata, &CargoOptions::default()).unwrap();
-        for (name, interpreters, expected) in cases {
-            let bridge =
-                upgrade_bridge_stable_abi(bridge.clone(), &deps, None, &interpreters).unwrap();
-            let stable_abi = bridge.pyo3().and_then(|pyo3| pyo3.stable_abi);
-            assert_eq!(stable_abi, Some(expected), "{name}");
+        for (feature, expected_abi3t) in feature_sets {
+            let mut command = MetadataCommand::new();
+            command.manifest_path(test_crate_path("pyo3-abi3-and-abi3t").join("Cargo.toml"));
+            let mut cargo_options = CargoOptions::default();
+            if let Some(feature) = feature {
+                command.features(CargoOpt::NoDefaultFeatures);
+                command.features(CargoOpt::SomeFeatures(vec![feature.to_string()]));
+                cargo_options.no_default_features = true;
+                cargo_options.features = vec![feature.to_string()];
+            }
+            let metadata = command.exec().unwrap();
+            let bridge = find_bridge(&metadata, None, &cargo_options).unwrap();
+            let deps = CrateDependencies::resolve(&metadata, &cargo_options).unwrap();
+
+            let cases = [
+                (
+                    "only GIL-enabled 3.12",
+                    vec![cpython(12, "")],
+                    StableAbi::from_abi3_version(3, 8),
+                ),
+                (
+                    "only GIL-enabled 3.14",
+                    vec![cpython(14, "")],
+                    StableAbi::from_abi3_version(3, 8),
+                ),
+                (
+                    "only free-threaded 3.14",
+                    vec![cpython(14, "t")],
+                    StableAbi::from_abi3_version(3, 8),
+                ),
+                (
+                    "only free-threaded 3.15",
+                    vec![cpython(15, "t")],
+                    expected_abi3t,
+                ),
+                (
+                    "only GIL-enabled 3.15",
+                    vec![cpython(15, "")],
+                    expected_abi3t,
+                ),
+                (
+                    "GIL-enabled 3.14 and free-threaded 3.15",
+                    vec![cpython(14, ""), cpython(15, "t")],
+                    expected_abi3t,
+                ),
+            ];
+
+            for (name, interpreters, expected) in cases {
+                let upgraded =
+                    upgrade_bridge_stable_abi(bridge.clone(), &deps, None, &interpreters).unwrap();
+                let stable_abi = upgraded.pyo3().and_then(|pyo3| pyo3.stable_abi);
+                assert_eq!(stable_abi, Some(expected), "{feature:?}: {name}");
+            }
         }
     }
 

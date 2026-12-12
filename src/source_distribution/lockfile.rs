@@ -214,6 +214,7 @@ mod tests {
     #[case("feature/sdist", "feature%2Fsdist")]
     #[case("feature+sdist", "feature%2Bsdist")]
     #[case("feature%2Fsdist", "feature%252Fsdist")]
+    #[case("feature&sdist", "feature%26sdist")]
     #[case("feature&sdist=next", "feature%26sdist%3Dnext")]
     #[case("master", "master")]
     fn legacy_git_references_round_trip(

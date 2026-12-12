@@ -991,4 +991,102 @@ Tag: cp315-abi3t-manylinux_2_17_x86_64
         );
         Ok(())
     }
+
+    #[test]
+    fn test_write_python_part_skips_target_and_cachedir_tag() -> Result<()> {
+        use super::{ProjectLayout, write_python_part};
+        use normpath::PathExt as _;
+
+        let temp_dir = TempDir::new()?;
+        let project_root = temp_dir
+            .path()
+            .normalize()?
+            .into_path_buf()
+            .join("bin-with-python-module");
+        let pkg_dir = project_root.join("bin_with_python_module");
+        fs::create_dir_all(&pkg_dir)?;
+        fs::write(pkg_dir.join("__init__.py"), "x = 1\n")?;
+
+        let target_dir = pkg_dir.join("target");
+        fs::create_dir_all(&target_dir)?;
+        fs::write(target_dir.join("stale.rlib"), b"")?;
+
+        let cache_dir = pkg_dir.join("cache");
+        fs::create_dir_all(&cache_dir)?;
+        fs::write(
+            cache_dir.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )?;
+        fs::write(cache_dir.join("cached.txt"), "skip me\n")?;
+
+        let data_dir = pkg_dir.join("data");
+        fs::create_dir_all(&data_dir)?;
+        fs::write(
+            data_dir.join("CACHEDIR.TAG"),
+            "Signature: ffffffffffffffffffffffffffffffff\n",
+        )?;
+
+        #[cfg(unix)]
+        {
+            let symlink_dir = pkg_dir.join("symlink");
+            fs::create_dir_all(&symlink_dir)?;
+            symlink(
+                cache_dir.join("CACHEDIR.TAG"),
+                symlink_dir.join("CACHEDIR.TAG"),
+            )?;
+        }
+
+        let layout = ProjectLayout {
+            project_root: project_root.clone(),
+            python_dir: project_root.clone(),
+            python_module: Some(pkg_dir),
+            python_packages: Vec::new(),
+            rust_module: project_root.join("bin_with_python_module"),
+            extension_name: "bin_with_python_module".to_string(),
+            data: None,
+        };
+        let metadata = Metadata24::new(
+            "bin-with-python-module".to_string(),
+            Version::new([0, 1, 0]),
+        );
+        let wheel_dir = temp_dir.path().join("dist");
+        fs::create_dir_all(&wheel_dir)?;
+        let wheel_writer = WheelWriter::new(
+            "py3-none-any",
+            &wheel_dir,
+            &metadata,
+            SimpleFileOptions::default(),
+        )?;
+        let mut writer = VirtualWriter::new(wheel_writer, Override::empty());
+        write_python_part(&mut writer, &layout, None, &target_dir)?;
+        let wheel_path = writer.finish(
+            &metadata,
+            &project_root,
+            &[WheelTag::new(
+                ["py3".to_string()],
+                ["none".to_string()],
+                ["any".to_string()],
+            )],
+            None,
+        )?;
+
+        let wheel = ZipArchive::new(fs::File::open(&wheel_path)?)?;
+        let mut package_files: Vec<_> = wheel
+            .file_names()
+            .collect::<zip::result::ZipResult<Vec<_>>>()?
+            .into_iter()
+            .filter(|name| name.starts_with("bin_with_python_module/"))
+            .collect();
+        package_files.sort();
+
+        let expected = [
+            "bin_with_python_module/__init__.py",
+            "bin_with_python_module/data/CACHEDIR.TAG",
+            #[cfg(unix)]
+            "bin_with_python_module/symlink/CACHEDIR.TAG",
+        ];
+
+        assert_eq!(package_files, expected);
+        Ok(())
+    }
 }

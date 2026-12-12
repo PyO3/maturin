@@ -451,11 +451,12 @@ where
         .context("Failed to add the python module to the package")?;
     }
 
-    let base_path = context.project.project_layout.base_path();
+    let python_dir = context.project.project_layout.python_dir();
+    let editable_ext_dir = context.project.project_layout.editable_extension_dir();
     let module = context.project.project_layout.module_dir();
 
     {
-        let mut dest = InstallDest::new(writer, context.project.editable, base_path.as_deref());
+        let mut dest = InstallDest::new(writer, context.project.editable, editable_ext_dir);
         for artifact in artifacts {
             let artifact = artifact.borrow();
             let GeneratorOutput {
@@ -481,31 +482,49 @@ where
     }
 
     // 4. Install type stubs
-    if context.project.project_layout.python_module.is_none() {
-        let ext_name = &context.project.project_layout.extension_name;
-        let type_stub = context
-            .project
-            .project_layout
-            .rust_module
-            .join(format!("{ext_name}.pyi"));
-        if type_stub.exists() {
-            if context.artifact.generate_stubs {
-                crate::ui::warning!(
-                    "⚠️  Warning: Ignoring the type stub file at {ext_name}.pyi, stubs are automatically generated instead"
-                );
-            } else {
-                crate::ui::status!("📖 Found type stub file at {ext_name}.pyi");
-                writer.add_file(module.join("__init__.pyi"), type_stub, false)?;
-                writer.add_empty_file(module.join("py.typed"))?;
+    let ext_name = &context.project.project_layout.extension_name;
+    match &context.project.project_layout.placement {
+        crate::ExtensionPlacement::Wrapped => {
+            let type_stub = context
+                .project
+                .project_layout
+                .project_root
+                .join(format!("{ext_name}.pyi"));
+            if type_stub.exists() {
+                if context.artifact.generate_stubs {
+                    crate::ui::warning!(
+                        "⚠️  Warning: Ignoring the type stub file at {ext_name}.pyi, stubs are automatically generated instead"
+                    );
+                } else {
+                    crate::ui::status!("📖 Found type stub file at {ext_name}.pyi");
+                    writer.add_file(module.join("__init__.pyi"), type_stub, false)?;
+                    writer.add_empty_file(module.join("py.typed"))?;
+                }
             }
         }
+        crate::ExtensionPlacement::TopLevel if !context.project.editable => {
+            if let Some(python_dir) = python_dir {
+                for stub_file in context.project.project_layout.top_level_stubs() {
+                    let rel = stub_file.strip_prefix(python_dir)?;
+                    if context.artifact.generate_stubs {
+                        crate::ui::warning!(
+                            "⚠️  Warning: Ignoring the type stub file at {}, stubs are automatically generated instead",
+                            rel.display()
+                        );
+                    } else {
+                        crate::ui::status!("📖 Found type stub file at {}", rel.display());
+                        writer.add_file(rel, stub_file, false)?;
+                    }
+                }
+            }
+        }
+        crate::ExtensionPlacement::TopLevel | crate::ExtensionPlacement::InPackage(_) => {}
     }
 
     // 5. Include files from OUT_DIR
     if let Some(pyproject) = context.project.pyproject_toml.as_ref()
         && let Some(glob_patterns) = pyproject.include()
     {
-        let mut dest = InstallDest::new(writer, context.project.editable, base_path.as_deref());
         for inc in glob_patterns.iter().filter_map(|p| p.as_out_dir_include()) {
             let pkg_name = inc.crate_name.unwrap_or(&context.project.crate_name);
             let out_dir = out_dirs.get(pkg_name).with_context(|| {
@@ -528,6 +547,11 @@ where
                 );
             }
             for m in matches {
+                let editable_out_dir = context
+                    .project
+                    .project_layout
+                    .editable_include_dir(&m.target);
+                let mut dest = InstallDest::new(writer, context.project.editable, editable_out_dir);
                 dest.add_out_dir_include(&m.target, &m.source)?;
             }
         }

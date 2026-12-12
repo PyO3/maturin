@@ -181,12 +181,35 @@ impl BuildOrchestrator<'_> {
             .make_repairer(&platform.platform_tag, active_interpreter)
             .context("No wheel repairer available for this platform")?;
 
-        // Put external libs to ${distribution_name}.libs directory
-        // See https://github.com/pypa/auditwheel/issues/89
-        // Use the distribution name (matching auditwheel's behavior) to avoid
-        // conflicts with other packages in the same namespace.
+        // For bin bindings with external deps (shim mode), the real binary
+        // lives in {dist_name}.scripts/ in platlib rather than .data/scripts/.
+        // This gives us a predictable relative path to the bundled libs directory.
+        let artifact_dir = if use_shim {
+            project.metadata24.get_scripts_platlib_dir()
+        } else {
+            project.project_layout.artifact_dir(matches!(
+                project.bridge(),
+                BridgeModel::Cffi | BridgeModel::UniFfi
+            ))
+        };
+
+        // Put external libs in `${distribution_name}.libs` (or `.dylibs` on macOS).
+        // See https://github.com/pypa/auditwheel/issues/89.
+        // Exception: on Windows, a top-level PyO3 extension has no `__init__.py`
+        // to patch with `os.add_dll_directory()`. Place the bundled DLLs directly
+        // alongside the `.pyd` at the wheel root so Windows'
+        // `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR` finds them on `import`, and prefix
+        // each filename with the distribution name so two packages bundling the
+        // same DLL never collide on uninstall.
         let dist_name = project.metadata24.get_distribution_escaped();
-        let libs_dir = repairer.libs_dir(&dist_name);
+        let place_windows_dlls_at_root = places_windows_dlls_at_root(
+            &project.target,
+            project.bridge(),
+            use_shim,
+            &project.project_layout.placement,
+        );
+        let (libs_dir, dll_name_prefix) =
+            repair_libs_target(repairer.as_ref(), &dist_name, place_windows_dlls_at_root);
 
         // Merge arch_requirements from all audited artifacts (universal2 only).
         // Each artifact may have analyzed different architecture slices.
@@ -210,19 +233,7 @@ impl BuildOrchestrator<'_> {
 
         let temp_dir = writer.temp_dir()?;
         let (grafted, libs_copied) =
-            prepare_grafted_libs(audited, temp_dir.path(), arch_requirements)?;
-
-        // For bin bindings with external deps (shim mode), the real binary
-        // lives in {dist_name}.scripts/ in platlib rather than .data/scripts/.
-        // This gives us a predictable relative path to the bundled libs directory.
-        let artifact_dir = if use_shim {
-            project.metadata24.get_scripts_platlib_dir()
-        } else {
-            project.project_layout.artifact_dir(matches!(
-                project.bridge(),
-                BridgeModel::Cffi | BridgeModel::UniFfi
-            ))
-        };
+            prepare_grafted_libs(audited, temp_dir.path(), arch_requirements, dll_name_prefix)?;
         // Reflink/copy a clean unpatched copy of every artifact that the
         // upcoming `repairer.patch` call will rewrite back to its cargo
         // output path before any bytes are touched, then transition its
@@ -578,6 +589,42 @@ fn reflink_with_permissions(from: &Path, to: &Path) -> std::io::Result<()> {
 #[cfg(not(target_os = "linux"))]
 fn reflink_with_permissions(from: &Path, to: &Path) -> std::io::Result<()> {
     reflink_copy::reflink(from, to)
+}
+
+/// Whether grafted Windows DLLs must be placed directly at the wheel root
+/// (alongside a top-level `.pyd`) because there is no package `__init__.py`
+/// to patch with `os.add_dll_directory()`.
+fn places_windows_dlls_at_root(
+    target: &Target,
+    bridge: &BridgeModel,
+    use_shim: bool,
+    placement: &crate::ExtensionPlacement,
+) -> bool {
+    target.is_windows()
+        && !use_shim
+        && !bridge.is_bin()
+        && !matches!(bridge, BridgeModel::Cffi | BridgeModel::UniFfi)
+        && placement.is_top_level()
+}
+
+/// Determine the wheel directory and optional filename prefix for grafted
+/// shared libraries.
+///
+/// Normally libraries go into `<dist>.libs/` (or `<dist>.dylibs/` on macOS)
+/// with no extra filename prefix. For Windows top-level extensions
+/// (`place_at_root == true`), libraries go at the wheel root alongside the
+/// `.pyd` and are prefixed with `<dist>-` so two distributions bundling the
+/// same DLL do not collide on uninstall.
+fn repair_libs_target<'a>(
+    repairer: &dyn WheelRepairer,
+    dist_name: &'a str,
+    place_at_root: bool,
+) -> (PathBuf, Option<&'a str>) {
+    if place_at_root {
+        (PathBuf::new(), Some(dist_name))
+    } else {
+        (repairer.libs_dir(dist_name), None)
+    }
 }
 
 /// Returns whether auditwheel should be skipped because a native Linux
@@ -939,5 +986,69 @@ mod tests {
     #[test]
     fn copy_back_cargo_outputs_restores_hashed_deps_twin_for_binaries() {
         assert_deps_twin_restored("mybin", "mybin-63f52015c8769f71");
+    }
+
+    #[test]
+    fn windows_root_level_extension_places_dist_prefixed_dlls_at_wheel_root() {
+        let win = Target::from_resolved_target_triple("x86_64-pc-windows-msvc").unwrap();
+        let linux = Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
+        let pyo3 = BridgeModel::PyO3(crate::bridge::PyO3 {
+            crate_name: crate::bridge::PyO3Crate::PyO3,
+            version: semver::Version::new(0, 30, 0),
+            stable_abi: None,
+            metadata: None,
+        });
+        let bin = BridgeModel::Bin(None);
+        let cffi = BridgeModel::Cffi;
+        let uniffi = BridgeModel::UniFfi;
+        let top_level = crate::ExtensionPlacement::TopLevel;
+        let in_pkg = crate::ExtensionPlacement::InPackage(PathBuf::from("my_pkg"));
+        let wrapped = crate::ExtensionPlacement::Wrapped;
+        let win_repairer = WindowsRepairer { is_pypy: false };
+        let elf_repairer = ElfRepairer {
+            platform_tag: None,
+            target: linux.clone(),
+            manifest_path: PathBuf::from("Cargo.toml"),
+            allow_linking_libpython: false,
+        };
+
+        // Only top-level non-bin, non-CFFI/UniFFI Windows extensions place DLLs at wheel root.
+        assert!(places_windows_dlls_at_root(&win, &pyo3, false, &top_level));
+        assert!(!places_windows_dlls_at_root(&win, &pyo3, false, &in_pkg));
+        assert!(!places_windows_dlls_at_root(&win, &pyo3, false, &wrapped));
+        assert!(!places_windows_dlls_at_root(&win, &bin, false, &top_level));
+        assert!(!places_windows_dlls_at_root(&win, &bin, true, &top_level));
+        assert!(!places_windows_dlls_at_root(&win, &cffi, false, &top_level));
+        assert!(!places_windows_dlls_at_root(
+            &win, &uniffi, false, &top_level
+        ));
+        assert!(!places_windows_dlls_at_root(
+            &linux, &pyo3, false, &top_level
+        ));
+
+        assert_eq!(
+            repair_libs_target(
+                &win_repairer,
+                "my_pkg",
+                places_windows_dlls_at_root(&win, &pyo3, false, &top_level)
+            ),
+            (PathBuf::new(), Some("my_pkg"))
+        );
+        assert_eq!(
+            repair_libs_target(
+                &win_repairer,
+                "my_pkg",
+                places_windows_dlls_at_root(&win, &pyo3, false, &in_pkg)
+            ),
+            (PathBuf::from("my_pkg.libs"), None)
+        );
+        assert_eq!(
+            repair_libs_target(
+                &elf_repairer,
+                "my_pkg",
+                places_windows_dlls_at_root(&linux, &pyo3, false, &top_level)
+            ),
+            (PathBuf::from("my_pkg.libs"), None)
+        );
     }
 }

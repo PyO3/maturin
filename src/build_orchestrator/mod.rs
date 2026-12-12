@@ -840,7 +840,7 @@ impl<'a> BuildOrchestrator<'a> {
                 bail!("You can't define entrypoints yourself for a binary project");
             }
 
-            if self.context.project.project_layout.python_module.is_some() {
+            if self.context.project.project_layout.python.is_some() {
                 bail!("Sorry, adding python code to a wasm binary is currently not supported")
             }
         }
@@ -1110,11 +1110,9 @@ pub(crate) mod tests {
         });
         let layout = ProjectLayout {
             project_root: root.to_path_buf(),
-            python_dir: root.to_path_buf(),
-            python_module: None,
-            python_packages: Vec::new(),
-            rust_module: root.to_path_buf(),
             extension_name: "pyo3_abi3_and_abi3t".to_string(),
+            placement: crate::ExtensionPlacement::Wrapped,
+            python: None,
             data: None,
         };
         BuildContext {
@@ -1435,7 +1433,7 @@ pub(crate) mod tests {
         let interp = linux_cpython(&target, 12, "", Some("x86_64-linux-gnu"));
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
 
-        let cases: &[(&str, &[&str])] = &[
+        let cases: &[(&str, &[&str], &str)] = &[
             (
                 "test-crates/pyo3-mixed-include-exclude",
                 &[
@@ -1450,6 +1448,7 @@ pub(crate) mod tests {
                     "pyo3_mixed_include_exclude/python_module/__init__.py",
                     "pyo3_mixed_include_exclude/python_module/double.py",
                 ],
+                "pyo3_mixed_include_exclude/pyo3_mixed_include_exclude.cpython-312-x86_64-linux-gnu.so",
             ),
             (
                 "test-crates/pyo3-mixed-py-subdir",
@@ -1463,15 +1462,30 @@ pub(crate) mod tests {
                     "pyo3_mixed_py_subdir/python_module/__init__.py",
                     "pyo3_mixed_py_subdir/python_module/double.py",
                 ],
+                "pyo3_mixed_py_subdir/_pyo3_mixed.cpython-312-x86_64-linux-gnu.so",
+            ),
+            (
+                "test-crates/pyo3-mixed-top-level",
+                &[
+                    "_pyo3_mixed_top_level.pyi",
+                    "pyo3_mixed_top_level-2.1.3.dist-info/METADATA",
+                    "pyo3_mixed_top_level-2.1.3.dist-info/RECORD",
+                    "pyo3_mixed_top_level-2.1.3.dist-info/WHEEL",
+                    "pyo3_mixed_top_level/__init__.py",
+                ],
+                "_pyo3_mixed_top_level.cpython-312-x86_64-linux-gnu.so",
             ),
         ];
 
-        for (rel_pkg, expected_non_ext) in cases {
+        for (rel_pkg, expected_non_ext, expected_ext) in cases {
             let pkg_root = repo_root.join(rel_pkg);
-            let cargo_toml_path = pkg_root.join("Cargo.toml");
             let pyproject_path = pkg_root.join("pyproject.toml");
-            let cargo_toml = CargoToml::from_path(&cargo_toml_path).unwrap();
             let pyproject = PyProjectToml::new(&pyproject_path).unwrap();
+            let cargo_toml_path = pyproject
+                .manifest_path()
+                .map(|p| pkg_root.join(p))
+                .unwrap_or_else(|| pkg_root.join("Cargo.toml"));
+            let cargo_toml = CargoToml::from_path(&cargo_toml_path).unwrap();
             let crate_name = cargo_toml.package.name.clone();
             let module_name = pyproject
                 .module_name()
@@ -1556,6 +1570,10 @@ pub(crate) mod tests {
                 "{record_name} contains backslashes:\n{record_contents}"
             );
 
+            assert!(
+                file_names.iter().any(|name| name == expected_ext),
+                "expected extension {expected_ext} in wheel for {rel_pkg}, got: {file_names:?}"
+            );
             let actual: BTreeSet<String> = file_names
                 .into_iter()
                 .filter(|name| !name.ends_with(".so") && !name.ends_with(".pyc"))
@@ -1733,5 +1751,101 @@ pub(crate) mod tests {
             err.to_string().contains("Cargo didn't build a binary"),
             "unexpected error: {err:#}"
         );
+    }
+
+    #[test]
+    fn top_level_extension_packages_pregenerated_multifile_stubs_in_wheel() {
+        use crate::{PyProjectToml, WheelTag};
+        use std::collections::BTreeSet;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg_root = tmp.path().join("proj");
+        fs_err::create_dir_all(pkg_root.join("src/my_pkg")).unwrap();
+        fs_err::write(pkg_root.join("src/my_pkg/__init__.py"), "").unwrap();
+        fs_err::create_dir_all(pkg_root.join("src/_native")).unwrap();
+        fs_err::write(
+            pkg_root.join("src/_native/__init__.pyi"),
+            "def f() -> int: ...\n",
+        )
+        .unwrap();
+        fs_err::write(
+            pkg_root.join("src/_native/sub.pyi"),
+            "def g() -> int: ...\n",
+        )
+        .unwrap();
+        let pyproject_path = pkg_root.join("pyproject.toml");
+        fs_err::write(
+            &pyproject_path,
+            r#"
+[build-system]
+requires = ["maturin"]
+build-backend = "maturin"
+[project]
+name = "my-pkg"
+version = "0.1.0"
+[tool.maturin]
+python-source = "src"
+python-packages = ["my_pkg"]
+module-name = "_native"
+"#,
+        )
+        .unwrap();
+        let pyproject = PyProjectToml::new(&pyproject_path).unwrap();
+        let layout =
+            ProjectLayout::resolve_from_pyproject(&pkg_root, "_native", Some(&pyproject)).unwrap();
+        assert_eq!(layout.module_dir(), Path::new(""));
+
+        let dummy_cdylib = tmp.path().join("lib_native.so");
+        fs_err::write(&dummy_cdylib, b"\x7fELFdummy").unwrap();
+        let target = Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
+        let interp = linux_cpython(&target, 12, "", Some("x86_64-linux-gnu"));
+
+        let mut ctx = synthetic_pyo3_context(&pkg_root, target.clone(), None, vec![interp.clone()]);
+        ctx.project.project_layout = layout;
+        ctx.project.pyproject_toml_path = pyproject_path;
+        ctx.project.pyproject_toml = Some(pyproject);
+        ctx.project.metadata24 = Metadata24::new("my-pkg".to_string(), Version::new([0, 1, 0]));
+        ctx.project.crate_name = "my-pkg".to_string();
+        ctx.project.module_name = "_native".to_string();
+        ctx.project.target_dir = tmp.path().join("target");
+        ctx.artifact.out = tmp.path().join("wheels");
+
+        let mut audited = [AuditedArtifact {
+            artifact: BuildArtifact {
+                path: dummy_cdylib,
+                import_lib_path: None,
+                debuginfo_path: None,
+                linked_paths: Vec::new(),
+                thin_artifacts: Vec::new(),
+                staging: CargoOutputState::NotStaged,
+            },
+            external_libs: Vec::new(),
+            arch_requirements: HashMap::new(),
+        }];
+        let tag = WheelTag::new(
+            ["cp312".to_string()],
+            ["cp312".to_string()],
+            ["linux_x86_64".to_string()],
+        );
+        let wheel_path = BuildOrchestrator::new(&ctx)
+            .write_wheel(
+                &tag,
+                &mut audited,
+                Some(&interp),
+                |td| Ok(Pyo3BindingGenerator::new_version_specific(&interp, td)),
+                &None,
+                &HashMap::new(),
+            )
+            .unwrap();
+
+        let wheel = zip::ZipArchive::new(fs_err::File::open(&wheel_path).unwrap()).unwrap();
+        let names: BTreeSet<String> = wheel
+            .file_names()
+            .map(|n| n.unwrap().into_owned())
+            .collect();
+        assert!(names.contains("_native.cpython-312-x86_64-linux-gnu.so"));
+        assert!(names.contains("_native/__init__.pyi"));
+        assert!(names.contains("_native/sub.pyi"));
+        assert!(names.contains("my_pkg/__init__.py"));
     }
 }

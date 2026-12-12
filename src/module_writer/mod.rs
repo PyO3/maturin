@@ -194,26 +194,10 @@ pub fn write_python_part(
     pyproject_toml: Option<&PyProjectToml>,
     target_dir: &Path,
 ) -> Result<()> {
-    let python_dir = &project_layout.python_dir;
-    let mut python_packages = Vec::new();
-    if let Some(python_module) = project_layout.python_module.as_ref() {
-        python_packages.push(python_module.to_path_buf());
-    }
-    for package in &project_layout.python_packages {
-        let package_path = python_dir.join(package);
-        if python_packages.contains(&package_path) {
-            continue;
-        }
-        python_packages.push(package_path);
-    }
-    // Deduplicate nested packages (e.g. `["pkg", "pkg/sub"]`) so files in
-    // subdirectories are never visited twice.
-    let all_packages = python_packages.clone();
-    python_packages.retain(|pkg| {
-        !all_packages
-            .iter()
-            .any(|other| other != pkg && pkg.starts_with(other))
-    });
+    let python_dir = project_layout
+        .python_dir()
+        .unwrap_or(&project_layout.project_root);
+    let python_packages = project_layout.python_package_dirs();
 
     // Walk each Python package directory directly rather than walking all of `project_root`.
     // This supports `python-source` directories located outside `project_root` (e.g. `../python`)
@@ -225,7 +209,7 @@ pub fn write_python_part(
         .project_root
         .ancestors()
         .any(|dir| dir.join(".git").exists() || dir.join(".jj").exists());
-    for package_root in &python_packages {
+    for package_root in python_packages {
         let mut ignore_dirs = Vec::new();
         if let Ok(rel) = package_root.strip_prefix(&project_layout.project_root) {
             let mut cur = project_layout.project_root.clone();
@@ -251,7 +235,7 @@ pub fn write_python_part(
         let child_ignore_cache: std::sync::Mutex<
             std::collections::HashMap<PathBuf, Option<ignore::gitignore::Gitignore>>,
         > = std::sync::Mutex::new(std::collections::HashMap::new());
-        let skip_build = skip_build_dirs(target_dir, &python_packages);
+        let skip_build = skip_build_dirs(target_dir, python_packages);
         let mut builder = WalkBuilder::new(package_root);
         builder
             .hidden(false)
@@ -615,14 +599,13 @@ pub fn write_pth(
     project_layout: &ProjectLayout,
     metadata24: &Metadata24,
 ) -> Result<()> {
-    if project_layout.python_module.is_some() || !project_layout.python_packages.is_empty() {
-        let absolute_path = project_layout
-            .python_dir
+    if let Some(python_dir) = project_layout.python_dir() {
+        let absolute_path = python_dir
             .normalize()
             .with_context(|| {
                 format!(
                     "python dir path `{}` does not exist or is invalid",
-                    project_layout.python_dir.display()
+                    python_dir.display()
                 )
             })?
             .into_path_buf();
@@ -940,13 +923,14 @@ Tag: cp315-abi3t-manylinux_2_17_x86_64
         )?;
 
         let layout = ProjectLayout {
-            python_module: Some(pkg_dir),
-            python_packages: Vec::new(),
-            rust_module: std::path::PathBuf::from("my_pkg"),
-            extension_name: "my_pkg".to_string(),
-            data: None,
             project_root: project_root.clone(),
-            python_dir: project_root.clone(),
+            extension_name: "my_pkg".to_string(),
+            placement: crate::ExtensionPlacement::InPackage(std::path::PathBuf::from("my_pkg")),
+            python: Some(crate::PythonLayout::for_test(
+                project_root.clone(),
+                vec![pkg_dir],
+            )),
+            data: None,
         };
         let metadata = Metadata24::new("my-pkg".to_string(), Version::new([0, 1, 0]));
         let wheel_dir = outer.path().join("dist");
@@ -1038,11 +1022,14 @@ Tag: cp315-abi3t-manylinux_2_17_x86_64
 
         let layout = ProjectLayout {
             project_root: project_root.clone(),
-            python_dir: project_root.clone(),
-            python_module: Some(pkg_dir),
-            python_packages: Vec::new(),
-            rust_module: project_root.join("bin_with_python_module"),
             extension_name: "bin_with_python_module".to_string(),
+            placement: crate::ExtensionPlacement::InPackage(std::path::PathBuf::from(
+                "bin_with_python_module",
+            )),
+            python: Some(crate::PythonLayout::for_test(
+                project_root.clone(),
+                vec![pkg_dir],
+            )),
             data: None,
         };
         let metadata = Metadata24::new(
@@ -1160,11 +1147,12 @@ include = [
 
         let layout = ProjectLayout {
             project_root: project_root.clone(),
-            python_dir: project_root.clone(),
-            python_module: Some(pkg_dir),
-            python_packages: Vec::new(),
-            rust_module: project_root.join("my_ext"),
             extension_name: "my_ext".to_string(),
+            placement: crate::ExtensionPlacement::InPackage(std::path::PathBuf::from("my_ext")),
+            python: Some(crate::PythonLayout::for_test(
+                project_root.clone(),
+                vec![pkg_dir],
+            )),
             data: None,
         };
         let metadata = Metadata24::new("my-ext".to_string(), Version::new([0, 1, 0]));
@@ -1247,11 +1235,12 @@ include = [
         )?;
         let layout = ProjectLayout {
             project_root: project_root.clone(),
-            python_dir: project_root.clone(),
-            python_module: Some(pkg_dir),
-            python_packages: Vec::new(),
-            rust_module: project_root.join("my_pkg"),
             extension_name: "my_pkg".to_string(),
+            placement: crate::ExtensionPlacement::InPackage(std::path::PathBuf::from("my_pkg")),
+            python: Some(crate::PythonLayout::for_test(
+                project_root.clone(),
+                vec![pkg_dir],
+            )),
             data: Some(project_root.join("my-pkg.data")),
         };
         let metadata = Metadata24::new("my-pkg".to_string(), Version::new([1, 0, 0]));
@@ -1303,6 +1292,127 @@ include = [
                 & 0o777,
             0o755
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_write_python_part_includes_files_for_pure_rust_wheel() -> Result<()> {
+        use super::{ProjectLayout, write_python_part};
+        use normpath::PathExt as _;
+
+        let temp_dir = TempDir::new()?;
+        let project_root = temp_dir.path().normalize()?.into_path_buf();
+        fs::write(project_root.join("notice.txt"), "third-party notice\n")?;
+        let pyproject: crate::PyProjectToml = toml::from_str(
+            r#"
+[build-system]
+requires = ["maturin"]
+build-backend = "maturin"
+[tool.maturin]
+include = [{ path = "notice.txt", format = "wheel" }]
+"#,
+        )?;
+        let layout = ProjectLayout {
+            project_root: project_root.clone(),
+            extension_name: "pure_ext".to_string(),
+            placement: crate::ExtensionPlacement::Wrapped,
+            python: None,
+            data: None,
+        };
+        let metadata = Metadata24::new("pure-ext".to_string(), Version::new([0, 1, 0]));
+        let wheel_dir = temp_dir.path().join("dist");
+        fs::create_dir_all(&wheel_dir)?;
+        let wheel_writer = WheelWriter::new(
+            "py3-none-any",
+            &wheel_dir,
+            &metadata,
+            SimpleFileOptions::default(),
+        )?;
+        let mut writer = VirtualWriter::new(wheel_writer, Override::empty());
+        write_python_part(
+            &mut writer,
+            &layout,
+            Some(&pyproject),
+            &temp_dir.path().join("target"),
+        )?;
+        let wheel_path = writer.finish(
+            &metadata,
+            &project_root,
+            &[WheelTag::new(
+                ["py3".to_string()],
+                ["none".to_string()],
+                ["any".to_string()],
+            )],
+            None,
+        )?;
+        let mut wheel = ZipArchive::new(fs::File::open(&wheel_path)?)?;
+        assert!(wheel.by_name("notice.txt").is_ok());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_write_python_part_preserves_symlinked_python_packages() -> Result<()> {
+        use super::{ProjectLayout, write_python_part};
+        use normpath::PathExt as _;
+
+        let outer = TempDir::new()?;
+        let shared = outer.path().join("shared/shared_pkg");
+        fs::create_dir_all(&shared)?;
+        fs::write(shared.join("__init__.py"), "VALUE = 42\n")?;
+
+        let project_root = outer.path().join("proj");
+        fs::create_dir_all(project_root.join("src"))?;
+        std::os::unix::fs::symlink(&shared, project_root.join("src/shared_pkg"))?;
+
+        let project_root = project_root.normalize()?.into_path_buf();
+        let pyproject: crate::PyProjectToml = toml::from_str(
+            r#"
+[build-system]
+requires = ["maturin"]
+build-backend = "maturin"
+[tool.maturin]
+python-source = "src"
+python-packages = ["shared_pkg"]
+module-name = "_native"
+"#,
+        )?;
+        let layout =
+            ProjectLayout::resolve_from_pyproject(&project_root, "_native", Some(&pyproject))?;
+        assert_eq!(layout.placement, crate::ExtensionPlacement::TopLevel);
+        assert_eq!(
+            layout.python_package_dirs(),
+            &[project_root.join("src/shared_pkg")]
+        );
+
+        let metadata = Metadata24::new("proj".to_string(), Version::new([0, 1, 0]));
+        let wheel_dir = outer.path().join("dist");
+        fs::create_dir_all(&wheel_dir)?;
+        let wheel_writer = WheelWriter::new(
+            "py3-none-any",
+            &wheel_dir,
+            &metadata,
+            SimpleFileOptions::default(),
+        )?;
+        let mut writer = VirtualWriter::new(wheel_writer, Override::empty());
+        write_python_part(
+            &mut writer,
+            &layout,
+            Some(&pyproject),
+            &project_root.join("target"),
+        )?;
+        let wheel_path = writer.finish(
+            &metadata,
+            &project_root,
+            &[WheelTag::new(
+                ["py3".to_string()],
+                ["none".to_string()],
+                ["any".to_string()],
+            )],
+            None,
+        )?;
+        let mut wheel = ZipArchive::new(fs::File::open(&wheel_path)?)?;
+        assert!(wheel.by_name("shared_pkg/__init__.py").is_ok());
         Ok(())
     }
 }

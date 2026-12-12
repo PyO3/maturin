@@ -53,7 +53,7 @@ impl<'a> BindingGenerator for CffiBindingGenerator<'a> {
             // https://cffi.readthedocs.io/en/stable/embedding.html#issues-about-using-the-so
             super::cdylib_filename(extension_name, context.project.target.target_os())
         };
-        let base_path = context.project.project_layout.artifact_dir(true);
+        let base_path = context.project.artifact_dir();
         let artifact_target =
             ArtifactTarget::ExtensionModule(base_path.join(&cffi_module_file_name));
 

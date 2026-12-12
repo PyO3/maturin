@@ -1769,7 +1769,7 @@ pub(crate) mod tests {
 
             let layout = &context.project.project_layout;
             let so_name = self.interpreter.get_library_name(&layout.extension_name);
-            let base = layout.artifact_dir(true);
+            let base = context.project.artifact_dir();
             let mut additional_files = HashMap::new();
             for (name, data) in [
                 ("__init__.py", "from .ffi import *\n"),
@@ -1925,6 +1925,7 @@ pub(crate) mod tests {
         fn run_build<F, G>(
             &self,
             module_name: &str,
+            bridge: Option<BridgeModel>,
             editable: bool,
             generate_stubs: bool,
             make_generator: F,
@@ -1947,6 +1948,9 @@ pub(crate) mod tests {
                 None,
                 vec![self.harness.interp.clone()],
             );
+            if let Some(bridge) = bridge {
+                ctx.project.bridge = bridge;
+            }
             ctx.project.project_layout = before.clone();
             ctx.project.pyproject_toml_path = self.pyproject_path.clone();
             ctx.project.pyproject_toml = Some(pyproject.clone());
@@ -2016,7 +2020,7 @@ pub(crate) mod tests {
         }
 
         fn build(&self, module_name: &str) -> BuiltTestWheel {
-            self.run_build(module_name, false, false, |td| {
+            self.run_build(module_name, None, false, false, |td| {
                 Ok(Pyo3BindingGenerator::new_version_specific(
                     &self.harness.interp,
                     td,
@@ -2029,7 +2033,7 @@ pub(crate) mod tests {
             module_name: &str,
             stubs: HashMap<PathBuf, String>,
         ) -> BuiltTestWheel {
-            self.run_build(module_name, false, true, |td| {
+            self.run_build(module_name, None, false, true, |td| {
                 Ok(
                     Pyo3BindingGenerator::new_version_specific(&self.harness.interp, td)
                         .with_stub_files(stubs),
@@ -2038,7 +2042,7 @@ pub(crate) mod tests {
         }
 
         fn build_editable(&self, module_name: &str) -> BuiltTestWheel {
-            self.run_build(module_name, true, false, |td| {
+            self.run_build(module_name, None, true, false, |td| {
                 Ok(Pyo3BindingGenerator::new_version_specific(
                     &self.harness.interp,
                     td,
@@ -2051,7 +2055,7 @@ pub(crate) mod tests {
             module_name: &str,
             stubs: HashMap<PathBuf, String>,
         ) -> BuiltTestWheel {
-            self.run_build(module_name, true, true, |td| {
+            self.run_build(module_name, None, true, true, |td| {
                 Ok(
                     Pyo3BindingGenerator::new_version_specific(&self.harness.interp, td)
                         .with_stub_files(stubs),
@@ -2060,7 +2064,7 @@ pub(crate) mod tests {
         }
 
         fn build_editable_cffi_style(&self, module_name: &str) -> BuiltTestWheel {
-            self.run_build(module_name, true, false, |_| {
+            self.run_build(module_name, Some(BridgeModel::Cffi), true, false, |_| {
                 Ok(CffiStylePackageGenerator {
                     interpreter: &self.harness.interp,
                 })

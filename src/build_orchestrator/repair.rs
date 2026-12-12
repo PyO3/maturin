@@ -187,10 +187,7 @@ impl BuildOrchestrator<'_> {
         let artifact_dir = if use_shim {
             project.metadata24.get_scripts_platlib_dir()
         } else {
-            project.project_layout.artifact_dir(matches!(
-                project.bridge(),
-                BridgeModel::Cffi | BridgeModel::UniFfi
-            ))
+            project.artifact_dir()
         };
 
         // Put external libs in `${distribution_name}.libs` (or `.dylibs` on macOS).

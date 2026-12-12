@@ -32,7 +32,7 @@ impl BindingGenerator for UniFfiBindingGenerator {
         artifact: &BuildArtifact,
         _module: &Path,
     ) -> Result<GeneratorOutput> {
-        let base_path = context.project.project_layout.artifact_dir(true);
+        let base_path = context.project.artifact_dir();
 
         let crate_dir = context.project.manifest_path.parent().with_context(|| {
             format!(

@@ -128,17 +128,15 @@ impl ExtensionPlacement {
         }
     }
 
-    /// Directory holding the compiled artifact, relative to the wheel root.
+    /// Directory holding a bridge-generated package (CFFI / UniFFI), relative
+    /// to the wheel root.
     ///
-    /// CFFI and UniFFI nest their generated package inside `<wheel_dir>/<ext>/`
-    /// when not wrapped; PyO3 and wrapped projects place it directly in `wheel_dir`.
-    pub fn artifact_dir(&self, extension_name: &str, nest_in_mixed: bool) -> PathBuf {
+    /// Both `Wrapped` and `TopLevel` place the generated `<extension_name>/`
+    /// package at the wheel root; `InPackage(dir)` nests it inside `<dir>/<extension_name>/`.
+    pub fn generated_package_dir(&self, extension_name: &str) -> PathBuf {
         match self {
-            Self::Wrapped => PathBuf::from(extension_name),
-            Self::InPackage(dir) if nest_in_mixed => dir.join(extension_name),
-            Self::InPackage(dir) => dir.clone(),
-            Self::TopLevel if nest_in_mixed => PathBuf::from(extension_name),
-            Self::TopLevel => PathBuf::new(),
+            Self::Wrapped | Self::TopLevel => PathBuf::from(extension_name),
+            Self::InPackage(dir) => dir.join(extension_name),
         }
     }
 }
@@ -865,10 +863,10 @@ impl ProjectLayout {
         self.placement.wheel_dir(&self.extension_name)
     }
 
-    /// Directory holding the compiled extension artifact, relative to the wheel root.
-    pub fn artifact_dir(&self, nest_in_mixed: bool) -> PathBuf {
-        self.placement
-            .artifact_dir(&self.extension_name, nest_in_mixed)
+    /// Directory holding a bridge-generated package (CFFI / UniFFI), relative
+    /// to the wheel root.
+    pub fn generated_package_dir(&self) -> PathBuf {
+        self.placement.generated_package_dir(&self.extension_name)
     }
 
     /// Layout and precedence rules for this extension's type stub files.
@@ -1445,10 +1443,6 @@ mod tests {
                 .unwrap();
         assert_eq!(ns_layout.extension_name, "_native");
         assert_eq!(ns_layout.module_dir(), Path::new("my/example/namespace"));
-        assert_eq!(
-            ns_layout.artifact_dir(false),
-            Path::new("my/example/namespace")
-        );
 
         // 2. Mixed CFFI dotted vs simple (#2219, #2233)
         let cffi_dotted = tempfile::tempdir().unwrap();
@@ -1457,23 +1451,23 @@ mod tests {
         let cd_layout =
             ProjectLayout::resolve_from_pyproject(cffi_dotted.path(), "foo.bar._ext", None)
                 .unwrap();
-        assert_eq!(cd_layout.artifact_dir(true), Path::new("foo/bar/_ext"));
-        assert_eq!(cd_layout.artifact_dir(false), Path::new("foo/bar"));
+        assert_eq!(cd_layout.generated_package_dir(), Path::new("foo/bar/_ext"));
+        assert_eq!(cd_layout.module_dir(), Path::new("foo/bar"));
 
         let cffi_simple = tempfile::tempdir().unwrap();
         fs::create_dir_all(cffi_simple.path().join("foo")).unwrap();
         fs::write(cffi_simple.path().join("foo/__init__.py"), "").unwrap();
         let cs_layout =
             ProjectLayout::resolve_from_pyproject(cffi_simple.path(), "foo", None).unwrap();
-        assert_eq!(cs_layout.artifact_dir(true), Path::new("foo/foo"));
-        assert_eq!(cs_layout.artifact_dir(false), Path::new("foo"));
+        assert_eq!(cs_layout.generated_package_dir(), Path::new("foo/foo"));
+        assert_eq!(cs_layout.module_dir(), Path::new("foo"));
 
         // 3. Pure Rust layout
         let pure = tempfile::tempdir().unwrap();
         let pure_layout =
             ProjectLayout::resolve_from_pyproject(pure.path(), "my_mod", None).unwrap();
-        assert_eq!(pure_layout.artifact_dir(false), Path::new("my_mod"));
-        assert_eq!(pure_layout.artifact_dir(true), Path::new("my_mod"));
+        assert_eq!(pure_layout.module_dir(), Path::new("my_mod"));
+        assert_eq!(pure_layout.generated_package_dir(), Path::new("my_mod"));
     }
 
     #[test]
@@ -1607,8 +1601,7 @@ module-name = "_native"
         assert_eq!(layout.placement, ExtensionPlacement::TopLevel);
         assert_eq!(layout.extension_name, "_native");
         assert_eq!(layout.module_dir(), Path::new(""));
-        assert_eq!(layout.artifact_dir(false), Path::new(""));
-        assert_eq!(layout.artifact_dir(true), Path::new("_native"));
+        assert_eq!(layout.generated_package_dir(), Path::new("_native"));
         let norm_src = root.join("src").normalize().unwrap().into_path_buf();
         assert_eq!(layout.python_dir(), Some(norm_src.as_path()));
         assert_eq!(layout.editable_extension_dir(), None);
@@ -1852,9 +1845,8 @@ module-name = "_native"
             ProjectLayout::resolve_from_pyproject(pure_top.path(), "_native", Some(&pp)).unwrap();
         assert_eq!(layout.placement, ExtensionPlacement::TopLevel);
         assert_eq!(layout.module_dir(), Path::new(""));
-        assert_eq!(layout.artifact_dir(false), Path::new(""));
         // CFFI/UniFFI place their generated `<ext>/` package at wheel root for `top-level`.
-        assert_eq!(layout.artifact_dir(true), Path::new("_native"));
+        assert_eq!(layout.generated_package_dir(), Path::new("_native"));
         assert!(layout.python_package_dirs().is_empty());
         assert!(layout.python.is_none());
 
@@ -2027,7 +2019,7 @@ module-name = "_native"
         assert_eq!(wrapped_layout.placement, ExtensionPlacement::Wrapped);
         assert_eq!(wrapped_layout.module_dir(), Path::new("_native"));
         // CFFI/UniFFI also place their generated `<ext>/` package at wheel root for `wrapped`.
-        assert_eq!(wrapped_layout.artifact_dir(true), Path::new("_native"));
+        assert_eq!(wrapped_layout.generated_package_dir(), Path::new("_native"));
         assert_eq!(
             wrapped_layout.python_package_dirs(),
             &[normalize_lexical(&wrapped_dir.path().join("helpers"))]
@@ -2073,7 +2065,10 @@ module-name = "_native"
             ExtensionPlacement::InPackage(PathBuf::from("my_pkg"))
         );
         // CFFI/UniFFI nest `<dir>/<ext>/` for `in-package`.
-        assert_eq!(single_in_pkg.artifact_dir(true), Path::new("my_pkg/my_pkg"));
+        assert_eq!(
+            single_in_pkg.generated_package_dir(),
+            Path::new("my_pkg/my_pkg")
+        );
         let norm_src = in_pkg_dir
             .path()
             .join("src")
@@ -2098,7 +2093,7 @@ module-name = "_native"
             ExtensionPlacement::InPackage(PathBuf::from("ns_pkg/sub"))
         );
         assert_eq!(
-            dotted_in_pkg.artifact_dir(true),
+            dotted_in_pkg.generated_package_dir(),
             Path::new("ns_pkg/sub/_native")
         );
 

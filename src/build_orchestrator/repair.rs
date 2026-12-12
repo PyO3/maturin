@@ -627,6 +627,7 @@ mod auditwheel_cross_tests {
         host_interp.probe = Some(crate::python_interpreter::InterpreterProbe {
             executable: PathBuf::from("/usr/bin/python3"),
             platform: Some("macosx_11_0_arm64".to_string()),
+            is_prerelease: false,
         });
 
         let mut probed = false;

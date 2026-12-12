@@ -390,7 +390,8 @@ impl BuildContextBuilder {
             user_interpreters,
             build_options.python.find_interpreter,
             has_import_lib_support,
-        );
+        )
+        .allow_prereleases(build_options.python.allow_prereleases);
         resolver.resolve_with_bridge_upgrade(|interpreters| {
             upgrade_bridge_stable_abi(
                 bridge.clone(),

@@ -1097,7 +1097,7 @@ mod tests {
                 tmp.path(),
             )
             .unwrap();
-            assert!(!tmp.path().join("maturin/my_mod.def").exists());
+            assert!(!tmp.path().join("maturin").join("my_mod.def").exists());
         }
 
         for bridge in [pyo3_bridge(None), BridgeModel::Cffi] {
@@ -1115,7 +1115,7 @@ mod tests {
                 case_dir.path(),
             )
             .unwrap();
-            let def_path = case_dir.path().join("maturin/my_mod.def");
+            let def_path = case_dir.path().join("maturin").join("my_mod.def");
             assert_eq!(
                 fs::read_to_string(&def_path).unwrap(),
                 "LIBRARY my_mod\nEXPORTS\n    PyInit_my_mod\n"

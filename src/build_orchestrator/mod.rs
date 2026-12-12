@@ -1721,7 +1721,8 @@ pub(crate) mod tests {
         assert!(sdist_excludes.matched(&own_tarball, false).is_whitelist());
         assert!(!sdist_excludes.matched(&other_tarball, false).is_whitelist());
 
-        ctx.artifact.out = PathBuf::from("/outside/job[1]/dist{");
+        let outside_tmp = tempfile::tempdir().unwrap();
+        ctx.artifact.out = outside_tmp.path().join("job[1]").join("dist{");
         let outside_excludes = BuildOrchestrator::new(&ctx)
             .excludes(Format::Sdist)
             .unwrap();

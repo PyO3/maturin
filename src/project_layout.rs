@@ -9,13 +9,26 @@ use std::io;
 use std::path::{Path, PathBuf};
 use tracing::{debug, instrument, warn};
 
-/// Returns `true` if `dir` contains only type stub files (`.pyi`, `py.typed`)
-/// and subdirectories thereof (with at least one `.pyi` file and no other files).
+/// Returns `true` if `dir` contains at least one runtime Python module (`.py`
+/// file, recursively).
 ///
-/// Multi-file type stubs generated for a top-level extension (e.g.
-/// `src/_native/__init__.pyi`) live in a directory sharing the extension's name
-/// and must not be mistaken for a runtime Python package on subsequent builds.
-fn is_stub_only_dir(dir: &Path) -> bool {
+/// Unknown files (such as macOS `.DS_Store` or editor swap files), type stubs
+/// (`.pyi`, `py.typed`), and Rust crate files (`Cargo.toml`) do not make a
+/// directory a runtime Python package.
+fn contains_python_source(dir: &Path) -> bool {
+    walkdir::WalkDir::new(dir)
+        .into_iter()
+        .flatten()
+        .any(|entry| {
+            entry.file_type().is_file()
+                && entry.path().extension().and_then(|e| e.to_str()) == Some("py")
+        })
+}
+
+/// Collect `.pyi` and `py.typed` files under `dir` in deterministic order,
+/// returning an empty `Vec` if no `.pyi` file is present.
+fn collect_stub_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
     let mut has_pyi = false;
     for entry in walkdir::WalkDir::new(dir).into_iter().flatten() {
         if !entry.file_type().is_file() {
@@ -24,13 +37,34 @@ fn is_stub_only_dir(dir: &Path) -> bool {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) == Some("pyi") {
             has_pyi = true;
+            files.push(path.to_path_buf());
         } else if path.file_name().and_then(|n| n.to_str()) == Some("py.typed") {
-            continue;
-        } else {
-            return false;
+            files.push(path.to_path_buf());
         }
     }
-    has_pyi
+    if has_pyi {
+        files.sort();
+        files
+    } else {
+        Vec::new()
+    }
+}
+
+/// Deduplicate paths so nested entries (e.g. `pkg` and `pkg/sub`) are never
+/// walked twice.
+fn deduplicate_package_dirs(mut dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut unique = Vec::with_capacity(dirs.len());
+    for dir in dirs.drain(..) {
+        if !unique.contains(&dir) {
+            unique.push(dir);
+        }
+    }
+    let all = unique.clone();
+    unique.retain(|pkg| {
+        !all.iter()
+            .any(|other| other != pkg && pkg.starts_with(other))
+    });
+    unique
 }
 
 /// Returns `true` when `project_root` uses the Python-first `src/` + `rust/Cargo.toml` layout.
@@ -58,25 +92,96 @@ fn has_python_src_layout(
 
 const PYPROJECT_TOML: &str = "pyproject.toml";
 
-/// Python source tree configuration for a mixed Python/Rust project.
+/// Where the compiled extension module is placed inside the wheel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExtensionPlacement {
+    /// Pure-Rust wrapper package: maturin generates `<extension_name>/__init__.py`
+    /// and places the extension at `<extension_name>/<extension_name>.<ext>`.
+    Wrapped,
+    /// Extension placed inside an existing Python package directory
+    /// (e.g. `my_pkg` or `my/example/namespace`).
+    InPackage(PathBuf),
+    /// Top-level extension module at the wheel root (`<extension_name>.<ext>`),
+    /// next to `python-packages`.
+    TopLevel,
+}
+
+impl ExtensionPlacement {
+    /// Returns `true` if maturin generates a wrapper package around the extension.
+    pub fn is_wrapped(&self) -> bool {
+        matches!(self, Self::Wrapped)
+    }
+
+    /// Returns `true` if the extension sits at the wheel root next to `python-packages`.
+    pub fn is_top_level(&self) -> bool {
+        matches!(self, Self::TopLevel)
+    }
+
+    /// Directory holding the extension module, relative to the wheel root.
+    pub fn wheel_dir(&self, extension_name: &str) -> PathBuf {
+        match self {
+            Self::Wrapped => PathBuf::from(extension_name),
+            Self::InPackage(dir) => dir.clone(),
+            Self::TopLevel => PathBuf::new(),
+        }
+    }
+
+    /// Directory holding the compiled artifact, relative to the wheel root.
+    ///
+    /// CFFI and UniFFI nest their generated package inside `<wheel_dir>/<ext>/`
+    /// when not wrapped; PyO3 and wrapped projects place it directly in `wheel_dir`.
+    pub fn artifact_dir(&self, extension_name: &str, nest_in_mixed: bool) -> PathBuf {
+        match self {
+            Self::Wrapped => PathBuf::from(extension_name),
+            Self::InPackage(dir) if nest_in_mixed => dir.join(extension_name),
+            Self::InPackage(dir) => dir.clone(),
+            Self::TopLevel if nest_in_mixed => PathBuf::from(extension_name),
+            Self::TopLevel => PathBuf::new(),
+        }
+    }
+}
+
+/// Validated Python source tree configuration for a project with Python packages.
+///
+/// Fields are private so the invariants established during resolution
+/// (normalized, deduplicated existing package paths and pre-discovered
+/// top-level stub files) cannot be broken after construction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PythonLayout {
-    /// Absolute path to the directory containing the Python source packages
-    /// (`python-source`, auto-detected `src/`, or `project_root`).
-    pub python_dir: PathBuf,
-    /// Deduplicated Python package or module paths relative to `python_dir`.
-    ///
-    /// Every entry exists on disk under `python_dir`. Includes the top-level
-    /// package inferred from `module-name` (when its directory exists) plus any
-    /// entries from `[tool.maturin] python-packages`.
-    pub packages: Vec<String>,
-    /// Directory inside the wheel (and under `python_dir` for editable installs)
-    /// where the compiled extension module is placed.
-    ///
-    /// Empty (`""`) when the extension is a top-level module sitting at the
-    /// wheel root next to `packages`; e.g. `"my_pkg"` or `"my/ns"` when nested
-    /// inside a package.
-    pub extension_dir: PathBuf,
+    python_dir: PathBuf,
+    package_dirs: Vec<PathBuf>,
+    top_level_stubs: Vec<PathBuf>,
+}
+
+impl PythonLayout {
+    /// Create a `PythonLayout` from already-validated paths (for unit tests).
+    #[cfg(test)]
+    pub(crate) fn for_test(python_dir: PathBuf, package_dirs: Vec<PathBuf>) -> Self {
+        Self {
+            python_dir,
+            package_dirs: deduplicate_package_dirs(package_dirs),
+            top_level_stubs: Vec::new(),
+        }
+    }
+
+    /// Root directory containing the Python source packages (`python-source`,
+    /// auto-detected `src/`, or `project_root`).
+    pub fn python_dir(&self) -> &Path {
+        &self.python_dir
+    }
+
+    /// Normalized, deduplicated Python package/module paths on disk to copy
+    /// into wheels and sdists.
+    pub fn package_dirs(&self) -> &[PathBuf] {
+        &self.package_dirs
+    }
+
+    /// Pre-existing top-level stub files (`<extension_name>.pyi` and/or `.pyi` /
+    /// `py.typed` files inside a non-package `<extension_name>/` directory) to
+    /// package alongside a [`ExtensionPlacement::TopLevel`] extension.
+    pub fn top_level_stubs(&self) -> &[PathBuf] {
+        &self.top_level_stubs
+    }
 }
 
 /// Resolved layout of a maturin project (pure Rust or mixed Python/Rust) and
@@ -88,8 +193,10 @@ pub struct ProjectLayout {
     /// Leaf name of the compiled Rust extension module (e.g. `"_native"` for
     /// `module-name = "my_pkg._native"` or `"_native"`).
     pub extension_name: String,
-    /// Python source tree details for mixed Python/Rust projects; `None` for
-    /// pure Rust projects.
+    /// Where the compiled extension module is placed inside the wheel.
+    pub placement: ExtensionPlacement,
+    /// Python source tree details when the project includes Python packages;
+    /// `None` when there are no Python source packages on disk.
     pub python: Option<PythonLayout>,
     /// The location of the wheel data, if any
     pub data: Option<PathBuf>,
@@ -517,122 +624,60 @@ impl ProjectResolver {
 }
 
 impl ProjectLayout {
-    /// Returns `true` if this is a mixed Python/Rust project with Python source
-    /// packages on disk.
+    /// Returns `true` if the project uses a mixed Python/Rust layout rather
+    /// than a generated pure-Rust wrapper package.
     pub fn is_mixed(&self) -> bool {
-        self.python.is_some()
+        !self.placement.is_wrapped()
     }
 
-    /// Root directory for Python sources (`python-source`, auto-detected `src/`,
-    /// or `project_root` for flat / pure-Rust projects).
-    pub fn python_dir(&self) -> &Path {
+    /// Root directory for Python sources, if the project has Python packages.
+    ///
+    /// Returns `None` for pure-Rust projects with no Python packages (callers
+    /// that need a fallback root for sdist path calculations should explicitly
+    /// use `.unwrap_or(&project_layout.project_root)`).
+    pub fn python_dir(&self) -> Option<&Path> {
+        self.python.as_ref().map(PythonLayout::python_dir)
+    }
+
+    /// Normalized, deduplicated Python package/module paths on disk to copy
+    /// into wheels and sdists (empty when there are no Python packages).
+    pub fn python_package_dirs(&self) -> &[PathBuf] {
+        self.python.as_ref().map_or(&[], PythonLayout::package_dirs)
+    }
+
+    /// Pre-existing top-level stub files to package alongside a
+    /// [`ExtensionPlacement::TopLevel`] extension.
+    pub fn top_level_stubs(&self) -> &[PathBuf] {
         self.python
             .as_ref()
-            .map_or(&self.project_root, |py| &py.python_dir)
-    }
-
-    /// Canonical list of Python package/module paths on disk to copy into
-    /// wheels and sdists (empty for pure Rust projects).
-    ///
-    /// Nested entries (e.g. `["pkg", "pkg/sub"]`) are deduplicated so files in
-    /// subdirectories are never visited twice.
-    pub fn python_package_dirs(&self) -> Vec<PathBuf> {
-        let Some(py) = &self.python else {
-            return Vec::new();
-        };
-        let mut dirs: Vec<PathBuf> = Vec::with_capacity(py.packages.len());
-        for package in &py.packages {
-            let path = py.python_dir.join(package);
-            if !dirs.contains(&path) {
-                dirs.push(path);
-            }
-        }
-        let all = dirs.clone();
-        dirs.retain(|pkg| {
-            !all.iter()
-                .any(|other| other != pkg && pkg.starts_with(other))
-        });
-        dirs
-    }
-
-    /// Top-level stub paths (`<extension_name>.pyi` file and/or a stub-only
-    /// `<extension_name>/` directory) sitting alongside a top-level extension
-    /// module in a mixed project, excluding any already covered by
-    /// `python-packages`.
-    pub fn top_level_stub_paths(&self) -> Vec<PathBuf> {
-        let Some(py) = self.python.as_ref() else {
-            return Vec::new();
-        };
-        if !py.extension_dir.as_os_str().is_empty() {
-            return Vec::new();
-        }
-        let pkg_dirs = self.python_package_dirs();
-        let mut stubs = Vec::new();
-
-        let stub_file = py.python_dir.join(format!("{}.pyi", self.extension_name));
-        if stub_file.is_file() && !pkg_dirs.iter().any(|p| p == &stub_file) {
-            stubs.push(stub_file);
-        }
-
-        let stub_dir = py.python_dir.join(&self.extension_name);
-        if stub_dir.is_dir()
-            && is_stub_only_dir(&stub_dir)
-            && !pkg_dirs.iter().any(|p| p == &stub_dir)
-        {
-            stubs.push(stub_dir);
-        }
-
-        stubs
-    }
-
-    /// Directory the wheel's contents are resolved against, for a mixed python/rust project.
-    ///
-    /// `None` for a pure Rust project, where there is no python source tree to be relative to.
-    pub fn base_path(&self) -> Option<&Path> {
-        self.python.as_ref().map(|py| py.python_dir.as_path())
+            .map_or(&[], PythonLayout::top_level_stubs)
     }
 
     /// Directory where compiled extension artifacts and generated binding files
     /// are written during editable installs.
     ///
-    /// Returns `Some(python_dir)` when the extension lives inside a Python
-    /// package (so Python imports it from the editable package directory), and
-    /// `None` for pure Rust projects or top-level extensions (`extension_dir == ""`).
-    /// Installing top-level extensions (and their generated stubs / CFFI / UniFFI
-    /// wrapper packages) into the editable wheel archive avoids polluting
-    /// `python_dir` with generated files that would alter subsequent builds.
-    pub fn editable_extension_base_path(&self) -> Option<&Path> {
-        self.python
-            .as_ref()
-            .filter(|py| !py.extension_dir.as_os_str().is_empty())
-            .map(|py| py.python_dir.as_path())
+    /// Returns `Some(python_dir)` only when the extension lives inside a Python
+    /// package ([`ExtensionPlacement::InPackage`]), so Python imports it from
+    /// the editable package directory. For [`ExtensionPlacement::Wrapped`] and
+    /// [`ExtensionPlacement::TopLevel`], returns `None` so the extension (and
+    /// any generated stubs / CFFI / UniFFI wrapper package) is installed into
+    /// the editable wheel archive without polluting `python_dir`.
+    pub fn editable_extension_dir(&self) -> Option<&Path> {
+        match (&self.placement, &self.python) {
+            (ExtensionPlacement::InPackage(_), Some(py)) => Some(py.python_dir()),
+            _ => None,
+        }
     }
 
     /// Directory holding the extension module, relative to the root of the wheel.
-    ///
-    /// - For `module-name = "a.b.c"` in a mixed project, this is `a/b`.
-    /// - For a top-level extension next to `python-packages` (`module-name = "_native"`
-    ///   without a `_native/` directory), this is `""` (the wheel root).
-    /// - For a pure Rust project, this is `extension_name`, which is the wrapper
-    ///   package maturin generates around it.
     pub fn module_dir(&self) -> PathBuf {
-        match &self.python {
-            Some(py) => py.extension_dir.clone(),
-            None => PathBuf::from(&self.extension_name),
-        }
+        self.placement.wheel_dir(&self.extension_name)
     }
 
     /// Directory holding the compiled extension artifact, relative to the wheel root.
-    ///
-    /// CFFI and UniFFI mixed projects nest their generated package (and `.so`/`.dll`)
-    /// in `<module_dir>/<extension_name>/`; pure Rust projects and PyO3 extensions
-    /// place the artifact directly in `module_dir()`.
     pub fn artifact_dir(&self, nest_in_mixed: bool) -> PathBuf {
-        match &self.python {
-            Some(py) if nest_in_mixed => py.extension_dir.join(&self.extension_name),
-            Some(py) => py.extension_dir.clone(),
-            None => PathBuf::from(&self.extension_name),
-        }
+        self.placement
+            .artifact_dir(&self.extension_name, nest_in_mixed)
     }
 
     pub(crate) fn resolve_from_pyproject(
@@ -686,9 +731,9 @@ impl ProjectLayout {
         )
     }
 
-    /// Resolve whether the project is pure Rust or mixed Python/Rust, which
-    /// Python packages live under `python_root`, and where the compiled
-    /// extension lands in the wheel.
+    /// Resolve whether the project uses a wrapped pure-Rust layout, an
+    /// in-package mixed layout, or a top-level extension next to
+    /// `python-packages`.
     fn determine(
         project_root: &Path,
         module_name: &str,
@@ -701,46 +746,49 @@ impl ProjectLayout {
         let module_root = parts[0];
         let extension_name = parts[parts.len() - 1].to_string();
 
-        // Check whether `<python_root>/<module_root>` is a Python package
-        // directory. Skip Rust crate directories that happen to share the name
-        // (contain `Cargo.toml` and no `__init__.py`), and for top-level module
-        // names skip stub-only directories (e.g. multi-file `.pyi` stubs written
-        // by `maturin generate-stubs`).
+        let python_root = python_root
+            .normalize()
+            .map(|p| p.into_path_buf())
+            .unwrap_or(python_root);
+
+        // Check whether `<python_root>/<module_root>` is a runtime Python
+        // package directory:
+        // - For single-segment `module-name`, require at least one `.py` file
+        //   somewhere under the directory so stub-only directories (even with
+        //   stray `.DS_Store` / swap files) and Rust crates (`Cargo.toml`) are
+        //   never mistaken for runtime Python packages.
+        // - For dotted `module-name` (`a.b._ext`), allow empty PEP 420
+        //   namespace directories as long as they aren't a Rust crate without
+        //   `__init__.py`.
         let module_pkg_path = python_root.join(module_root);
         let has_module_pkg = if !module_pkg_path.is_dir() {
             false
-        } else if !module_pkg_path.join("__init__.py").is_file()
-            && module_pkg_path.join("Cargo.toml").is_file()
-        {
-            debug!("No __init__.py file found in {}", module_pkg_path.display());
-            false
-        } else if parts.len() == 1 && is_stub_only_dir(&module_pkg_path) {
-            debug!(
-                "Ignoring stub-only directory {} as Python package",
-                module_pkg_path.display()
-            );
-            false
+        } else if parts.len() == 1 {
+            contains_python_source(&module_pkg_path)
         } else {
-            true
+            module_pkg_path.join("__init__.py").is_file()
+                || !module_pkg_path.join("Cargo.toml").is_file()
         };
 
-        // Build the unified list of Python packages under `python_root`.
-        let mut packages = Vec::new();
+        // Normalize and validate all configured `python-packages` entries once.
+        let mut raw_package_dirs = Vec::new();
         if has_module_pkg {
-            packages.push(module_root.to_string());
+            raw_package_dirs.push(module_pkg_path.clone());
         }
-        for package in configured_packages {
-            let package_path = python_root.join(&package);
-            if !package_path.exists() {
-                bail!(
-                    "python-packages entry `{package}` does not exist at `{}`",
-                    package_path.display()
-                );
-            }
-            if !packages.contains(&package) {
-                packages.push(package);
-            }
+        for package in &configured_packages {
+            let package_path = python_root
+                .join(package)
+                .normalize()
+                .with_context(|| {
+                    format!(
+                        "python-packages entry `{package}` does not exist at `{}`",
+                        python_root.join(package).display()
+                    )
+                })?
+                .into_path_buf();
+            raw_package_dirs.push(package_path);
         }
+        let package_dirs = deduplicate_package_dirs(raw_package_dirs);
 
         let data = if let Some(data) = data {
             if !data.is_dir() {
@@ -753,44 +801,61 @@ impl ProjectLayout {
             None
         };
 
-        let python = if !packages.is_empty() {
-            let extension_dir = if parts.len() > 1 {
-                if !has_module_pkg {
+        let (placement, top_level_stubs) = if has_module_pkg {
+            let dir = if parts.len() > 1 {
+                parts[..parts.len() - 1].iter().collect()
+            } else {
+                PathBuf::from(module_name)
+            };
+            crate::ui::status!("🍹 Building a mixed python/rust project");
+            (ExtensionPlacement::InPackage(dir), Vec::new())
+        } else if custom_python_source {
+            if !package_dirs.is_empty() {
+                if parts.len() > 1 {
                     bail!(
                         "module-name `{module_name}` refers to package `{module_root}`, \
                         which does not exist at `{}`.",
                         module_pkg_path.display()
                     );
                 }
-                parts[..parts.len() - 1].iter().collect()
-            } else if has_module_pkg {
-                PathBuf::from(module_name)
-            } else {
-                // Top-level extension module sitting at the wheel root next to
-                // `python-packages`. Reject clashes with a top-level `.py` file
-                // of the same name (nested paths like `my_pkg/_native.py` have a
-                // distinct import path and are allowed; joining onto
-                // `python_root` normalizes leading `./` segments).
+                // Top-level extension at the wheel root next to `python-packages`.
+                // Reject clashes with a top-level `<extension_name>.py` module
+                // (paths are already normalized, so `./_native.py` is caught
+                // while nested `my_pkg/_native.py` is allowed).
                 let top_level_py = python_root.join(format!("{extension_name}.py"));
-                for package in &packages {
-                    let pkg_path = python_root.join(package);
-                    if pkg_path == top_level_py && pkg_path.is_file() {
+                for pkg_path in &package_dirs {
+                    if pkg_path == &top_level_py && pkg_path.is_file() {
+                        let rel = pkg_path.strip_prefix(&python_root).unwrap_or(pkg_path);
                         bail!(
-                            "module-name `{extension_name}` conflicts with Python module `{package}` in `python-packages`"
+                            "module-name `{extension_name}` conflicts with Python module `{}` in `python-packages`",
+                            rel.display()
                         );
                     }
                 }
-                PathBuf::new()
-            };
 
-            crate::ui::status!("🍹 Building a mixed python/rust project");
-            Some(PythonLayout {
-                python_dir: python_root,
-                packages,
-                extension_dir,
-            })
-        } else {
-            if custom_python_source {
+                // Pre-discover top-level stubs (`<ext>.pyi` and `.pyi`/`py.typed`
+                // files under a non-package `<ext>/` dir), excluding any already
+                // covered by `package_dirs`.
+                let mut stubs = Vec::new();
+                let stub_file = python_root.join(format!("{extension_name}.pyi"));
+                if stub_file.is_file()
+                    && !package_dirs
+                        .iter()
+                        .any(|p| p == &stub_file || stub_file.starts_with(p))
+                {
+                    stubs.push(stub_file);
+                }
+                if module_pkg_path.is_dir()
+                    && !package_dirs
+                        .iter()
+                        .any(|p| p == &module_pkg_path || module_pkg_path.starts_with(p))
+                {
+                    stubs.extend(collect_stub_files(&module_pkg_path));
+                }
+
+                crate::ui::status!("🍹 Building a mixed python/rust project");
+                (ExtensionPlacement::TopLevel, stubs)
+            } else {
                 bail!(
                     "python-source is set to `{}`, but the python module at `{}` \
                     does not exist. Either create the Python module, specify \
@@ -800,6 +865,20 @@ impl ProjectLayout {
                     module_pkg_path.display()
                 );
             }
+        } else {
+            // Pure-Rust wrapper package (`<ext>/__init__.py` + `<ext>/<ext>.<so>`).
+            // Any extra `python-packages` in flat layout are still preserved in
+            // `python` for full backward compatibility.
+            (ExtensionPlacement::Wrapped, Vec::new())
+        };
+
+        let python = if !package_dirs.is_empty() {
+            Some(PythonLayout {
+                python_dir: python_root,
+                package_dirs,
+                top_level_stubs,
+            })
+        } else {
             None
         };
 
@@ -807,6 +886,7 @@ impl ProjectLayout {
             project_root = %project_root.display(),
             extension_name = %extension_name,
             module_name = %module_name,
+            placement = ?placement,
             python = ?python,
             "Project layout resolved"
         );
@@ -814,6 +894,7 @@ impl ProjectLayout {
         Ok(ProjectLayout {
             project_root: project_root.to_path_buf(),
             extension_name,
+            placement,
             python,
             data,
         })
@@ -972,7 +1053,7 @@ mod tests {
         fs::write(d1.path().join("src/my_pkg/mod.rs"), "").unwrap();
         assert!(!has_python_src_layout(d1.path(), "my-pkg", &[]));
         let l1 = ProjectLayout::resolve_from_pyproject(d1.path(), "my_pkg", None).unwrap();
-        assert_eq!(l1.python_dir(), d1.path());
+        assert_eq!(l1.python_dir(), None);
         assert!(!l1.is_mixed());
 
         // 2. rust/Cargo.toml + src/my_pkg/mod.rs (no __init__.py) -> false
@@ -1174,42 +1255,56 @@ module-name = "_native"
         let layout =
             ProjectLayout::resolve_from_pyproject(root, "_native", Some(&pyproject)).unwrap();
         assert!(layout.is_mixed());
+        assert_eq!(layout.placement, ExtensionPlacement::TopLevel);
         assert_eq!(layout.extension_name, "_native");
         assert_eq!(layout.module_dir(), Path::new(""));
         assert_eq!(layout.artifact_dir(false), Path::new(""));
         assert_eq!(layout.artifact_dir(true), Path::new("_native"));
-        assert_eq!(
-            layout.python_package_dirs(),
-            vec![
-                root.join("src")
-                    .normalize()
-                    .unwrap()
-                    .into_path_buf()
-                    .join("my_pkg")
-            ]
-        );
-        assert_eq!(
-            layout.top_level_stub_paths(),
-            vec![
-                root.join("src")
-                    .normalize()
-                    .unwrap()
-                    .into_path_buf()
-                    .join("_native.pyi")
-            ]
-        );
+        let norm_src = root.join("src").normalize().unwrap().into_path_buf();
+        assert_eq!(layout.python_dir(), Some(norm_src.as_path()));
+        assert_eq!(layout.editable_extension_dir(), None);
+        assert_eq!(layout.python_package_dirs(), &[norm_src.join("my_pkg")]);
+        assert_eq!(layout.top_level_stubs(), &[norm_src.join("_native.pyi")]);
 
-        // 2. Flat layout (no python-source) + python-packages + top-level extension
+        // 2a. Backward compatibility: flat layout WITHOUT `python-source` +
+        //     `python-packages` keeps `ExtensionPlacement::Wrapped` while still
+        //     packaging the extra Python packages.
         let flat = tempfile::tempdir().unwrap();
+        let norm_flat = flat.path().normalize().unwrap().into_path_buf();
         fs::create_dir_all(flat.path().join("pkg_a")).unwrap();
         fs::write(flat.path().join("pkg_a/__init__.py"), "").unwrap();
         fs::write(flat.path().join("helper.py"), "X = 1\n").unwrap();
+        let compat_flat_pyproject: PyProjectToml = toml::from_str(
+            r#"
+[build-system]
+requires = ["maturin"]
+build-backend = "maturin"
+[tool.maturin]
+python-packages = ["pkg_a"]
+module-name = "foo"
+"#,
+        )
+        .unwrap();
+        let compat_layout =
+            ProjectLayout::resolve_from_pyproject(flat.path(), "foo", Some(&compat_flat_pyproject))
+                .unwrap();
+        assert_eq!(compat_layout.placement, ExtensionPlacement::Wrapped);
+        assert!(!compat_layout.is_mixed());
+        assert_eq!(compat_layout.module_dir(), Path::new("foo"));
+        assert_eq!(
+            compat_layout.python_package_dirs(),
+            &[norm_flat.join("pkg_a")]
+        );
+
+        // 2b. Flat layout WITH `python-source = "."` + `python-packages` opts
+        //     into `ExtensionPlacement::TopLevel`.
         let flat_pyproject: PyProjectToml = toml::from_str(
             r#"
 [build-system]
 requires = ["maturin"]
 build-backend = "maturin"
 [tool.maturin]
+python-source = "."
 python-packages = ["pkg_a", "helper.py"]
 module-name = "_ext"
 "#,
@@ -1219,12 +1314,13 @@ module-name = "_ext"
             ProjectLayout::resolve_from_pyproject(flat.path(), "_ext", Some(&flat_pyproject))
                 .unwrap();
         assert!(flat_layout.is_mixed());
+        assert_eq!(flat_layout.placement, ExtensionPlacement::TopLevel);
         assert_eq!(flat_layout.module_dir(), Path::new(""));
         assert_eq!(
             flat_layout.python_package_dirs(),
-            vec![flat.path().join("pkg_a"), flat.path().join("helper.py")]
+            &[norm_flat.join("pkg_a"), norm_flat.join("helper.py")]
         );
-        assert!(flat_layout.top_level_stub_paths().is_empty());
+        assert!(flat_layout.top_level_stubs().is_empty());
 
         // 3. Single-file .py clash with top-level module-name is rejected
         //    (including with a leading `./`), while nested `<pkg>/_ext.py` is
@@ -1245,6 +1341,7 @@ module-name = "_ext"
 requires = ["maturin"]
 build-backend = "maturin"
 [tool.maturin]
+python-source = "."
 python-packages = ["pkg_a", "./helper.py"]
 module-name = "helper"
 "#,
@@ -1270,6 +1367,7 @@ module-name = "helper"
 requires = ["maturin"]
 build-backend = "maturin"
 [tool.maturin]
+python-source = "."
 python-packages = ["pkg_a", "pkg_a/_ext.py"]
 module-name = "_ext"
 "#,
@@ -1279,14 +1377,16 @@ module-name = "_ext"
             ProjectLayout::resolve_from_pyproject(flat.path(), "_ext", Some(&nested_py_pyproject))
                 .unwrap();
         assert!(nested_py_layout.is_mixed());
+        assert_eq!(nested_py_layout.placement, ExtensionPlacement::TopLevel);
         assert_eq!(nested_py_layout.module_dir(), Path::new(""));
-        assert_eq!(nested_py_layout.editable_extension_base_path(), None);
+        assert_eq!(nested_py_layout.editable_extension_dir(), None);
 
-        // 4. Layout stays stable after multi-file stubs are generated in `python_dir`,
-        //    and the stub-only directory is still surfaced for packaging.
+        // 4. Layout stays stable after multi-file stubs (even alongside `.DS_Store`
+        //    or editor swap files) exist in `python_dir`; only the stub files are
+        //    surfaced for packaging.
         let before_stubs =
             ProjectLayout::resolve_from_pyproject(root, "_native", Some(&pyproject)).unwrap();
-        assert_eq!(before_stubs.editable_extension_base_path(), None);
+        assert_eq!(before_stubs.editable_extension_dir(), None);
         fs::create_dir_all(root.join("src/_native")).unwrap();
         fs::write(
             root.join("src/_native/__init__.pyi"),
@@ -1294,13 +1394,22 @@ module-name = "_ext"
         )
         .unwrap();
         fs::write(root.join("src/_native/sub.pyi"), "def g() -> int: ...\n").unwrap();
+        fs::write(root.join("src/_native/.DS_Store"), b"finder junk").unwrap();
+        fs::write(root.join("src/_native/.sub.pyi.swp"), b"vim swap").unwrap();
         let after_stubs =
             ProjectLayout::resolve_from_pyproject(root, "_native", Some(&pyproject)).unwrap();
-        assert_eq!(after_stubs, before_stubs);
-        let norm_src = root.join("src").normalize().unwrap().into_path_buf();
+        assert_eq!(after_stubs.placement, ExtensionPlacement::TopLevel);
         assert_eq!(
-            after_stubs.top_level_stub_paths(),
-            vec![norm_src.join("_native.pyi"), norm_src.join("_native")]
+            after_stubs.python_package_dirs(),
+            before_stubs.python_package_dirs()
+        );
+        assert_eq!(
+            after_stubs.top_level_stubs(),
+            &[
+                norm_src.join("_native.pyi"),
+                norm_src.join("_native/__init__.pyi"),
+                norm_src.join("_native/sub.pyi"),
+            ]
         );
 
         // 5. Typo in python-packages is rejected

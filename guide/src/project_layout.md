@@ -150,7 +150,7 @@ my-rust-and-python-project
 ```
 #### Import Rust as a top-level module
 
-The extension does not have to live inside a Python package. When `python-packages` lists one or more Python packages (or single-file `.py` modules) and `module-name` is a single top-level name without a matching package directory, maturin places the compiled extension at the root of the wheel alongside those packages (and picks up an optional `<module-name>.pyi` stub next to it):
+The extension does not have to live inside a Python package. To place a compiled extension at the root of the wheel alongside your Python packages, set **both** `python-source` (e.g. `"src"`, or `"."` for a flat layout) and `python-packages`, and set `module-name` to a single top-level name without a matching Python package directory:
 
 ```toml
 [tool.maturin]

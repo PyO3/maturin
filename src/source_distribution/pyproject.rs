@@ -170,7 +170,11 @@ pub(super) fn add_pyproject_toml(
     )?;
     if ctx.pyproject_dir != ctx.sdist_root {
         let relative_manifest_path = ctx.relative_main_crate_manifest_dir.join("Cargo.toml");
-        let python_dir = ctx.project.project_layout.python_dir();
+        let python_dir = ctx
+            .project
+            .project_layout
+            .python_dir()
+            .unwrap_or(&ctx.project.project_layout.project_root);
         // Compute python-source relative to pyproject_dir.  When python_dir is
         // outside pyproject_dir, compute the path relative to project_root instead.
         let relative_python_source = if python_dir != ctx.pyproject_dir {
@@ -315,8 +319,8 @@ pub(super) fn add_python_sources_from_layout(
     project_root: &Path,
     root_dir: &Path,
 ) -> Result<()> {
-    let mut python_packages = project_layout.python_package_dirs();
-    python_packages.extend(project_layout.top_level_stub_paths());
+    let mut python_packages = project_layout.python_package_dirs().to_vec();
+    python_packages.extend_from_slice(project_layout.top_level_stubs());
     for package_path in &python_packages {
         trace!("Resolved python package: {}", package_path.display());
     }
@@ -600,11 +604,11 @@ mod tests {
         let layout = ProjectLayout {
             project_root: project_root.clone(),
             extension_name: "pyo3_mixed_src".to_string(),
-            python: Some(crate::PythonLayout {
-                python_dir: project_root.join("src"),
-                packages: vec!["pyo3_mixed_src".to_string()],
-                extension_dir: PathBuf::from("pyo3_mixed_src"),
-            }),
+            placement: crate::ExtensionPlacement::InPackage(PathBuf::from("pyo3_mixed_src")),
+            python: Some(crate::PythonLayout::for_test(
+                project_root.join("src"),
+                vec![pkg_dir],
+            )),
             data: None,
         };
         let metadata = Metadata24::new("pyo3-mixed-src".to_string(), Version::new([2, 1, 3]));
@@ -826,11 +830,11 @@ mod tests {
         let layout = ProjectLayout {
             project_root: project_root.clone(),
             extension_name: "my_pkg".to_string(),
-            python: Some(crate::PythonLayout {
-                python_dir: project_root.clone(),
-                packages: vec!["my_pkg".to_string()],
-                extension_dir: PathBuf::from("my_pkg"),
-            }),
+            placement: crate::ExtensionPlacement::InPackage(PathBuf::from("my_pkg")),
+            python: Some(crate::PythonLayout::for_test(
+                project_root.clone(),
+                vec![pkg_dir],
+            )),
             data: None,
         };
         let metadata = Metadata24::new("my-pkg".to_string(), Version::new([0, 1, 0]));

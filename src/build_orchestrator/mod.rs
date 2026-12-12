@@ -840,7 +840,7 @@ impl<'a> BuildOrchestrator<'a> {
                 bail!("You can't define entrypoints yourself for a binary project");
             }
 
-            if self.context.project.project_layout.is_mixed() {
+            if self.context.project.project_layout.python.is_some() {
                 bail!("Sorry, adding python code to a wasm binary is currently not supported")
             }
         }
@@ -1111,6 +1111,7 @@ pub(crate) mod tests {
         let layout = ProjectLayout {
             project_root: root.to_path_buf(),
             extension_name: "pyo3_abi3_and_abi3t".to_string(),
+            placement: crate::ExtensionPlacement::Wrapped,
             python: None,
             data: None,
         };

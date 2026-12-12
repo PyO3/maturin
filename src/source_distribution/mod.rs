@@ -420,7 +420,10 @@ impl<'a> SdistContext<'a> {
         let sdist_root = compute_sdist_root(
             workspace_root,
             pyproject_toml_path,
-            project.project_layout.python_dir(),
+            project
+                .project_layout
+                .python_dir()
+                .unwrap_or(&project.project_layout.project_root),
             &known_path_deps,
         )?;
         debug!("Found sdist root: {}", sdist_root.display());
@@ -783,14 +786,14 @@ fn add_main_crate(writer: &mut VirtualWriter<SDistWriter>, ctx: &SdistContext<'_
                 .project
                 .project_layout
                 .python_package_dirs()
-                .into_iter()
+                .iter()
                 .filter_map(|path| {
                     path.strip_prefix(&ctx.abs_manifest_dir)
                         .ok()
                         .map(Path::to_path_buf)
                 })
                 .collect();
-            for stub in ctx.project.project_layout.top_level_stub_paths() {
+            for stub in ctx.project.project_layout.top_level_stubs() {
                 if let Ok(rel) = stub.strip_prefix(&ctx.abs_manifest_dir) {
                     prefixes.push(rel.to_path_buf());
                 }
@@ -1211,7 +1214,10 @@ pub fn source_distribution(
         pyproject,
         pyproject_dir,
         &root_dir,
-        project.project_layout.python_dir(),
+        project
+            .project_layout
+            .python_dir()
+            .unwrap_or(&project.project_layout.project_root),
     )?;
     add_license_files(&mut writer, metadata24, pyproject_dir, &root_dir)?;
 

@@ -269,10 +269,15 @@ pub trait WheelRepairer {
 /// to track which CPU architectures require each library (by realpath). This
 /// enables verification that grafted dylibs contain all necessary architecture
 /// slices. For single-arch builds or Linux, pass `None`.
+/// The optional `name_prefix` namespaces the grafted filename by distribution
+/// (e.g. `<dist>-<stem>-<hash>.dll`) when libraries are placed at the wheel
+/// root instead of a `<dist>.libs/` subdirectory, preventing two distributions
+/// bundling the same DLL from colliding on uninstall.
 pub fn prepare_grafted_libs(
     audited: &[AuditedArtifact],
     temp_dir: &Path,
     arch_requirements: Option<&HashMap<PathBuf, HashSet<String>>>,
+    name_prefix: Option<&str>,
 ) -> Result<(Vec<GraftedLib>, HashSet<PathBuf>)> {
     let mut grafted = Vec::new();
     let mut libs_copied = HashSet::new();
@@ -306,7 +311,7 @@ pub fn prepare_grafted_libs(
             continue;
         }
 
-        let new_name = hashed_lib_name(&lib.name, &source_path)?;
+        let new_name = hashed_lib_name_with_prefix(&lib.name, &source_path, name_prefix)?;
         let new_name_key = if new_name
             .rsplit('.')
             .next()
@@ -396,21 +401,39 @@ pub(crate) fn leaf_filename(lib_name: &str) -> &str {
 /// Examples:
 /// - `libfoo.so.1` + hash `ab12cd34` → `libfoo-ab12cd34.so.1`
 /// - `/usr/local/lib/libbar.dylib` + hash `ef56gh78` → `libbar-ef56gh78.dylib`
+#[cfg(test)]
 pub(crate) fn hashed_lib_name(lib_name: &str, lib_path: &Path) -> Result<String> {
-    let short_hash = &hash_file(lib_path)
-        .with_context(|| format!("Failed to hash library {}", lib_path.display()))?[..8];
+    hashed_lib_name_with_prefix(lib_name, lib_path, None)
+}
 
-    let leaf = leaf_filename(lib_name);
+/// Like [`hashed_lib_name`], with an optional distribution prefix for libraries
+/// placed directly at the wheel root (`<prefix>-<stem>-<hash><ext>`).
+pub(crate) fn hashed_lib_name_with_prefix(
+    lib_name: &str,
+    lib_path: &Path,
+    prefix: Option<&str>,
+) -> Result<String> {
+    let base = {
+        let short_hash = &hash_file(lib_path)
+            .with_context(|| format!("Failed to hash library {}", lib_path.display()))?[..8];
 
-    Ok(if let Some(pos) = leaf.find('.') {
-        let (stem, ext) = leaf.split_at(pos);
-        if stem.ends_with(&format!("-{short_hash}")) {
-            leaf.to_string()
+        let leaf = leaf_filename(lib_name);
+
+        if let Some(pos) = leaf.find('.') {
+            let (stem, ext) = leaf.split_at(pos);
+            if stem.ends_with(&format!("-{short_hash}")) {
+                leaf.to_string()
+            } else {
+                format!("{stem}-{short_hash}{ext}")
+            }
         } else {
-            format!("{stem}-{short_hash}{ext}")
+            format!("{leaf}-{short_hash}")
         }
-    } else {
-        format!("{leaf}-{short_hash}")
+    };
+
+    Ok(match prefix {
+        Some(prefix) if !base.starts_with(&format!("{prefix}-")) => format!("{prefix}-{base}"),
+        _ => base,
     })
 }
 
@@ -477,6 +500,20 @@ mod tests {
     }
 
     #[test]
+    fn test_hashed_lib_name_with_dist_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib_path = dir.path().join("foo.dll");
+        let mut f = fs_err::File::create(&lib_path).unwrap();
+        f.write_all(b"same dll bytes").unwrap();
+
+        let a = hashed_lib_name_with_prefix("foo.dll", &lib_path, Some("dist_a")).unwrap();
+        let b = hashed_lib_name_with_prefix("foo.dll", &lib_path, Some("dist_b")).unwrap();
+        assert!(a.starts_with("dist_a-foo-"));
+        assert!(b.starts_with("dist_b-foo-"));
+        assert_ne!(a, b);
+    }
+
+    #[test]
     fn test_prepare_grafted_libs_makes_readonly_source_writable() {
         use crate::artifact::{BuildArtifact, CargoOutputState};
 
@@ -507,7 +544,7 @@ mod tests {
             arch_requirements: HashMap::new(),
         }];
 
-        let (grafted, _) = prepare_grafted_libs(&audited, dest_dir.path(), None).unwrap();
+        let (grafted, _) = prepare_grafted_libs(&audited, dest_dir.path(), None, None).unwrap();
         assert_eq!(grafted.len(), 1);
         assert!(
             !fs_err::metadata(&grafted[0].dest_path)

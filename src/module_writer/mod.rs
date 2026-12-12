@@ -194,7 +194,9 @@ pub fn write_python_part(
     pyproject_toml: Option<&PyProjectToml>,
     target_dir: &Path,
 ) -> Result<()> {
-    let python_dir = project_layout.python_dir();
+    let Some(python_dir) = project_layout.python_dir() else {
+        return Ok(());
+    };
     let python_packages = project_layout.python_package_dirs();
 
     // Walk each Python package directory directly rather than walking all of `project_root`.
@@ -207,7 +209,7 @@ pub fn write_python_part(
         .project_root
         .ancestors()
         .any(|dir| dir.join(".git").exists() || dir.join(".jj").exists());
-    for package_root in &python_packages {
+    for package_root in python_packages {
         let mut ignore_dirs = Vec::new();
         if let Ok(rel) = package_root.strip_prefix(&project_layout.project_root) {
             let mut cur = project_layout.project_root.clone();
@@ -233,7 +235,7 @@ pub fn write_python_part(
         let child_ignore_cache: std::sync::Mutex<
             std::collections::HashMap<PathBuf, Option<ignore::gitignore::Gitignore>>,
         > = std::sync::Mutex::new(std::collections::HashMap::new());
-        let skip_build = skip_build_dirs(target_dir, &python_packages);
+        let skip_build = skip_build_dirs(target_dir, python_packages);
         let mut builder = WalkBuilder::new(package_root);
         builder
             .hidden(false)
@@ -597,14 +599,13 @@ pub fn write_pth(
     project_layout: &ProjectLayout,
     metadata24: &Metadata24,
 ) -> Result<()> {
-    if let Some(py) = &project_layout.python {
-        let absolute_path = py
-            .python_dir
+    if let Some(python_dir) = project_layout.python_dir() {
+        let absolute_path = python_dir
             .normalize()
             .with_context(|| {
                 format!(
                     "python dir path `{}` does not exist or is invalid",
-                    py.python_dir.display()
+                    python_dir.display()
                 )
             })?
             .into_path_buf();
@@ -924,11 +925,11 @@ Tag: cp315-abi3t-manylinux_2_17_x86_64
         let layout = ProjectLayout {
             project_root: project_root.clone(),
             extension_name: "my_pkg".to_string(),
-            python: Some(crate::PythonLayout {
-                python_dir: project_root.clone(),
-                packages: vec!["my_pkg".to_string()],
-                extension_dir: std::path::PathBuf::from("my_pkg"),
-            }),
+            placement: crate::ExtensionPlacement::InPackage(std::path::PathBuf::from("my_pkg")),
+            python: Some(crate::PythonLayout::for_test(
+                project_root.clone(),
+                vec![pkg_dir],
+            )),
             data: None,
         };
         let metadata = Metadata24::new("my-pkg".to_string(), Version::new([0, 1, 0]));
@@ -1022,11 +1023,13 @@ Tag: cp315-abi3t-manylinux_2_17_x86_64
         let layout = ProjectLayout {
             project_root: project_root.clone(),
             extension_name: "bin_with_python_module".to_string(),
-            python: Some(crate::PythonLayout {
-                python_dir: project_root.clone(),
-                packages: vec!["bin_with_python_module".to_string()],
-                extension_dir: std::path::PathBuf::from("bin_with_python_module"),
-            }),
+            placement: crate::ExtensionPlacement::InPackage(std::path::PathBuf::from(
+                "bin_with_python_module",
+            )),
+            python: Some(crate::PythonLayout::for_test(
+                project_root.clone(),
+                vec![pkg_dir],
+            )),
             data: None,
         };
         let metadata = Metadata24::new(
@@ -1145,11 +1148,11 @@ include = [
         let layout = ProjectLayout {
             project_root: project_root.clone(),
             extension_name: "my_ext".to_string(),
-            python: Some(crate::PythonLayout {
-                python_dir: project_root.clone(),
-                packages: vec!["my_ext".to_string()],
-                extension_dir: std::path::PathBuf::from("my_ext"),
-            }),
+            placement: crate::ExtensionPlacement::InPackage(std::path::PathBuf::from("my_ext")),
+            python: Some(crate::PythonLayout::for_test(
+                project_root.clone(),
+                vec![pkg_dir],
+            )),
             data: None,
         };
         let metadata = Metadata24::new("my-ext".to_string(), Version::new([0, 1, 0]));
@@ -1233,11 +1236,11 @@ include = [
         let layout = ProjectLayout {
             project_root: project_root.clone(),
             extension_name: "my_pkg".to_string(),
-            python: Some(crate::PythonLayout {
-                python_dir: project_root.clone(),
-                packages: vec!["my_pkg".to_string()],
-                extension_dir: std::path::PathBuf::from("my_pkg"),
-            }),
+            placement: crate::ExtensionPlacement::InPackage(std::path::PathBuf::from("my_pkg")),
+            python: Some(crate::PythonLayout::for_test(
+                project_root.clone(),
+                vec![pkg_dir],
+            )),
             data: Some(project_root.join("my-pkg.data")),
         };
         let metadata = Metadata24::new("my-pkg".to_string(), Version::new([1, 0, 0]));

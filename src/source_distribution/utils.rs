@@ -158,4 +158,28 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_is_compiled_artifact() {
+        for path in [
+            "a.pyc",
+            "a.pyo",
+            "a.pyd",
+            "a.so",
+            "A.PYC",
+            "mod.cpython-312-x86_64-linux-gnu.so",
+        ] {
+            assert!(
+                is_compiled_artifact(Path::new(path)),
+                "expected `{path}` to be treated as compiled artifact"
+            );
+        }
+
+        for path in ["a.py", "a.pyi", "a.rs", "README.md", "no_ext"] {
+            assert!(
+                !is_compiled_artifact(Path::new(path)),
+                "expected `{path}` not to be treated as compiled artifact"
+            );
+        }
+    }
 }

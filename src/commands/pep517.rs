@@ -276,11 +276,62 @@ mod tests {
         ])
         .expect("empty --result-file on write-sdist must not fail clap parsing");
         match parsed.cmd {
-            Pep517Command::WriteSDist { result_file, .. } => {
+            Pep517Command::WriteSDist {
+                manifest_path,
+                result_file,
+                ..
+            } => {
+                assert_eq!(manifest_path, None);
                 assert_eq!(non_empty_path(result_file), None);
             }
             other => panic!("unexpected command: {other:?}"),
         }
+
+        let parsed = TestCli::try_parse_from([
+            "pep517",
+            "write-sdist",
+            "--sdist-directory",
+            "/tmp/sdist",
+            "--manifest-path",
+            "rust/Cargo.toml",
+        ])
+        .unwrap();
+        match parsed.cmd {
+            Pep517Command::WriteSDist { manifest_path, .. } => {
+                assert_eq!(manifest_path, Some(PathBuf::from("rust/Cargo.toml")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn require_single_interpreter_dedups_and_rejects_multiple_distinct() {
+        let mut empty = BuildOptions::default();
+        require_single_interpreter(&mut empty, "build-wheel").unwrap();
+        assert!(empty.python.interpreter.is_empty());
+
+        let mut dup = BuildOptions::default();
+        dup.python.interpreter = vec![
+            PathBuf::from("/usr/bin/python3"),
+            PathBuf::from("/usr/bin/python3"),
+        ];
+        require_single_interpreter(&mut dup, "build-wheel").unwrap();
+        assert_eq!(
+            dup.python.interpreter,
+            vec![PathBuf::from("/usr/bin/python3")]
+        );
+
+        let mut distinct = BuildOptions::default();
+        distinct.python.interpreter = vec![
+            PathBuf::from("/usr/bin/python3.11"),
+            PathBuf::from("/usr/bin/python3.12"),
+        ];
+        let err = require_single_interpreter(&mut distinct, "build-wheel").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("`maturin pep517 build-wheel` expects exactly one --interpreter, got 2"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

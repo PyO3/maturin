@@ -26,7 +26,7 @@ impl InstallBackend {
         }
     }
 
-    pub(crate) fn version(&self, python_path: &Path) -> Result<semver::Version> {
+    fn version_command(&self, python_path: &Path) -> Command {
         // Newer versions of uv no longer support `uv pip --version`, and instead
         // require that we use `uv --version`. Build the command directly to avoid
         // constructing and discarding a `uv pip` command.
@@ -38,15 +38,11 @@ impl InstallBackend {
                 cmd
             }
         };
-        let output = cmd
-            .arg("--version")
-            .output()
-            .context("failed to get version of install backend")?;
-        ensure!(
-            output.status.success(),
-            "failed to get version of install backend"
-        );
-        let stdout = str::from_utf8(&output.stdout)?;
+        cmd.arg("--version");
+        cmd
+    }
+
+    fn parse_version_stdout(&self, stdout: &str) -> Result<semver::Version> {
         static PIP_VERSION_RE: Lazy<Regex> =
             Lazy::new(|| Regex::new(r"pip ([0-9][^\s]*)").unwrap());
         static UV_VERSION_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"uv ([0-9][^\s]*)").unwrap());
@@ -61,6 +57,19 @@ impl InstallBackend {
                 bail!("failed to parse version from {:?}", stdout);
             }
         }
+    }
+
+    pub(crate) fn version(&self, python_path: &Path) -> Result<semver::Version> {
+        let output = self
+            .version_command(python_path)
+            .output()
+            .context("failed to get version of install backend")?;
+        ensure!(
+            output.status.success(),
+            "failed to get version of install backend"
+        );
+        let stdout = str::from_utf8(&output.stdout)?;
+        self.parse_version_stdout(stdout)
     }
 
     /// check whether this install backend supports `show --files`. Returns Ok(()) if it does.
@@ -343,6 +352,59 @@ mod tests {
         assert_eq!(
             parse_backend_version("0.4.25").unwrap(),
             semver::Version::new(0, 4, 25)
+        );
+    }
+
+    #[test]
+    fn test_install_backend_version_command_and_stdout_parsing() {
+        use super::InstallBackend;
+        use std::ffi::OsStr;
+        use std::path::{Path, PathBuf};
+
+        let uv_bin = InstallBackend::Uv {
+            path: PathBuf::from("uv"),
+            args: Vec::new(),
+        };
+        let cmd = uv_bin.version_command(Path::new("/venv/bin/python"));
+        assert_eq!(cmd.get_program(), OsStr::new("uv"));
+        let args: Vec<&OsStr> = cmd.get_args().collect();
+        assert_eq!(args, [OsStr::new("--version")]);
+
+        let uv_module = InstallBackend::Uv {
+            path: PathBuf::from("/venv/bin/python"),
+            args: vec!["-m", "uv"],
+        };
+        let cmd = uv_module.version_command(Path::new("/venv/bin/python"));
+        let args: Vec<&OsStr> = cmd.get_args().collect();
+        assert_eq!(
+            args,
+            [OsStr::new("-m"), OsStr::new("uv"), OsStr::new("--version")]
+        );
+
+        assert_eq!(
+            uv_bin
+                .parse_version_stdout("uv 0.7.0 (abc1234 2025-05-01)\n")
+                .unwrap(),
+            semver::Version::new(0, 7, 0)
+        );
+        assert!(uv_bin.parse_version_stdout("uv-pip 0.4.25\n").is_err());
+
+        let pip = InstallBackend::Pip { path: None };
+        let cmd = pip.version_command(Path::new("/venv/bin/python"));
+        let args: Vec<&OsStr> = cmd.get_args().collect();
+        assert_eq!(
+            args,
+            [
+                OsStr::new("-m"),
+                OsStr::new("pip"),
+                OsStr::new("--disable-pip-version-check"),
+                OsStr::new("--version"),
+            ]
+        );
+        assert_eq!(
+            pip.parse_version_stdout("pip 24.0 from /venv/lib/python3.12/site-packages/pip\n")
+                .unwrap(),
+            semver::Version::new(24, 0, 0)
         );
     }
 }

@@ -95,3 +95,39 @@ pub fn unpack_sdist_for_build(
         },
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn test_unpack_sdist_for_build_preserves_output_dir() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let target_dir = dunce::canonicalize(temp_dir.path()).unwrap().join("target");
+        let manifest_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("test-crates/hello-world/Cargo.toml");
+
+        let mut build_options = BuildOptions {
+            output: OutputOptions {
+                out: None,
+                ..Default::default()
+            },
+            cargo: CargoOptions {
+                manifest_path: Some(manifest_path),
+                quiet: true,
+                target_dir: Some(target_dir.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let (sdist_path, unpacked) =
+            unpack_sdist_for_build(&mut build_options, Some(false)).unwrap();
+        assert!(sdist_path.is_file());
+        assert_eq!(build_options.output.out, Some(target_dir.join("wheels")));
+        let unpacked_manifest = build_options.cargo.manifest_path.as_ref().unwrap();
+        let unpacked_root = dunce::canonicalize(unpacked._tmpdir.path()).unwrap();
+        assert!(unpacked_manifest.starts_with(&unpacked_root));
+    }
+}

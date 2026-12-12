@@ -728,4 +728,24 @@ mod tests {
         let err_msg = result.unwrap_err().to_string();
         assert_snapshot!(err_msg, @"Failed to find a python interpreter from `nonexistent-python-xyz`");
     }
+
+    #[test]
+    fn test_cli_parse_multiple_interpreters_single_and_repeated_flags() {
+        use clap::Parser as _;
+
+        let single_flag =
+            BuildOptions::try_parse_from(["build", "-i", "python3.11", "python3.12"]).unwrap();
+        assert_eq!(
+            single_flag.python.interpreter,
+            vec![PathBuf::from("python3.11"), PathBuf::from("python3.12")]
+        );
+
+        let repeated_flags =
+            BuildOptions::try_parse_from(["build", "-i", "python3.11", "-i", "python3.12"])
+                .unwrap();
+        assert_eq!(
+            repeated_flags.python.interpreter,
+            vec![PathBuf::from("python3.11"), PathBuf::from("python3.12")]
+        );
+    }
 }

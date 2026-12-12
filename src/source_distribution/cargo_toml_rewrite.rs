@@ -1226,4 +1226,97 @@ default-members = ["crate-a", "crate-c"]
             assert_eq!(parsed.get("profile").is_some(), expect_profile);
         }
     }
+
+    #[test]
+    fn test_rewrite_cargo_toml_matches_member_dir_paths_and_globs() {
+        let manifest_path = Path::new("/ws/Cargo.toml");
+        let toml_str = r#"
+[workspace]
+resolver = "2"
+members = ["libs/mylib", "crates/*", "packages/?/rust", "unused/*"]
+"#;
+        let mut document = toml_str.parse::<DocumentMut>().unwrap();
+        let mut known_path_deps = HashMap::new();
+        // Key differs from member directory path (`dep-lib` vs `libs/mylib`).
+        known_path_deps.insert(
+            "dep-lib".to_string(),
+            PathDependency {
+                manifest_path: PathBuf::from("/ws/libs/mylib/Cargo.toml"),
+                workspace_root: PathBuf::from("/ws"),
+                readme: None,
+                license_file: None,
+                resolved_package: None,
+            },
+        );
+        known_path_deps.insert(
+            "crate-a".to_string(),
+            PathDependency {
+                manifest_path: PathBuf::from("/ws/crates/alpha/Cargo.toml"),
+                workspace_root: PathBuf::from("/ws"),
+                readme: None,
+                license_file: None,
+                resolved_package: None,
+            },
+        );
+        known_path_deps.insert(
+            "pkg-x".to_string(),
+            PathDependency {
+                manifest_path: PathBuf::from("/ws/packages/x/rust/Cargo.toml"),
+                workspace_root: PathBuf::from("/ws"),
+                readme: None,
+                license_file: None,
+                resolved_package: None,
+            },
+        );
+
+        rewrite_cargo_toml(&mut document, manifest_path, &known_path_deps).unwrap();
+        let parsed: toml::Value = toml::from_str(&document.to_string()).unwrap();
+        let members: Vec<&str> = parsed["workspace"]["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(members, ["libs/mylib", "crates/*", "packages/?/rust"]);
+
+        let mut bad_doc = "[workspace]\nmembers = [\"crates/[\"]\n"
+            .parse::<DocumentMut>()
+            .unwrap();
+        let err = rewrite_cargo_toml(&mut bad_doc, manifest_path, &known_path_deps).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Invalid `workspace.members` glob pattern"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn test_rewrite_cargo_toml_removes_members_when_all_excluded_with_external_path_dep() {
+        let manifest_path = Path::new("/ws/Cargo.toml");
+        let toml_str = r#"
+[workspace]
+resolver = "2"
+members = ["excluded-a", "excluded-b"]
+"#;
+        let mut document = toml_str.parse::<DocumentMut>().unwrap();
+        let mut known_path_deps = HashMap::new();
+        known_path_deps.insert(
+            "external-dep".to_string(),
+            PathDependency {
+                manifest_path: PathBuf::from("/other/dep/Cargo.toml"),
+                workspace_root: PathBuf::from("/other"),
+                readme: None,
+                license_file: None,
+                resolved_package: None,
+            },
+        );
+
+        rewrite_cargo_toml(&mut document, manifest_path, &known_path_deps).unwrap();
+        let parsed: toml::Value = toml::from_str(&document.to_string()).unwrap();
+        assert_eq!(parsed["workspace"]["resolver"].as_str(), Some("2"));
+        assert!(
+            parsed["workspace"].get("members").is_none(),
+            "expected workspace.members to be removed: {document}"
+        );
+    }
 }

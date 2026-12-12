@@ -376,4 +376,102 @@ mod tests {
             "dep_b path dependency missing: {manifests:#?}"
         );
     }
+
+    #[test]
+    fn test_find_path_deps_matches_readme_by_package_id() {
+        let root_id = "path+file:///ws/root#0.1.0";
+        let path_dup_id = "path+file:///ws/dup#0.1.0";
+        let registry_dup_id = "registry+https://github.com/rust-lang/crates.io-index#dup@0.1.0";
+
+        let metadata: Metadata = serde_json::from_value(serde_json::json!({
+            "packages": [
+                {
+                    "name": "root",
+                    "version": "0.1.0",
+                    "id": root_id,
+                    "dependencies": [
+                        {
+                            "name": "dup",
+                            "source": null,
+                            "req": "*",
+                            "kind": null,
+                            "rename": null,
+                            "optional": false,
+                            "uses_default_features": true,
+                            "features": [],
+                            "target": null,
+                            "path": "/ws/dup"
+                        }
+                    ],
+                    "targets": [],
+                    "features": {},
+                    "manifest_path": "/ws/root/Cargo.toml",
+                    "edition": "2021"
+                },
+                {
+                    "name": "dup",
+                    "version": "0.1.0",
+                    "id": path_dup_id,
+                    "dependencies": [],
+                    "targets": [],
+                    "features": {},
+                    "manifest_path": "/ws/dup/Cargo.toml",
+                    "edition": "2021",
+                    "readme": "README.md"
+                },
+                {
+                    "name": "dup",
+                    "version": "0.1.0",
+                    "id": registry_dup_id,
+                    "source": "registry+https://github.com/rust-lang/crates.io-index",
+                    "dependencies": [],
+                    "targets": [],
+                    "features": {},
+                    "manifest_path": "/cargo/registry/dup-0.1.0/Cargo.toml",
+                    "edition": "2021",
+                    "readme": "Readme.md"
+                }
+            ],
+            "workspace_members": [root_id, path_dup_id],
+            "resolve": {
+                "nodes": [
+                    {
+                        "id": root_id,
+                        "dependencies": [path_dup_id],
+                        "deps": [
+                            {
+                                "name": "dup",
+                                "pkg": path_dup_id,
+                                "dep_kinds": [
+                                    { "kind": null, "target": null }
+                                ]
+                            }
+                        ],
+                        "features": []
+                    },
+                    {
+                        "id": path_dup_id,
+                        "dependencies": [],
+                        "deps": [],
+                        "features": []
+                    },
+                    {
+                        "id": registry_dup_id,
+                        "dependencies": [],
+                        "deps": [],
+                        "features": []
+                    }
+                ],
+                "root": root_id
+            },
+            "target_directory": "/ws/target",
+            "version": 1,
+            "workspace_root": "/ws"
+        }))
+        .unwrap();
+
+        let path_deps = find_path_deps(&metadata).unwrap();
+        let dep = path_deps.get("dup").expect("missing dup path dependency");
+        assert_eq!(dep.readme.as_deref(), Some(Path::new("README.md")));
+    }
 }

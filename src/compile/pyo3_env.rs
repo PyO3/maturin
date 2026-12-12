@@ -127,24 +127,7 @@ pub(super) fn configure_pyo3_env(
             ));
             // We don't want to rewrite the file every time as that will make cargo
             // trigger a rebuild of the project every time
-            let existing_pyo3_config = fs::read_to_string(&config_file).unwrap_or_default();
-            if pyo3_config != existing_pyo3_config {
-                // Write via a per-process temp file and rename so concurrent maturin builds
-                // sharing a target directory never observe a partially written config.
-                let tmp_file = config_file.with_extension(format!("txt.tmp{}", std::process::id()));
-                fs::write(&tmp_file, pyo3_config).with_context(|| {
-                    format!(
-                        "Failed to create pyo3 config file at '{}'",
-                        tmp_file.display()
-                    )
-                })?;
-                fs::rename(&tmp_file, &config_file).with_context(|| {
-                    format!(
-                        "Failed to move pyo3 config file to '{}'",
-                        config_file.display()
-                    )
-                })?;
-            }
+            write_file_if_changed(&config_file, &pyo3_config)?;
             let abs_config_file = config_file.normalize()?.into_path_buf();
             build_command.env("PYO3_CONFIG_FILE", abs_config_file);
         }
@@ -165,12 +148,46 @@ pub(super) fn configure_pyo3_env(
     Ok(())
 }
 
+pub(super) fn write_file_if_changed(config_file: &std::path::Path, content: &str) -> Result<()> {
+    let existing = fs::read_to_string(config_file).unwrap_or_default();
+    if content != existing {
+        // Write via a per-process temp file and rename so concurrent maturin builds
+        // sharing a target directory never observe a partially written config.
+        let tmp_file = config_file.with_extension(format!("txt.tmp{}", std::process::id()));
+        fs::write(&tmp_file, content).with_context(|| {
+            format!(
+                "Failed to create pyo3 config file at '{}'",
+                tmp_file.display()
+            )
+        })?;
+        fs::rename(&tmp_file, config_file).with_context(|| {
+            format!(
+                "Failed to move pyo3 config file to '{}'",
+                config_file.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
 pub(super) fn macos_deployment_target(
     context: &BuildContext,
     target_triple: &str,
 ) -> (String, &'static str) {
-    if let Ok(deployment_target) = env::var("MACOSX_DEPLOYMENT_TARGET") {
-        return (deployment_target, "environment");
+    macos_deployment_target_with_env(
+        context,
+        target_triple,
+        env::var("MACOSX_DEPLOYMENT_TARGET").ok().as_deref(),
+    )
+}
+
+pub(super) fn macos_deployment_target_with_env(
+    context: &BuildContext,
+    target_triple: &str,
+    env_override: Option<&str>,
+) -> (String, &'static str) {
+    if let Some(deployment_target) = env_override {
+        return (deployment_target.to_string(), "environment");
     }
     let target_config = context
         .project

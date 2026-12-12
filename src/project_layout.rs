@@ -243,6 +243,26 @@ impl ProjectResolver {
         cargo_manifest_path: Option<PathBuf>,
         cargo_options: &CargoOptions,
     ) -> Result<(PathBuf, PathBuf, Option<PyProjectToml>)> {
+        // Avoid querying `current_dir` when an explicit manifest path was supplied.
+        if cargo_manifest_path.is_some() {
+            return Self::resolve_manifest_paths_in(
+                Path::new(""),
+                cargo_manifest_path,
+                cargo_options,
+            );
+        }
+        let current_dir = env::current_dir()
+            .context("Failed to detect current directory ಠ_ಠ")?
+            .normalize()?
+            .into_path_buf();
+        Self::resolve_manifest_paths_in(&current_dir, None, cargo_options)
+    }
+
+    fn resolve_manifest_paths_in(
+        current_dir: &Path,
+        cargo_manifest_path: Option<PathBuf>,
+        cargo_options: &CargoOptions,
+    ) -> Result<(PathBuf, PathBuf, Option<PyProjectToml>)> {
         // use command line argument if specified
         if let Some(path) = cargo_manifest_path {
             let path = path
@@ -278,10 +298,6 @@ impl ProjectResolver {
             return Ok((path, pyproject_file, None));
         }
         // check `manifest-path` option in pyproject.toml
-        let current_dir = env::current_dir()
-            .context("Failed to detect current directory ಠ_ಠ")?
-            .normalize()?
-            .into_path_buf();
         let pyproject_file = current_dir.join(PYPROJECT_TOML);
         if pyproject_file.is_file() {
             debug!(
@@ -323,7 +339,7 @@ impl ProjectResolver {
                         return Ok((path, pyproject_file, Some(pyproject)));
                     } else if let Some(project_name) = pyproject.project_name() {
                         let python_packages = pyproject.python_packages().unwrap_or_default();
-                        if has_python_src_layout(&current_dir, project_name, python_packages) {
+                        if has_python_src_layout(current_dir, project_name, python_packages) {
                             return Ok((path, pyproject_file, Some(pyproject)));
                         }
                     }
@@ -799,5 +815,191 @@ mod tests {
         let without_custom =
             ProjectLayout::resolve_from_pyproject(root, "my_module", None).unwrap();
         assert!(without_custom.python_module.is_none());
+    }
+
+    #[test]
+    fn has_python_src_layout_rejects_false_positives_and_accepts_valid_layouts() {
+        // 1. src/my_pkg/mod.rs only (no rust/Cargo.toml, no __init__.py) -> false (#1282)
+        let d1 = tempfile::tempdir().unwrap();
+        fs::create_dir_all(d1.path().join("src/my_pkg")).unwrap();
+        fs::write(d1.path().join("src/my_pkg/mod.rs"), "").unwrap();
+        assert!(!has_python_src_layout(d1.path(), "my-pkg", &[]));
+        let l1 = ProjectLayout::resolve_from_pyproject(d1.path(), "my_pkg", None).unwrap();
+        assert_eq!(l1.python_dir, d1.path());
+        assert!(l1.python_module.is_none());
+
+        // 2. rust/Cargo.toml + src/my_pkg/mod.rs (no __init__.py) -> false
+        fs::create_dir_all(d1.path().join("rust")).unwrap();
+        fs::write(d1.path().join("rust/Cargo.toml"), "").unwrap();
+        assert!(!has_python_src_layout(d1.path(), "my-pkg", &[]));
+
+        // 3. src/my_pkg/__init__.py without rust/Cargo.toml -> false
+        let d3 = tempfile::tempdir().unwrap();
+        fs::create_dir_all(d3.path().join("src/my_pkg")).unwrap();
+        fs::write(d3.path().join("src/my_pkg/__init__.py"), "").unwrap();
+        assert!(!has_python_src_layout(d3.path(), "my-pkg", &[]));
+
+        // 4. rust/Cargo.toml + src/my_pkg/__init__.py -> true
+        fs::create_dir_all(d3.path().join("rust")).unwrap();
+        fs::write(d3.path().join("rust/Cargo.toml"), "").unwrap();
+        assert!(has_python_src_layout(d3.path(), "my-pkg", &[]));
+
+        // 5. Extra python_packages under src/ -> true
+        let d5 = tempfile::tempdir().unwrap();
+        fs::create_dir_all(d5.path().join("rust")).unwrap();
+        fs::write(d5.path().join("rust/Cargo.toml"), "").unwrap();
+        fs::create_dir_all(d5.path().join("src/extra_pkg")).unwrap();
+        fs::write(d5.path().join("src/extra_pkg/__init__.py"), "").unwrap();
+        assert!(has_python_src_layout(
+            d5.path(),
+            "unrelated",
+            &["extra_pkg".to_string()]
+        ));
+    }
+
+    #[test]
+    fn artifact_dir_and_extension_name_for_namespace_cffi_and_pure_layouts() {
+        // 1. Mixed PyO3 namespace package (#2513, eb34e3834f)
+        let ns = tempfile::tempdir().unwrap();
+        fs::create_dir_all(ns.path().join("my/example/namespace")).unwrap();
+        fs::write(ns.path().join("my/example/namespace/__init__.py"), "").unwrap();
+        let ns_layout =
+            ProjectLayout::resolve_from_pyproject(ns.path(), "my.example.namespace._native", None)
+                .unwrap();
+        assert_eq!(ns_layout.extension_name, "_native");
+        assert_eq!(ns_layout.module_dir(), Path::new("my/example/namespace"));
+        assert_eq!(
+            ns_layout.artifact_dir(false),
+            Path::new("my/example/namespace")
+        );
+
+        // 2. Mixed CFFI dotted vs simple (#2219, #2233)
+        let cffi_dotted = tempfile::tempdir().unwrap();
+        fs::create_dir_all(cffi_dotted.path().join("foo/bar")).unwrap();
+        fs::write(cffi_dotted.path().join("foo/bar/__init__.py"), "").unwrap();
+        let cd_layout =
+            ProjectLayout::resolve_from_pyproject(cffi_dotted.path(), "foo.bar._ext", None)
+                .unwrap();
+        assert_eq!(cd_layout.artifact_dir(true), Path::new("foo/bar/_ext"));
+        assert_eq!(cd_layout.artifact_dir(false), Path::new("foo/bar"));
+
+        let cffi_simple = tempfile::tempdir().unwrap();
+        fs::create_dir_all(cffi_simple.path().join("foo")).unwrap();
+        fs::write(cffi_simple.path().join("foo/__init__.py"), "").unwrap();
+        let cs_layout =
+            ProjectLayout::resolve_from_pyproject(cffi_simple.path(), "foo", None).unwrap();
+        assert_eq!(cs_layout.artifact_dir(true), Path::new("foo/foo"));
+        assert_eq!(cs_layout.artifact_dir(false), Path::new("foo"));
+
+        // 3. Pure Rust layout
+        let pure = tempfile::tempdir().unwrap();
+        let pure_layout =
+            ProjectLayout::resolve_from_pyproject(pure.path(), "my_mod", None).unwrap();
+        assert_eq!(pure_layout.artifact_dir(false), Path::new("my_mod"));
+        assert_eq!(pure_layout.artifact_dir(true), Path::new("my_mod"));
+    }
+
+    #[test]
+    fn resolve_manifest_paths_without_pyproject_ancestor_walk_and_pyproject_features() {
+        // 1. Omitting --manifest-path works when pyproject.toml does not exist (#806)
+        let no_py = tempfile::tempdir().unwrap();
+        fs::write(
+            no_py.path().join("Cargo.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let (cargo, pyproject, parsed) = ProjectResolver::resolve_manifest_paths_in(
+            no_py.path(),
+            None,
+            &CargoOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(cargo, no_py.path().join("Cargo.toml"));
+        assert_eq!(pyproject, no_py.path().join("pyproject.toml"));
+        assert!(parsed.is_none());
+
+        // 2. Ancestor walk finds workspace-root pyproject.toml and stops at workspace parent (#1053)
+        let outer = tempfile::tempdir().unwrap();
+        // Distractor pyproject.toml two levels above workspace root (must NOT be picked)
+        fs::write(
+            outer.path().join("pyproject.toml"),
+            "[build-system]\nrequires = []\nbuild-backend = \"maturin\"\n",
+        )
+        .unwrap();
+        let sub = outer.path().join("group");
+        let ws = sub.join("ws");
+        let member = ws.join("crates/member");
+        fs::create_dir_all(member.join("src")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/member\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("pyproject.toml"),
+            "[build-system]\nrequires = [\"maturin>=1,<2\"]\nbuild-backend = \"maturin\"\n[project]\nname = \"member\"\nversion = \"0.1.0\"\n[tool.maturin]\nbindings = \"bin\"\nfeatures = [\"extra\"]\n",
+        )
+        .unwrap();
+        let opt_dep = ws.join("crates/opt_dep");
+        fs::create_dir_all(opt_dep.join("src")).unwrap();
+        fs::write(
+            opt_dep.join("Cargo.toml"),
+            "[package]\nname = \"opt_dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(opt_dep.join("src/lib.rs"), "").unwrap();
+        fs::write(
+            member.join("Cargo.toml"),
+            "[package]\nname = \"member\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[features]\nextra = [\"dep:opt_dep\"]\n[dependencies]\nopt_dep = { path = \"../opt_dep\", optional = true }\n",
+        )
+        .unwrap();
+        fs::write(member.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        let (resolved_cargo, resolved_pyproject, _) = ProjectResolver::resolve_manifest_paths_in(
+            outer.path(),
+            Some(member.join("Cargo.toml")),
+            &CargoOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            resolved_cargo,
+            member
+                .join("Cargo.toml")
+                .normalize()
+                .unwrap()
+                .into_path_buf()
+        );
+        assert_eq!(
+            resolved_pyproject,
+            ws.join("pyproject.toml")
+                .normalize()
+                .unwrap()
+                .into_path_buf()
+        );
+
+        // 3. [tool.maturin] features are forwarded into cargo metadata (#1029)
+        let resolved = ProjectResolver::resolve(
+            Some(member.join("Cargo.toml")),
+            CargoOptions::default(),
+            false,
+            None,
+            false,
+        )
+        .unwrap();
+        let root_id = resolved.cargo_metadata.root_package().unwrap().id.clone();
+        let root_node = resolved
+            .cargo_metadata
+            .resolve
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find(|n| n.id == root_id)
+            .unwrap();
+        assert!(
+            root_node.features.iter().any(|f| f.as_str() == "extra"),
+            "expected [tool.maturin] features = [\"extra\"] in cargo metadata resolve: {:?}",
+            root_node.features
+        );
     }
 }

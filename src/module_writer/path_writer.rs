@@ -178,3 +178,34 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod cross_platform_tests {
+    use super::PathWriter;
+    use crate::archive_source::{ArchiveSource, GeneratedSourceData};
+    use crate::module_writer::ModuleWriterInternal;
+    use anyhow::Result;
+    use fs_err as fs;
+    use tempfile::TempDir;
+
+    #[test]
+    fn truncates_existing_file_on_shorter_overwrite() -> Result<()> {
+        let dir = TempDir::new()?;
+        let mut writer = PathWriter::from_path(dir.path());
+        let file_path = dir.path().join("pkg").join("data.txt");
+        fs::create_dir_all(file_path.parent().unwrap())?;
+        fs::write(&file_path, b"0123456789_old_trailing_bytes")?;
+
+        writer.add_entry(
+            "pkg/data.txt",
+            ArchiveSource::Generated(GeneratedSourceData {
+                data: b"new".to_vec(),
+                path: None,
+                executable: false,
+            }),
+        )?;
+
+        assert_eq!(fs::read(&file_path)?, b"new");
+        Ok(())
+    }
+}

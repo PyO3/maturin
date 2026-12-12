@@ -381,4 +381,30 @@ mod tests {
 
         assert_eq!(args.cargo_metadata_args().unwrap(), expected);
     }
+
+    #[test]
+    fn test_universal2_target_expands_platform_args() {
+        let args = CargoOptions {
+            target: Some(TargetTriple::Universal2),
+            ..Default::default()
+        };
+        assert_eq!(
+            args.cargo_metadata_args().unwrap(),
+            vec![
+                "--filter-platform",
+                "aarch64-apple-darwin",
+                "--filter-platform",
+                "x86_64-apple-darwin",
+            ]
+        );
+        assert_eq!(
+            args.cargo_tree_args(),
+            vec![
+                "--target",
+                "aarch64-apple-darwin",
+                "--target",
+                "x86_64-apple-darwin",
+            ]
+        );
+    }
 }

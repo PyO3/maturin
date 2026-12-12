@@ -1303,4 +1303,19 @@ mod tests {
             "unexpected error: {err:#}"
         );
     }
+
+    #[test]
+    fn test_resolve_manifest_asset_missing_file_reports_full_path() {
+        let temp_dir = TempDir::new().unwrap();
+        let crate_dir = temp_dir.path().join("dep-crate");
+        fs::create_dir_all(&crate_dir).unwrap();
+
+        let err =
+            resolve_manifest_asset(&crate_dir, Path::new("README.md"), "readme", None).unwrap_err();
+        let expected_path = crate_dir.join("README.md").display().to_string();
+        assert!(
+            err.to_string().contains(&expected_path),
+            "expected error to include full joined path `{expected_path}`, got: {err:#}"
+        );
+    }
 }

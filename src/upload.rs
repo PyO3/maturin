@@ -558,80 +558,82 @@ fn resolve_pypi_token_via_oidc(registry_url: &str) -> Result<Option<String>> {
         env::var("ACTIONS_ID_TOKEN_REQUEST_TOKEN"),
         env::var("ACTIONS_ID_TOKEN_REQUEST_URL"),
     ) {
-        let registry_url = url::Url::parse(registry_url)?;
-        let audience_url = build_oidc_endpoint(&registry_url, "_/oidc/audience");
-        debug!("Requesting OIDC audience from {}", audience_url);
-
-        // `http_status_as_error(false)` lets us inspect non-2xx statuses explicitly
-        // and fall back cleanly on 404 for registries that don't support OIDC.
-        let agent = http_agent(Some(Duration::from_secs(30)))?;
-
-        let mut audience_res = agent.get(audience_url.as_str()).call()?;
-        let audience_status = audience_res.status();
-        if audience_status == 404 {
-            // OIDC is not enabled/supported on this registry
-            return Ok(None);
-        }
-        if !audience_status.is_success() {
-            let body = audience_res.body_mut().read_to_string().unwrap_or_default();
-            bail!(
-                "OIDC audience request to {audience_url} failed with status {audience_status}: {body}"
-            );
-        }
-        let audience = audience_res
-            .body_mut()
-            .read_json::<OidcAudienceResponse>()
-            .context("Failed to parse OIDC audience response")?
-            .audience;
-
-        debug!("Requesting OIDC token for {} from {}", audience, req_url);
-        let mut token_res = agent
-            .get(&req_url)
-            .query("audience", &audience)
-            .header("Authorization", &format!("bearer {req_token}"))
-            .call()?;
-        let token_status = token_res.status();
-        if !token_status.is_success() {
-            let body = token_res.body_mut().read_to_string().unwrap_or_default();
-            bail!("GitHub OIDC token request failed with status {token_status}: {body}");
-        }
-        let oidc_token = token_res
-            .body_mut()
-            .read_json::<OidcTokenResponse>()
-            .context("Failed to parse GitHub OIDC token response")?
-            .value;
-
-        let mint_token_url = build_oidc_endpoint(&registry_url, "_/oidc/github/mint-token");
-        debug!("Requesting API token from {}", mint_token_url);
-        let mut mint_token_req = HashMap::new();
-        mint_token_req.insert("token", oidc_token);
-        let mut mint_res = agent
-            .post(mint_token_url.as_str())
-            .send_json(mint_token_req)?;
-        let mint_status = mint_res.status();
-        if !mint_status.is_success() {
-            let body = mint_res.body_mut().read_to_string().unwrap_or_default();
-            bail!(
-                "OIDC token minting at {mint_token_url} failed with status {mint_status}: {body}"
-            );
-        }
-        let mint_token_res = mint_res
-            .body_mut()
-            .read_json::<MintTokenResponse>()
-            .context("Failed to parse OIDC mint-token response")?;
-        return Ok(Some(mint_token_res.token));
+        return resolve_pypi_token_via_oidc_with(registry_url, &req_token, &req_url);
     }
     Ok(None)
 }
 
-/// Asks for username and password for a registry account where missing.
-fn complete_registry(opt: &PublishOpt) -> Result<(Registry, CredentialSource)> {
-    // load creds from pypirc if found
-    let pypirc = load_pypirc();
-    let (registry_name, registry_url) = if let Some(repository_url) = opt.repository_url.as_deref()
-    {
+fn resolve_pypi_token_via_oidc_with(
+    registry_url: &str,
+    req_token: &str,
+    req_url: &str,
+) -> Result<Option<String>> {
+    let registry_url = url::Url::parse(registry_url)?;
+    let audience_url = build_oidc_endpoint(&registry_url, "_/oidc/audience");
+    debug!("Requesting OIDC audience from {}", audience_url);
+
+    // `http_status_as_error(false)` lets us inspect non-2xx statuses explicitly
+    // and fall back cleanly on 404 for registries that don't support OIDC.
+    let agent = http_agent(Some(Duration::from_secs(30)))?;
+
+    let mut audience_res = agent.get(audience_url.as_str()).call()?;
+    let audience_status = audience_res.status();
+    if audience_status == 404 {
+        // OIDC is not enabled/supported on this registry
+        return Ok(None);
+    }
+    if !audience_status.is_success() {
+        let body = audience_res.body_mut().read_to_string().unwrap_or_default();
+        bail!(
+            "OIDC audience request to {audience_url} failed with status {audience_status}: {body}"
+        );
+    }
+    let audience = audience_res
+        .body_mut()
+        .read_json::<OidcAudienceResponse>()
+        .context("Failed to parse OIDC audience response")?
+        .audience;
+
+    debug!("Requesting OIDC token for {} from {}", audience, req_url);
+    let mut token_res = agent
+        .get(req_url)
+        .query("audience", &audience)
+        .header("Authorization", &format!("bearer {req_token}"))
+        .call()?;
+    let token_status = token_res.status();
+    if !token_status.is_success() {
+        let body = token_res.body_mut().read_to_string().unwrap_or_default();
+        bail!("GitHub OIDC token request failed with status {token_status}: {body}");
+    }
+    let oidc_token = token_res
+        .body_mut()
+        .read_json::<OidcTokenResponse>()
+        .context("Failed to parse GitHub OIDC token response")?
+        .value;
+
+    let mint_token_url = build_oidc_endpoint(&registry_url, "_/oidc/github/mint-token");
+    debug!("Requesting API token from {}", mint_token_url);
+    let mut mint_token_req = HashMap::new();
+    mint_token_req.insert("token", oidc_token);
+    let mut mint_res = agent
+        .post(mint_token_url.as_str())
+        .send_json(mint_token_req)?;
+    let mint_status = mint_res.status();
+    if !mint_status.is_success() {
+        let body = mint_res.body_mut().read_to_string().unwrap_or_default();
+        bail!("OIDC token minting at {mint_token_url} failed with status {mint_status}: {body}");
+    }
+    let mint_token_res = mint_res
+        .body_mut()
+        .read_json::<MintTokenResponse>()
+        .context("Failed to parse OIDC mint-token response")?;
+    Ok(Some(mint_token_res.token))
+}
+
+fn resolve_registry<'a>(opt: &'a PublishOpt, pypirc: &Ini) -> Result<(Option<&'a str>, String)> {
+    if let Some(repository_url) = opt.repository_url.as_deref() {
         // to normalize URLs by removing trailing slashes
-        match repository_url.trim_end_matches('/') {
+        Ok(match repository_url.trim_end_matches('/') {
             PublishOpt::DEFAULT_REPOSITORY_URL => (
                 Some("pypi"),
                 // Add trailing slash back
@@ -643,21 +645,21 @@ fn complete_registry(opt: &PublishOpt) -> Result<(Registry, CredentialSource)> {
                 format!("{}/", PublishOpt::TEST_REPOSITORY_URL),
             ),
             _ => (None, repository_url.to_string()),
-        }
+        })
     } else if let Some(url) = pypirc.get(&opt.repository, "repository") {
-        (Some(opt.repository.as_str()), url)
+        Ok((Some(opt.repository.as_str()), url))
     } else if opt.repository == "pypi" {
-        (
+        Ok((
             Some("pypi"),
             // Add trailing slash back
             format!("{}/", PublishOpt::DEFAULT_REPOSITORY_URL),
-        )
+        ))
     } else if opt.repository == "testpypi" {
-        (
+        Ok((
             Some("testpypi"),
             // Add trailing slash back
             format!("{}/", PublishOpt::TEST_REPOSITORY_URL),
-        )
+        ))
     } else {
         bail!(
             "Failed to get registry {} in .pypirc. \
@@ -665,7 +667,14 @@ fn complete_registry(opt: &PublishOpt) -> Result<(Registry, CredentialSource)> {
                 which is required for non-pypirc indices.",
             opt.repository
         );
-    };
+    }
+}
+
+/// Asks for username and password for a registry account where missing.
+fn complete_registry(opt: &PublishOpt) -> Result<(Registry, CredentialSource)> {
+    // load creds from pypirc if found
+    let pypirc = load_pypirc();
+    let (registry_name, registry_url) = resolve_registry(opt, &pypirc)?;
     let (username, password, source) =
         resolve_pypi_cred(opt, &pypirc, registry_name, &registry_url)?;
     let registry = Registry::new(username, password, registry_url);
@@ -704,6 +713,14 @@ fn load_ca_certs(
 
 #[cfg(any(feature = "native-tls", feature = "rustls"))]
 fn tls_config() -> Result<ureq::tls::TlsConfig, UploadError> {
+    let ca_bundle = tls_ca_bundle().map(PathBuf::from);
+    tls_config_with_ca_bundle(ca_bundle.as_deref())
+}
+
+#[cfg(any(feature = "native-tls", feature = "rustls"))]
+fn tls_config_with_ca_bundle(
+    ca_bundle: Option<&Path>,
+) -> Result<ureq::tls::TlsConfig, UploadError> {
     let mut builder = ureq::tls::TlsConfig::builder();
 
     #[cfg(all(feature = "native-tls", not(feature = "rustls")))]
@@ -713,7 +730,7 @@ fn tls_config() -> Result<ureq::tls::TlsConfig, UploadError> {
             .root_certs(ureq::tls::RootCerts::PlatformVerifier);
     }
 
-    if let Some(ca_bundle) = tls_ca_bundle() {
+    if let Some(ca_bundle) = ca_bundle {
         let certs = load_ca_certs(ca_bundle)?;
         builder = builder.root_certs(ureq::tls::RootCerts::new_with_certs(&certs));
     }
@@ -761,15 +778,10 @@ pub fn upload(registry: &Registry, wheel_path: &Path) -> Result<(), UploadError>
     upload_with_agent(&agent, registry, wheel_path)
 }
 
-fn upload_with_agent(
-    agent: &ureq::Agent,
-    registry: &Registry,
-    wheel_path: &Path,
-) -> Result<(), UploadError> {
-    let hash_hex = hash_file(wheel_path)?;
-
-    let dist = python_pkginfo::Distribution::new(wheel_path)
-        .map_err(|err| UploadError::PkgInfoError(wheel_path.to_owned(), err))?;
+fn build_upload_metadata(
+    dist: &python_pkginfo::Distribution,
+    hash_hex: String,
+) -> Vec<(&'static str, String)> {
     let metadata = dist.metadata();
 
     let mut api_metadata = vec![
@@ -825,6 +837,20 @@ fn upload_with_agent(
     add_vec("obsoletes_dist", &metadata.obsoletes_dist);
     add_vec("requires_external", &metadata.requires_external);
     add_vec("project_urls", &metadata.project_urls);
+
+    api_metadata
+}
+
+fn upload_with_agent(
+    agent: &ureq::Agent,
+    registry: &Registry,
+    wheel_path: &Path,
+) -> Result<(), UploadError> {
+    let hash_hex = hash_file(wheel_path)?;
+
+    let dist = python_pkginfo::Distribution::new(wheel_path)
+        .map_err(|err| UploadError::PkgInfoError(wheel_path.to_owned(), err))?;
+    let api_metadata = build_upload_metadata(&dist, hash_hex);
 
     let wheel_name = wheel_path
         .file_name()
@@ -905,6 +931,23 @@ fn is_file_exists_error(err_text: &str) -> bool {
         || err_text.contains("already been taken") // GitLab Enterprise Edition
 }
 
+fn auth_error_summary(msg: &str) -> &str {
+    static TITLE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"<title>(.+?)</title>").unwrap());
+    TITLE_RE
+        .captures(msg)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str())
+        .unwrap_or("Username and/or password are wrong")
+}
+
+#[cfg(feature = "keyring")]
+fn is_ignorable_keyring_error(err: &keyring::Error, ignore_no_entry: bool) -> bool {
+    matches!(
+        err,
+        keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_)
+    ) || (ignore_no_entry && matches!(err, keyring::Error::NoEntry))
+}
+
 /// Handles authentication and keyring integration for uploading packages
 pub fn upload_ui(items: &[PathBuf], publish: &PublishOpt) -> Result<()> {
     let (registry, cred_source) = complete_registry(publish)?;
@@ -912,23 +955,13 @@ pub fn upload_ui(items: &[PathBuf], publish: &PublishOpt) -> Result<()> {
 
     eprintln!("🚀 Uploading {} packages", items.len());
 
-    static TITLE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"<title>(.+?)</title>").unwrap());
     for i in items {
         let upload_result = upload_with_agent(&agent, &registry, i);
 
         match upload_result {
             Ok(()) => (),
             Err(UploadError::AuthenticationError(msg)) => {
-                let title = TITLE_RE
-                    .captures(&msg)
-                    .and_then(|c| c.get(1))
-                    .map(|m| m.as_str());
-                match title {
-                    Some(title) => {
-                        eprintln!("⛔ {title}");
-                    }
-                    None => eprintln!("⛔ Username and/or password are wrong"),
-                }
+                eprintln!("⛔ {}", auth_error_summary(&msg));
 
                 #[cfg(feature = "keyring")]
                 if cred_source == CredentialSource::Keyring {
@@ -940,9 +973,7 @@ pub fn upload_ui(items: &[PathBuf], publish: &PublishOpt) -> Result<()> {
                         Ok(()) => {
                             eprintln!("🔑 Removed wrong password from keyring")
                         }
-                        Err(keyring::Error::NoEntry)
-                        | Err(keyring::Error::NoStorageAccess(_))
-                        | Err(keyring::Error::PlatformFailure(_)) => {}
+                        Err(ref err) if is_ignorable_keyring_error(err, true) => {}
                         Err(err) => {
                             eprintln!("⚠️ Warning: Failed to remove password from keyring: {err}")
                         }
@@ -976,9 +1007,8 @@ pub fn upload_ui(items: &[PathBuf], publish: &PublishOpt) -> Result<()> {
         match keyring::Entry::new(&service, &registry.username)
             .and_then(|keyring| keyring.set_password(&registry.password))
         {
-            Ok(())
-            | Err(keyring::Error::NoStorageAccess(_))
-            | Err(keyring::Error::PlatformFailure(_)) => {}
+            Ok(()) => {}
+            Err(ref err) if is_ignorable_keyring_error(err, false) => {}
             Err(err) => {
                 eprintln!("⚠️ Warning: Failed to store the password in the keyring: {err:?}");
             }
@@ -1222,5 +1252,286 @@ mod tests {
         let debug_str = format!("{opt:?}");
         assert!(!debug_str.contains("top-secret-password"));
         assert!(debug_str.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn resolve_registry_normalizes_trailing_slash_and_reads_pypirc() {
+        let mut pypirc = Ini::new();
+        pypirc
+            .read("[custom]\nrepository = https://custom.example/simple/\n".to_string())
+            .unwrap();
+
+        let make_opt = |repository: &str, repository_url: Option<&str>| PublishOpt {
+            repository: repository.to_string(),
+            repository_url: repository_url.map(String::from),
+            username: None,
+            password: None,
+            skip_existing: false,
+            non_interactive: true,
+            username_from_cli: false,
+            password_from_cli: false,
+        };
+
+        assert_eq!(
+            resolve_registry(&make_opt("pypi", None), &pypirc).unwrap(),
+            (Some("pypi"), "https://upload.pypi.org/legacy/".to_string())
+        );
+        assert_eq!(
+            resolve_registry(&make_opt("testpypi", None), &pypirc).unwrap(),
+            (
+                Some("testpypi"),
+                "https://test.pypi.org/legacy/".to_string()
+            )
+        );
+        for url in [
+            "https://upload.pypi.org/legacy",
+            "https://upload.pypi.org/legacy/",
+        ] {
+            assert_eq!(
+                resolve_registry(&make_opt("pypi", Some(url)), &pypirc).unwrap(),
+                (Some("pypi"), "https://upload.pypi.org/legacy/".to_string())
+            );
+        }
+        for url in [
+            "https://test.pypi.org/legacy",
+            "https://test.pypi.org/legacy/",
+        ] {
+            assert_eq!(
+                resolve_registry(&make_opt("pypi", Some(url)), &pypirc).unwrap(),
+                (
+                    Some("testpypi"),
+                    "https://test.pypi.org/legacy/".to_string()
+                )
+            );
+        }
+        assert_eq!(
+            resolve_registry(
+                &make_opt("pypi", Some("https://private.example/simple")),
+                &pypirc
+            )
+            .unwrap(),
+            (None, "https://private.example/simple".to_string())
+        );
+        assert_eq!(
+            resolve_registry(&make_opt("custom", None), &pypirc).unwrap(),
+            (Some("custom"), "https://custom.example/simple/".to_string())
+        );
+        let err = resolve_registry(&make_opt("unknown-repo", None), &pypirc).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Failed to get registry unknown-repo in .pypirc"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn resolve_pypi_cred_loads_from_pypirc_by_repository_name() {
+        let mut ini = Ini::new();
+        ini.read(
+            "[myrepo]\nusername = rc_user\npassword = rc_pass\n\
+             [other]\nusername = wrong\npassword = wrong\n"
+                .to_string(),
+        )
+        .unwrap();
+        let opt = PublishOpt {
+            repository: "myrepo".to_string(),
+            repository_url: None,
+            username: None,
+            password: None,
+            skip_existing: false,
+            non_interactive: true,
+            username_from_cli: false,
+            password_from_cli: false,
+        };
+        let (user, pass, source) = resolve_pypi_cred_with_env(
+            &opt,
+            &ini,
+            Some("myrepo"),
+            "https://custom.example/simple/",
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!((user.as_str(), pass.as_str()), ("rc_user", "rc_pass"));
+        assert_eq!(source, CredentialSource::PyPiRc);
+    }
+
+    fn write_synthetic_wheel(
+        dir: &Path,
+        filename: &str,
+        dist_info: &str,
+        metadata: &str,
+    ) -> PathBuf {
+        use std::io::Write as _;
+
+        let path = dir.join(filename);
+        let file = fs::File::create(&path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file(format!("{dist_info}/METADATA"), options)
+            .unwrap();
+        zip.write_all(metadata.as_bytes()).unwrap();
+        zip.finish().unwrap();
+        path
+    }
+
+    #[test]
+    fn build_upload_metadata_emits_single_summary_and_gitlab_requires_python() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        let wheel_no_req_py = write_synthetic_wheel(
+            tmp.path(),
+            "my_cool_pkg-0.1.0-py3-none-any.whl",
+            "my_cool_pkg-0.1.0.dist-info",
+            "Metadata-Version: 2.1\n\
+             Name: My.Cool__Pkg\n\
+             Version: 0.1.0\n\
+             Summary: A summary\n\
+             Classifier: Programming Language :: Rust\n",
+        );
+        let dist = python_pkginfo::Distribution::new(&wheel_no_req_py).unwrap();
+        let fields = build_upload_metadata(&dist, "deadbeef".to_string());
+
+        assert_eq!(
+            fields
+                .iter()
+                .filter(|(k, v)| *k == "summary" && v == "A summary")
+                .count(),
+            1
+        );
+        assert_eq!(
+            fields
+                .iter()
+                .filter(|(k, v)| *k == "requires_python" && v.is_empty())
+                .count(),
+            1
+        );
+        assert!(fields.contains(&("name", "my-cool-pkg".to_string())));
+        assert!(fields.contains(&("classifiers", "Programming Language :: Rust".to_string())));
+
+        let wheel_with_req_py = write_synthetic_wheel(
+            tmp.path(),
+            "my_cool_pkg-0.2.0-py3-none-any.whl",
+            "my_cool_pkg-0.2.0.dist-info",
+            "Metadata-Version: 2.1\n\
+             Name: my-cool-pkg\n\
+             Version: 0.2.0\n\
+             Requires-Python: >=3.10\n",
+        );
+        let dist = python_pkginfo::Distribution::new(&wheel_with_req_py).unwrap();
+        let fields = build_upload_metadata(&dist, "cafebabe".to_string());
+        let req_py: Vec<&str> = fields
+            .iter()
+            .filter(|(k, _)| *k == "requires_python")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(req_py, [">=3.10"]);
+    }
+
+    #[test]
+    fn resolve_pypi_token_via_oidc_handles_404_and_surfaces_500() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let spawn_once = |response: &'static str| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                stream.write_all(response.as_bytes()).unwrap();
+                req
+            });
+            (addr, handle)
+        };
+
+        let (addr_404, handle_404) =
+            spawn_once("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let result = resolve_pypi_token_via_oidc_with(
+            &format!("http://{addr_404}/legacy/"),
+            "tok",
+            "http://127.0.0.1:1/unused",
+        )
+        .unwrap();
+        assert_eq!(result, None);
+        let req = handle_404.join().unwrap();
+        assert!(req.starts_with("GET /_/oidc/audience HTTP/"), "req: {req}");
+
+        let (addr_500, handle_500) = spawn_once(
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nboom",
+        );
+        let err = resolve_pypi_token_via_oidc_with(
+            &format!("http://{addr_500}/legacy/"),
+            "tok",
+            "http://127.0.0.1:1/unused",
+        )
+        .unwrap_err();
+        let _ = handle_500.join().unwrap();
+        assert!(
+            err.to_string().contains("500") && err.to_string().contains("boom"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn handle_upload_error_and_auth_error_summary() {
+        match handle_upload_error(403, "<title>403 Invalid API token</title>".to_string()) {
+            Err(UploadError::AuthenticationError(body)) => {
+                assert_eq!(body, "<title>403 Invalid API token</title>");
+            }
+            other => panic!("expected AuthenticationError, got {other:?}"),
+        }
+        assert!(matches!(
+            handle_upload_error(403, "Cannot overwrite artifact".to_string()),
+            Err(UploadError::FileExistsError(_))
+        ));
+        assert!(matches!(
+            handle_upload_error(409, "conflict".to_string()),
+            Err(UploadError::FileExistsError(_))
+        ));
+        assert!(matches!(
+            handle_upload_error(400, "File already exists".to_string()),
+            Err(UploadError::FileExistsError(_))
+        ));
+
+        assert_eq!(
+            auth_error_summary("<html><title>403 Invalid API token</title></html>"),
+            "403 Invalid API token"
+        );
+        assert_eq!(
+            auth_error_summary("plain forbidden body"),
+            "Username and/or password are wrong"
+        );
+    }
+
+    #[cfg(all(feature = "native-tls", not(feature = "rustls")))]
+    #[test]
+    fn native_tls_uses_platform_verifier_root_certs() {
+        let cfg = tls_config_with_ca_bundle(None).unwrap();
+        assert_eq!(cfg.provider(), ureq::tls::TlsProvider::NativeTls);
+        assert!(matches!(
+            cfg.root_certs(),
+            ureq::tls::RootCerts::PlatformVerifier
+        ));
+    }
+
+    #[cfg(feature = "keyring")]
+    #[test]
+    fn is_ignorable_keyring_error_ignores_platform_failure() {
+        let platform_err =
+            keyring::Error::PlatformFailure(Box::new(io::Error::other("no secret service")));
+        let storage_err =
+            keyring::Error::NoStorageAccess(Box::new(io::Error::other("locked keychain")));
+        assert!(is_ignorable_keyring_error(&platform_err, true));
+        assert!(is_ignorable_keyring_error(&platform_err, false));
+        assert!(is_ignorable_keyring_error(&storage_err, true));
+        assert!(is_ignorable_keyring_error(&storage_err, false));
+        assert!(is_ignorable_keyring_error(&keyring::Error::NoEntry, true));
+        assert!(!is_ignorable_keyring_error(&keyring::Error::NoEntry, false));
+        assert!(!is_ignorable_keyring_error(
+            &keyring::Error::TooLong("pw".to_string(), 10),
+            true
+        ));
     }
 }

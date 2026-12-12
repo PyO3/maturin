@@ -531,4 +531,41 @@ mod tests {
             "unknown bindings type `foo`, expected one of pyo3, pyo3-ffi, cffi, uniffi, bin"
         );
     }
+
+    #[test]
+    fn minimal_python_minor_version_and_stable_abi_below_min_version() {
+        let make_pyo3 = |stable_abi| {
+            BridgeModel::PyO3(PyO3 {
+                crate_name: PyO3Crate::PyO3,
+                version: semver::Version::new(0, 23, 0),
+                stable_abi,
+                metadata: None,
+            })
+        };
+
+        assert_eq!(
+            make_pyo3(Some(StableAbi::from_abi3_version(3, 8))).minimal_python_minor_version(),
+            8
+        );
+        assert_eq!(
+            make_pyo3(Some(StableAbi::from_abi3_version(3, 11))).minimal_python_minor_version(),
+            11
+        );
+        assert_eq!(
+            make_pyo3(Some(StableAbi {
+                kind: StableAbiKind::Abi3,
+                version: StableAbiVersion::CurrentPython,
+            }))
+            .minimal_python_minor_version(),
+            7
+        );
+
+        let bridge = make_pyo3(Some(StableAbi::from_abi3_version(3, 11)));
+        let linux = crate::Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
+        let py310 = crate::PythonInterpreter::placeholder(3, 10, &linux);
+        let py311 = crate::PythonInterpreter::placeholder(3, 11, &linux);
+        assert!(bridge.has_stable_abi());
+        assert!(!bridge.is_stable_abi_for_interpreter(&py310));
+        assert!(bridge.is_stable_abi_for_interpreter(&py311));
+    }
 }

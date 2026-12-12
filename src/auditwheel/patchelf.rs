@@ -25,7 +25,11 @@ fn run_patchelf(args: &[&OsStr]) -> Result<Vec<u8>> {
 /// Verify patchelf version
 pub fn verify_patchelf() -> Result<()> {
     let stdout = run_patchelf(&[OsStr::new("--version")])?;
-    let version = String::from_utf8(stdout)
+    parse_patchelf_version(&stdout)
+}
+
+fn parse_patchelf_version(stdout: &[u8]) -> Result<()> {
+    let version = String::from_utf8(stdout.to_vec())
         .context("Failed to parse patchelf version")?
         .trim()
         .to_string();
@@ -106,5 +110,32 @@ pub fn get_rpath(file: impl AsRef<Path>) -> Result<Vec<String>> {
         }
         Ok(_) => bail!("'{}' is not an ELF file", file.display()),
         Err(e) => bail!("Failed to parse ELF file at '{}': {}", file.display(), e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_patchelf_version;
+
+    #[test]
+    fn test_parse_patchelf_version() {
+        parse_patchelf_version(b"patchelf 0.14.0\n").unwrap();
+        parse_patchelf_version(b"patchelf 0.18.0\n").unwrap();
+
+        let err_old = parse_patchelf_version(b"patchelf 0.13.0\n").unwrap_err();
+        assert!(
+            err_old
+                .to_string()
+                .contains("auditwheel repair requires patchelf >= 0.14.0."),
+            "unexpected error: {err_old}"
+        );
+
+        let err_unparseable = parse_patchelf_version(b"patchelf 0.12\n").unwrap_err();
+        assert!(
+            err_unparseable.to_string().contains(
+                "Failed to parse patchelf version, auditwheel repair requires patchelf >= 0.14.0."
+            ),
+            "unexpected error: {err_unparseable}"
+        );
     }
 }

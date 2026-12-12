@@ -471,4 +471,56 @@ mod tests {
         assert!(name.starts_with("libbar-"));
         assert!(name.ends_with(".dylib"));
     }
+
+    #[test]
+    fn test_prepare_grafted_libs_makes_readonly_source_writable() {
+        use crate::artifact::{BuildArtifact, CargoOutputState};
+
+        let src_dir = tempfile::tempdir().unwrap();
+        let dest_dir = tempfile::tempdir().unwrap();
+        let src_lib = src_dir.path().join("libreadonly.so.1");
+        fs_err::write(&src_lib, b"readonly shared library bytes").unwrap();
+        let mut perms = fs_err::metadata(&src_lib).unwrap().permissions();
+        perms.set_readonly(true);
+        fs_err::set_permissions(&src_lib, perms).unwrap();
+
+        let audited = [AuditedArtifact {
+            artifact: BuildArtifact {
+                path: src_dir.path().join("ext.so"),
+                import_lib_path: None,
+                debuginfo_path: None,
+                linked_paths: Vec::new(),
+                thin_artifacts: Vec::new(),
+                staging: CargoOutputState::NotStaged,
+            },
+            external_libs: vec![lddtree::Library {
+                name: "libreadonly.so.1".to_string(),
+                path: src_lib.clone(),
+                realpath: Some(src_lib.clone()),
+                needed: Vec::new(),
+                rpath: Vec::new(),
+            }],
+            arch_requirements: HashMap::new(),
+        }];
+
+        let (grafted, _) = prepare_grafted_libs(&audited, dest_dir.path(), None).unwrap();
+        assert_eq!(grafted.len(), 1);
+        assert!(
+            !fs_err::metadata(&grafted[0].dest_path)
+                .unwrap()
+                .permissions()
+                .readonly(),
+            "grafted copy must be writable for patchelf/install_name_tool"
+        );
+        fs_err::OpenOptions::new()
+            .write(true)
+            .open(&grafted[0].dest_path)
+            .unwrap();
+
+        // Restore write permission so TempDir cleanup succeeds on Windows too.
+        let mut cleanup_perms = fs_err::metadata(&src_lib).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        cleanup_perms.set_readonly(false);
+        let _ = fs_err::set_permissions(&src_lib, cleanup_perms);
+    }
 }

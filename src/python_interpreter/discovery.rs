@@ -381,22 +381,27 @@ pub(super) fn check_executable(
 pub(crate) fn python_command(executable: impl AsRef<Path>) -> Command {
     let executable = executable.as_ref();
     if cfg!(windows)
-        && executable.parent() == Some(Path::new(""))
-        && executable
-            .extension()
-            .is_some_and(|ext| !ext.eq_ignore_ascii_case("exe"))
+        && let Some(resolved) =
+            resolve_windows_command_path(executable, &env::var_os("PATH").unwrap_or_default())
     {
-        let mut name = executable.as_os_str().to_owned();
-        name.push(".exe");
-        let paths = env::var_os("PATH").unwrap_or_default();
-        if let Some(path) = env::split_paths(&paths)
-            .map(|dir| dir.join(&name))
-            .find(|path| path.is_file())
-        {
-            return Command::new(path);
-        }
+        return Command::new(resolved);
     }
     Command::new(executable)
+}
+
+fn resolve_windows_command_path(executable: &Path, path_env: &std::ffi::OsStr) -> Option<PathBuf> {
+    if executable.parent() != Some(Path::new("")) {
+        return None;
+    }
+    let ext = executable.extension()?;
+    if ext.eq_ignore_ascii_case("exe") {
+        return None;
+    }
+    let mut name = executable.as_os_str().to_owned();
+    name.push(".exe");
+    env::split_paths(path_env)
+        .map(|dir| dir.join(&name))
+        .find(|path| path.is_file())
 }
 
 /// Look up Python interpreters for a given target from maturin's bundled sysconfig data.
@@ -810,8 +815,6 @@ pub(crate) fn detect_arch_from_python(
     python: &Path,
     target: &Target,
 ) -> Option<crate::target::TargetTriple> {
-    use crate::target::{Arch, TargetTriple};
-
     match python_command(python)
         .arg("-c")
         .arg("import sysconfig; print(sysconfig.get_platform(), end='')")
@@ -819,24 +822,34 @@ pub(crate) fn detect_arch_from_python(
     {
         Ok(output) if output.status.success() => {
             let platform = String::from_utf8_lossy(&output.stdout);
-            if platform.contains("macos") {
-                if platform.contains("x86_64") && target.target_arch() != Arch::X86_64 {
-                    return Some(TargetTriple::Regular("x86_64-apple-darwin".to_string()));
-                } else if platform.contains("arm64") && target.target_arch() != Arch::Aarch64 {
-                    return Some(TargetTriple::Regular("aarch64-apple-darwin".to_string()));
-                }
-            } else if platform.contains("win") {
-                // Detect Windows arch mismatches (32-bit win32, x86_64 win-amd64, ARM64 win-arm64)
-                if platform.trim() == "win32" && target.target_arch() != Arch::X86 {
-                    return Some(TargetTriple::Regular("i686-pc-windows-msvc".to_string()));
-                } else if platform.contains("amd64") && target.target_arch() != Arch::X86_64 {
-                    return Some(TargetTriple::Regular("x86_64-pc-windows-msvc".to_string()));
-                } else if platform.contains("arm64") && target.target_arch() != Arch::Aarch64 {
-                    return Some(TargetTriple::Regular("aarch64-pc-windows-msvc".to_string()));
-                }
-            }
+            return detect_arch_from_platform(&platform, target);
         }
         _ => crate::ui::warning!("⚠️  Warning: Failed to determine python platform"),
+    }
+    None
+}
+
+fn detect_arch_from_platform(
+    platform: &str,
+    target: &Target,
+) -> Option<crate::target::TargetTriple> {
+    use crate::target::{Arch, TargetTriple};
+
+    if platform.contains("macos") {
+        if platform.contains("x86_64") && target.target_arch() != Arch::X86_64 {
+            return Some(TargetTriple::Regular("x86_64-apple-darwin".to_string()));
+        } else if platform.contains("arm64") && target.target_arch() != Arch::Aarch64 {
+            return Some(TargetTriple::Regular("aarch64-apple-darwin".to_string()));
+        }
+    } else if platform.contains("win") {
+        // Detect Windows arch mismatches (32-bit win32, x86_64 win-amd64, ARM64 win-arm64)
+        if platform.trim() == "win32" && target.target_arch() != Arch::X86 {
+            return Some(TargetTriple::Regular("i686-pc-windows-msvc".to_string()));
+        } else if platform.contains("amd64") && target.target_arch() != Arch::X86_64 {
+            return Some(TargetTriple::Regular("x86_64-pc-windows-msvc".to_string()));
+        } else if platform.contains("arm64") && target.target_arch() != Arch::Aarch64 {
+            return Some(TargetTriple::Regular("aarch64-pc-windows-msvc".to_string()));
+        }
     }
     None
 }
@@ -1534,29 +1547,315 @@ mod tests {
     }
 
     #[test]
-    fn test_non_utf8_command_output_is_lossily_decoded() {
-        // Localized Windows installations (e.g. a CJK or accented username
-        // under a legacy console codepage) can make `py --list-paths` and
-        // `conda info -e` emit non-UTF-8 bytes. Interpreter discovery must
-        // lossily decode that output instead of panicking: undecodable bytes
-        // become U+FFFD, which cannot match the interpreter path regexes, so
-        // affected lines are skipped like any other junk line.
-        let mut raw = b" -3.11-64 * C:\\Users\\".to_vec();
-        raw.extend_from_slice(&[0xff, 0xfd, 0xfe]);
-        raw.extend_from_slice(b"\\python.exe\r\n");
+    fn test_resolve_windows_command_path_versioned_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let pypy = dir.path().join("pypy3.11.exe");
+        let py314t = dir.path().join("python3.14t.exe");
+        fs_err::write(&pypy, "").unwrap();
+        fs_err::write(&py314t, "").unwrap();
+        let path_env = env::join_paths([dir.path()]).unwrap();
 
-        // The previous `str::from_utf8(&output.stdout).unwrap()` panicked here.
-        assert!(str::from_utf8(&raw).is_err());
+        assert_eq!(
+            resolve_windows_command_path(Path::new("pypy3.11"), &path_env),
+            Some(pypy)
+        );
+        assert_eq!(
+            resolve_windows_command_path(Path::new("python3.14t"), &path_env),
+            Some(py314t)
+        );
+        assert_eq!(
+            resolve_windows_command_path(Path::new("pypy3.11.exe"), &path_env),
+            None
+        );
+        assert_eq!(
+            resolve_windows_command_path(Path::new("pypy3.11.EXE"), &path_env),
+            None
+        );
+        assert_eq!(
+            resolve_windows_command_path(Path::new("python"), &path_env),
+            None
+        );
+        assert_eq!(
+            resolve_windows_command_path(&dir.path().join("pypy3.11"), &path_env),
+            None
+        );
+        assert_eq!(
+            resolve_windows_command_path(Path::new("pypy3.99"), &path_env),
+            None
+        );
+    }
 
-        let stdout = String::from_utf8_lossy(&raw);
-        let line = stdout.lines().next().unwrap();
-        assert!(line.starts_with(" -3.11-64 * C:\\Users\\"));
-        assert!(line.contains(char::REPLACEMENT_CHARACTER));
-        assert!(line.ends_with("\\python.exe"));
+    #[test]
+    fn test_detect_arch_from_platform() {
+        use crate::target::TargetTriple;
 
-        // Valid UTF-8 output is decoded unchanged.
-        let stdout = String::from_utf8_lossy(b" -3.10-64 * C:\\Python\\python.exe");
-        assert_eq!(stdout, " -3.10-64 * C:\\Python\\python.exe");
+        let mac_x64 = Target::from_resolved_target_triple("x86_64-apple-darwin").unwrap();
+        let mac_arm = Target::from_resolved_target_triple("aarch64-apple-darwin").unwrap();
+        assert_eq!(
+            detect_arch_from_platform("macosx-11.0-arm64", &mac_x64),
+            Some(TargetTriple::Regular("aarch64-apple-darwin".to_string()))
+        );
+        assert_eq!(
+            detect_arch_from_platform("macosx-10.9-x86_64", &mac_arm),
+            Some(TargetTriple::Regular("x86_64-apple-darwin".to_string()))
+        );
+        assert_eq!(
+            detect_arch_from_platform("macosx-11.0-arm64", &mac_arm),
+            None
+        );
+        assert_eq!(
+            detect_arch_from_platform("macosx-10.9-universal2", &mac_x64),
+            None
+        );
+
+        let win_arm = Target::from_resolved_target_triple("aarch64-pc-windows-msvc").unwrap();
+        let win_x64 = Target::from_resolved_target_triple("x86_64-pc-windows-msvc").unwrap();
+        assert_eq!(
+            detect_arch_from_platform("win-amd64", &win_arm),
+            Some(TargetTriple::Regular("x86_64-pc-windows-msvc".to_string()))
+        );
+        assert_eq!(
+            detect_arch_from_platform("win-arm64", &win_x64),
+            Some(TargetTriple::Regular("aarch64-pc-windows-msvc".to_string()))
+        );
+        assert_eq!(
+            detect_arch_from_platform("win32", &win_x64),
+            Some(TargetTriple::Regular("i686-pc-windows-msvc".to_string()))
+        );
+        assert_eq!(detect_arch_from_platform("win-amd64", &win_x64), None);
+    }
+
+    #[test]
+    fn test_from_metadata_message_trims_windows_platform_drops_macos_and_skips_ancient() {
+        let bridge = BridgeModel::Bin(None);
+
+        // Windows platform strings with trailing CRLF are trimmed before arch checks (#2755)
+        let mut win_x64 = Target::from_resolved_target_triple("x86_64-pc-windows-msvc").unwrap();
+        win_x64.set_cross_compiling(false);
+        let msg = |platform: &str, pointer_width: usize| InterpreterMetadataMessage {
+            implementation_name: "cpython".to_string(),
+            executable: Some("C:\\Python\\python.exe".to_string()),
+            major: 3,
+            minor: 12,
+            abiflags: Some(String::new()),
+            interpreter: "cpython".to_string(),
+            ext_suffix: Some(".cp312-win_amd64.pyd".to_string()),
+            soabi: None,
+            soabi_platform: None,
+            platform: platform.to_string(),
+            system: "windows".to_string(),
+            pointer_width: Some(pointer_width),
+            gil_disabled: false,
+            debug: false,
+            libdir: None,
+        };
+        assert!(
+            from_metadata_message(
+                Path::new("python.exe"),
+                &win_x64,
+                &bridge,
+                msg("win-amd64\r\n", 64),
+            )
+            .unwrap()
+            .is_some()
+        );
+        assert!(
+            from_metadata_message(
+                Path::new("python.exe"),
+                &win_x64,
+                &bridge,
+                msg("win32\r\n", 64),
+            )
+            .unwrap()
+            .is_none()
+        );
+        let mut win_arm = Target::from_resolved_target_triple("aarch64-pc-windows-msvc").unwrap();
+        win_arm.set_cross_compiling(false);
+        assert!(
+            from_metadata_message(
+                Path::new("python.exe"),
+                &win_arm,
+                &bridge,
+                msg("win-arm64\n", 64),
+            )
+            .unwrap()
+            .is_some()
+        );
+
+        // macOS probe.platform is dropped to None (ff779807f2), while Linux retains it
+        let mut mac_arm = Target::from_resolved_target_triple("aarch64-apple-darwin").unwrap();
+        mac_arm.set_cross_compiling(false);
+        let mac_msg = InterpreterMetadataMessage {
+            implementation_name: "cpython".to_string(),
+            executable: Some("/usr/bin/python3".to_string()),
+            major: 3,
+            minor: 12,
+            abiflags: Some(String::new()),
+            interpreter: "cpython".to_string(),
+            ext_suffix: Some(".cpython-312-darwin.so".to_string()),
+            soabi: None,
+            soabi_platform: None,
+            platform: "macosx-14.0-arm64".to_string(),
+            system: "darwin".to_string(),
+            pointer_width: Some(64),
+            gil_disabled: false,
+            debug: false,
+            libdir: None,
+        };
+        let mac_interp = from_metadata_message(Path::new("python3"), &mac_arm, &bridge, mac_msg)
+            .unwrap()
+            .unwrap();
+        assert_eq!(mac_interp.probe.as_ref().unwrap().platform, None);
+
+        // Ancient <3.5 and 2.x != 2.7 interpreters return Ok(None) (e2180cf06e)
+        let mut linux_x64 =
+            Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
+        linux_x64.set_cross_compiling(false);
+        for (major, minor) in [(2, 6), (3, 4)] {
+            let old_msg = InterpreterMetadataMessage {
+                implementation_name: "cpython".to_string(),
+                executable: Some("/usr/bin/python".to_string()),
+                major,
+                minor,
+                abiflags: Some(String::new()),
+                interpreter: "cpython".to_string(),
+                ext_suffix: Some(".so".to_string()),
+                soabi: None,
+                soabi_platform: None,
+                platform: "linux-x86_64".to_string(),
+                system: "linux".to_string(),
+                pointer_width: Some(64),
+                gil_disabled: false,
+                debug: false,
+                libdir: None,
+            };
+            assert!(
+                from_metadata_message(Path::new("python"), &linux_x64, &bridge, old_msg)
+                    .unwrap()
+                    .is_none(),
+                "expected Ok(None) for Python {major}.{minor}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_lookup_target_respects_abi3_minor_floor() {
+        let win = Target::from_resolved_target_triple("x86_64-pc-windows-msvc").unwrap();
+        let bridge = BridgeModel::PyO3(crate::PyO3 {
+            crate_name: crate::PyO3Crate::PyO3,
+            version: semver::Version::new(0, 23, 0),
+            stable_abi: Some(crate::StableAbi::from_abi3_version(3, 9)),
+            metadata: None,
+        });
+        let interps = lookup_target(&win, None, Some(&bridge));
+        assert!(!interps.is_empty());
+        assert!(
+            interps
+                .iter()
+                .all(|i| i.interpreter_kind != InterpreterKind::CPython || i.minor >= 9),
+            "unexpected CPython < 3.9 in lookup_target: {interps:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_check_executable_wsl_stub_pyenv_nousersite_non_utf8_and_windows_finder_dedup() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let make_script = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            fs_err::write(&path, body).unwrap();
+            fs_err::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+
+        let target = Target::from_target_triple(None).unwrap();
+        let bridge = BridgeModel::Bin(None);
+
+        // 1. Failing stub with empty stderr (WSL2 WindowsApps) -> Ok(None) (#3137)
+        let wsl_stub = make_script("wsl_stub", "#!/bin/sh\nexit 1\n");
+        assert!(
+            check_executable(&wsl_stub, &target, &bridge)
+                .unwrap()
+                .is_none()
+        );
+
+        // Control: failing script with non-empty stderr -> Err
+        let failing = make_script("failing", "#!/bin/sh\necho 'real error' >&2\nexit 1\n");
+        assert!(check_executable(&failing, &target, &bridge).is_err());
+
+        // 2. Unavailable pyenv shim -> Ok(None) (#609)
+        let pyenv_shim = make_script(
+            "pyenv_shim",
+            "#!/bin/sh\necho \"pyenv: $0: command not found\" >&2\nexit 127\n",
+        );
+        assert!(
+            check_executable(&pyenv_shim, &target, &bridge)
+                .unwrap()
+                .is_none()
+        );
+
+        // 3. Non-UTF-8 stderr returns Err without panicking (#1055)
+        let non_utf8 = make_script(
+            "non_utf8",
+            "#!/bin/sh\nprintf '\\377\\376bad\\n' >&2\nexit 1\n",
+        );
+        let err = check_executable(&non_utf8, &target, &bridge).unwrap_err();
+        assert!(err.to_string().contains("non_utf8"));
+
+        // 4. PYTHONNOUSERSITE=1 is set when probing interpreter metadata (#1766)
+        let os_name = target.get_python_os();
+        let json_for = |minor: usize, gil_disabled: bool| {
+            let abi = if gil_disabled { "t" } else { "" };
+            serde_json::json!({
+                "implementation_name": "cpython",
+                "major": 3,
+                "minor": minor,
+                "abiflags": abi,
+                "interpreter": "cpython",
+                "ext_suffix": format!(".cpython-3{minor}{abi}-test.so"),
+                "platform": "",
+                "system": os_name,
+                "pointer_width": target.pointer_width(),
+                "gil_disabled": gil_disabled,
+                "debug": false,
+            })
+            .to_string()
+        };
+        let py314_json = json_for(14, false);
+        let py314t_json = json_for(14, true);
+
+        let nousersite_py = make_script(
+            "nousersite_py",
+            &format!(
+                "#!/bin/sh\nif [ \"$PYTHONNOUSERSITE\" != \"1\" ]; then echo 'usercustomize noise'; fi\nprintf '%s\\n' '{}'\n",
+                py314_json
+            ),
+        );
+        let found = check_executable(&nousersite_py, &target, &bridge)
+            .unwrap()
+            .expect("expected interpreter when PYTHONNOUSERSITE=1");
+        assert_eq!((found.major, found.minor), (3, 14));
+
+        // 5. WindowsInterpreterFinder deduplicates same (major, minor, gil_disabled) while keeping 3.14t distinct
+        let py314_dup = make_script(
+            "py314_dup",
+            &format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", py314_json),
+        );
+        let py314t = make_script(
+            "py314t",
+            &format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", py314t_json),
+        );
+        let mut finder = WindowsInterpreterFinder::new(&target, &bridge, None);
+        finder.try_add(&nousersite_py).unwrap();
+        finder.try_add(&py314_dup).unwrap();
+        finder.try_add(&py314t).unwrap();
+        assert!(finder.mark_seen(&nousersite_py));
+        let discovered = finder.into_interpreters();
+        assert_eq!(discovered.len(), 2);
+        assert!(discovered.iter().any(|i| i.minor == 14 && !i.gil_disabled));
+        assert!(discovered.iter().any(|i| i.minor == 14 && i.gil_disabled));
     }
 
     #[test]

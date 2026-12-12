@@ -314,4 +314,16 @@ mod tests {
                 .is_empty()
         );
     }
+
+    #[test]
+    fn test_invalid_glob_pattern_returns_error() {
+        let dir = TempDir::new().unwrap();
+        let err = resolve_include_matches("[unclosed", Format::Wheel, dir.path(), dir.path())
+            .err()
+            .expect("invalid glob must error");
+        assert!(
+            err.to_string().contains("Invalid glob pattern: [unclosed"),
+            "unexpected error: {err}"
+        );
+    }
 }

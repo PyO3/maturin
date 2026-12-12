@@ -406,3 +406,74 @@ mod package_name_validations {
         ["deps", "examples", "build", "incremental"].contains(&name)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_project_generator_all_layouts_and_bindings_produce_valid_toml_and_no_tabs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cases: &[(ProjectLayout, &[&str])] = &[
+            (ProjectLayout::PureRust, &["pyo3", "cffi", "uniffi", "bin"]),
+            (
+                ProjectLayout::Mixed { src: false },
+                &["pyo3", "cffi", "uniffi"],
+            ),
+            (
+                ProjectLayout::Mixed { src: true },
+                &["pyo3", "cffi", "uniffi"],
+            ),
+        ];
+
+        for (idx, (layout, bindings_list)) in cases.iter().enumerate() {
+            for bindings in *bindings_list {
+                let project_dir = tmp.path().join(format!("proj_{idx}_{bindings}"));
+                let generator = ProjectGenerator::new(
+                    "my-demo".to_string(),
+                    *layout,
+                    (*bindings).to_string(),
+                    true,
+                )
+                .unwrap();
+                generator.generate(&project_dir).unwrap();
+
+                let cargo_toml_path = match layout {
+                    ProjectLayout::Mixed { src: true } => project_dir.join("rust/Cargo.toml"),
+                    _ => project_dir.join("Cargo.toml"),
+                };
+                let cargo_toml_raw = fs::read_to_string(&cargo_toml_path).unwrap();
+                let cargo_toml: toml::Value = toml::from_str(&cargo_toml_raw).unwrap_or_else(|e| {
+                    panic!("invalid Cargo.toml for {layout:?}/{bindings}: {e}\n{cargo_toml_raw}")
+                });
+                if *bindings == "bin" {
+                    assert!(cargo_toml.get("lib").is_none());
+                } else {
+                    assert!(
+                        cargo_toml.get("lib").is_some(),
+                        "expected [lib] table for {layout:?}/{bindings}:\n{cargo_toml_raw}"
+                    );
+                }
+
+                let pyproject_raw = fs::read_to_string(project_dir.join("pyproject.toml")).unwrap();
+                let _pyproject: toml::Value = toml::from_str(&pyproject_raw).unwrap_or_else(|e| {
+                    panic!("invalid pyproject.toml for {layout:?}/{bindings}: {e}\n{pyproject_raw}")
+                });
+
+                if let ProjectLayout::Mixed { src } = layout {
+                    let py_root = project_dir.join(if *src { "src" } else { "python" });
+                    let init_py = fs::read_to_string(py_root.join("my_demo/__init__.py")).unwrap();
+                    let test_py = fs::read_to_string(py_root.join("tests/test_all.py")).unwrap();
+                    assert!(
+                        !init_py.contains('\t'),
+                        "__init__.py must not contain literal tabs for {layout:?}/{bindings}:\n{init_py}"
+                    );
+                    assert!(
+                        !test_py.contains('\t'),
+                        "test_all.py must not contain literal tabs for {layout:?}/{bindings}:\n{test_py}"
+                    );
+                }
+            }
+        }
+    }
+}

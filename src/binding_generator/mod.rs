@@ -554,3 +554,48 @@ pub(crate) fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::{ArtifactTarget, InstallDest};
+    use crate::module_writer::{PathWriter, VirtualWriter};
+    use fs_err as fs;
+    use ignore::overrides::Override;
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::PathBuf;
+
+    #[test]
+    fn install_dest_unlinks_existing_extension_module_before_copying_in_editable_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("pkg_base");
+        let existing = base.join("pkg").join("ext.so");
+        fs::create_dir_all(existing.parent().unwrap()).unwrap();
+        fs::write(&existing, b"old-bytes").unwrap();
+
+        let old_ino = fs::metadata(&existing).unwrap().ino();
+        let mut open_old = fs::File::open(&existing).unwrap();
+
+        let new_src = dir.path().join("built_ext.so");
+        fs::write(&new_src, b"new-bytes").unwrap();
+
+        let archive_dir = dir.path().join("archive");
+        let mut writer = VirtualWriter::new(PathWriter::from_path(&archive_dir), Override::empty());
+        let mut dest = InstallDest::Editable {
+            writer: &mut writer,
+            fs_writer: PathWriter::from_path(&base),
+            base_path: &base,
+        };
+        dest.add_artifact(
+            &ArtifactTarget::ExtensionModule(PathBuf::from("pkg/ext.so")),
+            &new_src,
+        )
+        .unwrap();
+
+        assert_eq!(fs::read(&existing).unwrap(), b"new-bytes");
+        assert_ne!(fs::metadata(&existing).unwrap().ino(), old_ino);
+        let mut still_old = Vec::new();
+        open_old.read_to_end(&mut still_old).unwrap();
+        assert_eq!(still_old, b"old-bytes");
+    }
+}

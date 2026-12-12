@@ -136,11 +136,11 @@ Valid values are:
 - `"top-level"`: place the extension directly at the wheel root (`<ext>.<so>`)
   with no generated wrapper package. Works with or without `python-source` and
   `python-packages`. Requires a single-segment `module-name` and fails if
-  `<ext>.py` or `<ext>/` is listed in `python-packages`, or if
-  `<module_root>/__init__.py` exists on disk. Note that type stubs for a
-  top-level single-file module (`<ext>.pyi`) are outside PEP 561: Pyright uses
-  them, but mypy ignores them for installed packages, so keep the extension
-  inside a package if you need mypy support.
+  `<ext>.py` is listed in `python-packages` or if `<module_root>/__init__.py`
+  exists on disk. Note that type stubs for a top-level single-file module
+  (`<ext>.pyi`) are outside PEP 561: Pyright uses them, but mypy ignores them
+  for installed packages, so keep the extension inside a package if you need
+  mypy support.
 
 `extension-layout` only controls extension placement; Python package discovery
 remains unchanged from `"auto"`. When set to anything other than `"auto"`,

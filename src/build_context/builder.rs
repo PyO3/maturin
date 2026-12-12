@@ -173,6 +173,11 @@ impl BuildContextBuilder {
         let crate_deps = CrateDependencies::resolve(&cargo_metadata, &cargo_options)?;
         let bridge = find_bridge_with_deps(&cargo_metadata, bindings, &crate_deps)?;
 
+        // Validated after bridge detection rather than inside `ProjectLayout`
+        // so layout resolution stays independent of bindings and both explicit
+        // `bindings = "bin"` and auto-detected binary crates share one check.
+        // Note: as a result, a `bin` crate with `extension-layout = "in-package"`
+        // and no Python package directory reports the missing-package error first.
         let extension_layout = pyproject.map(|p| p.extension_layout()).unwrap_or_default();
         validate_extension_layout_for_bridge(&bridge, extension_layout)?;
 

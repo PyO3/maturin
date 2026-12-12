@@ -943,23 +943,18 @@ impl ProjectLayout {
         let package_dirs = deduplicate_package_dirs(raw_package_dirs);
 
         let top_level_stubs = if placement.is_top_level() {
-            // Reject clashes with a top-level `<extension_name>.py` module or
-            // `<extension_name>/` directory listed in `python-packages`
-            // (paths are already normalized, so `./_native.py` and `./_native`
-            // are caught while nested `my_pkg/_native.py` is allowed).
+            // Reject clashes with a top-level `<extension_name>.py` module
+            // (paths are already normalized, so `./_native.py` is caught
+            // while nested `my_pkg/_native.py` is allowed). A listed
+            // `<extension_name>/` directory without `__init__.py` (such as a
+            // stub-only directory) does not shadow `<extension_name>.<so>` and
+            // is allowed; packages with `__init__.py` are rejected above.
             let top_level_py = normalize_lexical(&python_root.join(format!("{extension_name}.py")));
             for pkg_path in &package_dirs {
                 if pkg_path == &top_level_py && pkg_path.is_file() {
                     let rel = pkg_path.strip_prefix(&python_root).unwrap_or(pkg_path);
                     bail!(
                         "module-name `{extension_name}` conflicts with Python module `{}` in `python-packages`",
-                        rel.display()
-                    );
-                }
-                if pkg_path == &module_pkg_path && pkg_path.is_dir() {
-                    let rel = pkg_path.strip_prefix(&python_root).unwrap_or(pkg_path);
-                    bail!(
-                        "module-name `{extension_name}` conflicts with directory `{}` in `python-packages`",
                         rel.display()
                     );
                 }
@@ -1654,21 +1649,40 @@ module-name = "_native"
         assert_eq!(layout_with_stray.placement, ExtensionPlacement::TopLevel);
         assert!(layout_with_stray.python_package_dirs().is_empty());
 
-        // Listing `<ext>/` in `python-packages` conflicts with `top-level` (even without `__init__.py`).
-        for dir_entry in ["_native", "./_native"] {
-            let pp_dir_clash = pyproject(&format!(
-                "python-packages = [\"{dir_entry}\"]\nmodule-name = \"_native\"\nextension-layout = \"top-level\""
+        // Listing a stub-only `<ext>/` directory (no `__init__.py`) in `python-packages`
+        // does not shadow the extension and succeeds under both `auto` and explicit `top-level`,
+        // without duplicating its stubs into `top_level_stubs()`.
+        let listed_stub_dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(listed_stub_dir.path().join("src/my_pkg")).unwrap();
+        fs::write(listed_stub_dir.path().join("src/my_pkg/__init__.py"), "").unwrap();
+        fs::create_dir_all(listed_stub_dir.path().join("src/_native")).unwrap();
+        fs::write(
+            listed_stub_dir.path().join("src/_native/__init__.pyi"),
+            "def f() -> int: ...\n",
+        )
+        .unwrap();
+        let norm_stub_src = listed_stub_dir
+            .path()
+            .join("src")
+            .normalize()
+            .unwrap()
+            .into_path_buf();
+        for extra_layout in ["", "\nextension-layout = \"top-level\""] {
+            let pp_listed_stubs = pyproject(&format!(
+                "python-source = \"src\"\npython-packages = [\"my_pkg\", \"_native\"]\nmodule-name = \"_native\"{extra_layout}"
             ));
-            let err = ProjectLayout::resolve_from_pyproject(
-                pure_top.path(),
+            let resolved = ProjectLayout::resolve_from_pyproject(
+                listed_stub_dir.path(),
                 "_native",
-                Some(&pp_dir_clash),
+                Some(&pp_listed_stubs),
             )
-            .unwrap_err();
-            assert!(
-                err.to_string().contains("conflicts with directory"),
-                "unexpected error for {dir_entry}: {err}"
+            .unwrap();
+            assert_eq!(resolved.placement, ExtensionPlacement::TopLevel);
+            assert_eq!(
+                resolved.python_package_dirs(),
+                &[norm_stub_src.join("my_pkg"), norm_stub_src.join("_native")]
             );
+            assert!(resolved.top_level_stubs().is_empty());
         }
 
         // An existing `<ext>/__init__.py` package shadows a top-level extension and is rejected.

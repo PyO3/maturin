@@ -1001,4 +1001,47 @@ edition = "2021"
         // Should return None when there's no cargo config with rustflags
         assert!(paths.is_none());
     }
+
+    #[test]
+    fn undefined_manylinux_policy_returns_error_without_panicking() {
+        use crate::PlatformTag;
+        use crate::artifact::{BuildArtifact, CargoOutputState};
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let elf_path = temp_dir.path().join("libdemo.so");
+        let mut elf_header = [0u8; 64];
+        elf_header[0..7].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1]);
+        elf_header[16..18].copy_from_slice(&3u16.to_le_bytes());
+        elf_header[18..20].copy_from_slice(&62u16.to_le_bytes());
+        elf_header[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf_header[52..54].copy_from_slice(&64u16.to_le_bytes());
+        fs_err::write(&elf_path, elf_header).unwrap();
+
+        let artifact = BuildArtifact {
+            path: elf_path,
+            import_lib_path: None,
+            debuginfo_path: None,
+            linked_paths: Vec::new(),
+            thin_artifacts: Vec::new(),
+            staging: CargoOutputState::NotStaged,
+        };
+        let target = Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
+        let err = super::get_policy_and_libs(
+            &artifact,
+            Some(PlatformTag::Manylinux {
+                major: 2,
+                minor: 99,
+            }),
+            &target,
+            Vec::new(),
+            false,
+        )
+        .unwrap_err();
+
+        assert_eq!(err.to_string(), "Error ensuring manylinux_2_99 compliance");
+        assert_eq!(
+            err.source().unwrap().to_string(),
+            "manylinux_2_99 compatibility policy is not defined by auditwheel yet, pass `--auditwheel=skip` to proceed anyway"
+        );
+    }
 }

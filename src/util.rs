@@ -61,14 +61,17 @@ pub(crate) fn hash_file(path: impl AsRef<Path>) -> Result<String, io::Error> {
 ///
 /// Logs a warning and returns `None` if the variable is non-UTF-8 or not a valid integer.
 pub(crate) fn source_date_epoch() -> Option<i64> {
-    let raw = match std::env::var("SOURCE_DATE_EPOCH") {
-        Ok(val) => val,
-        Err(std::env::VarError::NotPresent) => return None,
+    match std::env::var("SOURCE_DATE_EPOCH") {
+        Ok(val) => parse_source_date_epoch(&val),
+        Err(std::env::VarError::NotPresent) => None,
         Err(std::env::VarError::NotUnicode(_)) => {
             crate::ui::warning!("⚠️  Warning: ignoring non-UTF-8 SOURCE_DATE_EPOCH");
-            return None;
+            None
         }
-    };
+    }
+}
+
+pub(crate) fn parse_source_date_epoch(raw: &str) -> Option<i64> {
     match raw.trim().parse::<i64>() {
         Ok(v) => Some(v),
         Err(err) => {
@@ -78,10 +81,23 @@ pub(crate) fn source_date_epoch() -> Option<i64> {
     }
 }
 
+pub(crate) fn sdist_mtime_from_epoch(epoch: Option<i64>) -> Option<u64> {
+    epoch.and_then(|epoch| {
+        u64::try_from(epoch).ok().or_else(|| {
+            tracing::warn!("SOURCE_DATE_EPOCH={epoch} is negative, ignoring for sdist");
+            None
+        })
+    })
+}
+
 /// Returns a DateTime representing the value of the `SOURCE_DATE_EPOCH` environment variable.
 /// Note that the earliest timestamp a zip file can represent is 1980-01-01.
 pub(crate) fn zip_mtime() -> DateTime {
-    let Some(epoch) = source_date_epoch() else {
+    zip_mtime_from_epoch(source_date_epoch())
+}
+
+pub(crate) fn zip_mtime_from_epoch(epoch: Option<i64>) -> DateTime {
+    let Some(epoch) = epoch else {
         return DateTime::default();
     };
     let dt = match time::OffsetDateTime::from_unix_timestamp(epoch) {
@@ -103,5 +119,40 @@ pub(crate) fn zip_mtime() -> DateTime {
             );
             DateTime::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use time::macros::datetime;
+
+    #[test]
+    fn source_date_epoch_parsing_and_clamping() {
+        assert_eq!(parse_source_date_epoch("0"), Some(0));
+        assert_eq!(parse_source_date_epoch(" 1700000000 "), Some(1_700_000_000));
+        assert_eq!(parse_source_date_epoch("-5"), Some(-5));
+        assert_eq!(parse_source_date_epoch("not-a-number"), None);
+
+        assert_eq!(sdist_mtime_from_epoch(None), None);
+        assert_eq!(sdist_mtime_from_epoch(Some(0)), Some(0));
+        assert_eq!(sdist_mtime_from_epoch(Some(1)), Some(1));
+        assert_eq!(sdist_mtime_from_epoch(Some(-5)), None);
+
+        let default_dt: time::PrimitiveDateTime = zip_mtime_from_epoch(None).try_into().unwrap();
+        assert_eq!(default_dt, datetime!(1980-01-01 0:00));
+
+        let clamped_zero: time::PrimitiveDateTime =
+            zip_mtime_from_epoch(Some(0)).try_into().unwrap();
+        assert_eq!(clamped_zero, datetime!(1980-01-01 0:00));
+
+        let valid_zip_dt: time::PrimitiveDateTime =
+            zip_mtime_from_epoch(Some(315_532_800)).try_into().unwrap();
+        assert_eq!(valid_zip_dt, datetime!(1980-01-01 0:00));
+
+        let later_zip_dt: time::PrimitiveDateTime = zip_mtime_from_epoch(Some(1_700_000_000))
+            .try_into()
+            .unwrap();
+        assert_eq!(later_zip_dt, datetime!(2023-11-14 22:13:20));
     }
 }

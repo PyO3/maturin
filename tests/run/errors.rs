@@ -28,25 +28,3 @@ fn pyo3_no_extension_module() {
 fn locked_doesnt_build_without_cargo_lock() {
     handle_result(errors::locked_doesnt_build_without_cargo_lock())
 }
-
-#[test]
-#[cfg_attr(not(all(target_os = "linux", target_env = "gnu")), ignore)]
-fn invalid_manylinux_does_not_panic() {
-    handle_result(errors::invalid_manylinux_does_not_panic())
-}
-
-#[test]
-fn error_on_missing_python_source() {
-    handle_result(errors::error_on_missing_python_source())
-}
-
-#[test]
-fn pypi_compatibility_unsupported_target() {
-    handle_result(errors::pypi_compatibility_unsupported_target())
-}
-
-#[test]
-#[cfg(target_os = "linux")]
-fn pypi_compatibility_linux_tag() {
-    handle_result(errors::pypi_compatibility_linux_tag())
-}

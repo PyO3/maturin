@@ -1478,4 +1478,145 @@ mod tests {
         assert_eq!(interp.interpreter_kind, InterpreterKind::GraalPy);
         assert_eq!(interp.implementation_name, "graalpy");
     }
+
+    #[test]
+    fn resolve_single_rejects_multiple_interpreters_for_bin_and_uniffi() {
+        let target = Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
+        let user_interps = [PathBuf::from("python3.12"), PathBuf::from("python3.13")];
+
+        for (bridge, expected_name) in [
+            (BridgeModel::Bin(None), "bin"),
+            (BridgeModel::UniFfi, "uniffi"),
+            (BridgeModel::Cffi, "cffi"),
+        ] {
+            let resolver =
+                InterpreterResolver::new(&target, &bridge, None, &user_interps, false, false);
+            let err = resolver
+                .resolve_with_bridge_upgrade(|_| Ok(bridge.clone()))
+                .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "You can only specify one python interpreter for `{expected_name}` bindings"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_abi3_user_interpreter_args_and_current_python_versions() {
+        let host_target = Target::from_target_triple(None).unwrap();
+        let fixed_abi3_bridge = pyo3_bridge(Some(crate::StableAbi::from_abi3_version(3, 9)));
+
+        let resolver =
+            InterpreterResolver::new(&host_target, &fixed_abi3_bridge, None, &[], false, true);
+        let (resolved_default, _) = resolver
+            .resolve_with_bridge_upgrade(|_| Ok(fixed_abi3_bridge.clone()))
+            .unwrap();
+        assert!(!resolved_default.is_empty());
+
+        let py310_arg = [PathBuf::from("python3.10")];
+        let resolver = InterpreterResolver::new(
+            &host_target,
+            &fixed_abi3_bridge,
+            None,
+            &py310_arg,
+            false,
+            true,
+        );
+        let (resolved_310, _) = resolver
+            .resolve_with_bridge_upgrade(|_| Ok(fixed_abi3_bridge.clone()))
+            .unwrap();
+        assert_eq!(resolved_310.len(), 1);
+        assert_eq!((resolved_310[0].major, resolved_310[0].minor), (3, 10));
+
+        #[cfg(not(windows))]
+        for invalid in ["python2.7", "python-does-not-exists"] {
+            let arg = [PathBuf::from(invalid)];
+            let resolver = InterpreterResolver::new(
+                &host_target,
+                &fixed_abi3_bridge,
+                None,
+                &arg,
+                false,
+                false,
+            );
+            assert!(
+                resolver
+                    .resolve_with_bridge_upgrade(|_| Ok(fixed_abi3_bridge.clone()))
+                    .is_err(),
+                "expected `{invalid}` to fail resolution"
+            );
+        }
+
+        let mut linux_cross =
+            Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
+        linux_cross.set_cross_compiling(true);
+        for invalid in ["python2.7", "python-does-not-exists"] {
+            let arg = [PathBuf::from(invalid)];
+            let resolver = InterpreterResolver::new(
+                &linux_cross,
+                &fixed_abi3_bridge,
+                None,
+                &arg,
+                false,
+                false,
+            );
+            assert!(
+                resolver
+                    .resolve_with_bridge_upgrade(|_| Ok(fixed_abi3_bridge.clone()))
+                    .is_err(),
+                "expected `{invalid}` to fail cross resolution"
+            );
+        }
+
+        let current_abi3_bridge = pyo3_bridge(Some(crate::StableAbi {
+            kind: StableAbiKind::Abi3,
+            version: StableAbiVersion::CurrentPython,
+        }));
+        for target in [&host_target, &linux_cross] {
+            let py312_arg = [PathBuf::from("python3.12")];
+            let resolver = InterpreterResolver::new(
+                target,
+                &current_abi3_bridge,
+                None,
+                &py312_arg,
+                false,
+                true,
+            );
+            let (resolved_current_abi3, _) = resolver
+                .resolve_with_bridge_upgrade(|_| Ok(current_abi3_bridge.clone()))
+                .unwrap();
+            assert_eq!(resolved_current_abi3.len(), 1);
+            assert_eq!(
+                (
+                    resolved_current_abi3[0].major,
+                    resolved_current_abi3[0].minor
+                ),
+                (3, 12)
+            );
+        }
+
+        let current_abi3t_bridge = pyo3_bridge(Some(crate::StableAbi {
+            kind: StableAbiKind::Abi3t,
+            version: StableAbiVersion::CurrentPython,
+        }));
+        for (arg_str, gil_disabled) in [("python3.15", false), ("python3.15t", true)] {
+            let arg = [PathBuf::from(arg_str)];
+            let resolver = InterpreterResolver::new(
+                &linux_cross,
+                &current_abi3t_bridge,
+                None,
+                &arg,
+                false,
+                true,
+            );
+            let (resolved, _) = resolver
+                .resolve_with_bridge_upgrade(|_| Ok(current_abi3t_bridge.clone()))
+                .unwrap();
+            assert_eq!(resolved.len(), 1);
+            assert_eq!((resolved[0].major, resolved[0].minor), (3, 15));
+            assert_eq!(resolved[0].gil_disabled, gil_disabled);
+        }
+    }
 }

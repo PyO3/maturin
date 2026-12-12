@@ -18,7 +18,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::str;
-use tracing::{debug, trace, warn};
+use tracing::{debug, trace};
 
 use self::cargo_toml_rewrite::{
     WorkspaceManifestInheritance, parse_toml_file, parse_workspace_manifest_inheritance,
@@ -1177,12 +1177,7 @@ pub fn source_distribution(
         })?
         .into_path_buf();
 
-    let source_date_epoch: Option<u64> = crate::util::source_date_epoch().and_then(|epoch| {
-        u64::try_from(epoch).ok().or_else(|| {
-            warn!("SOURCE_DATE_EPOCH={epoch} is negative, ignoring for sdist");
-            None
-        })
-    });
+    let source_date_epoch = crate::util::sdist_mtime_from_epoch(crate::util::source_date_epoch());
 
     let metadata24 = &project.metadata24;
     let writer = SDistWriter::new(&artifact.out, metadata24, source_date_epoch)?;

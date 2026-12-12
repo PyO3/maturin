@@ -1,10 +1,16 @@
 use crate::common::{
-    PreparedEnv, TestEnvKind, TestInstallBackend, TestPackageCopy, case_target_dir,
-    check_installed, cleanup_case, has_uv, manifest_path_for_package, prepare_case_package,
-    prepare_test_env, shared_target_dir,
+    BuildTargetDir, PreparedEnv, TestEnvKind, TestPackageCopy, VenvPipMode, check_installed,
+    cleanup_case, has_uv, manifest_path_for_package, prepare_case_package, prepare_test_env,
 };
 use anyhow::Result;
 use maturin::{CargoOptions, DevelopOptions, develop};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DevelopBackend {
+    Auto,
+    Pip,
+    Uv { install_uv_package: bool },
+}
 
 /// A table-driven `maturin develop` scenario.
 ///
@@ -22,8 +28,10 @@ pub struct DevelopCase<'a> {
     pub bindings: Option<&'a str>,
     /// The environment kind used for installation and verification.
     pub env_kind: TestEnvKind,
-    /// Whether the case installs through pip-compatible or uv-compatible flow.
-    pub backend: TestInstallBackend,
+    /// How `maturin develop` installs the package: `Auto` lets maturin pick from the venv (a bare
+    /// `uv venv` selects uv), `Pip` forces pip in a venv without `uv =` in `pyvenv.cfg`, and `Uv`
+    /// passes `--uv`, optionally installing the `uv` package into the venv to cover `python -m uv`.
+    pub backend: DevelopBackend,
     /// Extra Python packages that must be installed into the test environment first.
     pub prereq_packages: &'a [&'a str],
     /// Dependency groups passed to `maturin develop` as `--group` (e.g. `dev` or
@@ -32,24 +40,42 @@ pub struct DevelopCase<'a> {
 }
 
 impl<'a> DevelopCase<'a> {
-    pub fn pip(id: &'a str, package: &'a str) -> Self {
+    pub fn auto(id: &'a str, package: &'a str) -> Self {
         Self {
             id,
             package,
             package_copy: None,
             bindings: None,
             env_kind: TestEnvKind::Venv,
-            backend: TestInstallBackend::Pip,
+            backend: DevelopBackend::Auto,
             prereq_packages: &[],
             group: &[],
         }
     }
 
+    pub fn pip(id: &'a str, package: &'a str) -> Self {
+        Self {
+            backend: DevelopBackend::Pip,
+            ..Self::auto(id, package)
+        }
+    }
+
     pub fn uv(id: &'a str, package: &'a str) -> Self {
         Self {
-            backend: TestInstallBackend::Uv,
+            backend: DevelopBackend::Uv {
+                install_uv_package: false,
+            },
+            ..Self::auto(id, package)
+        }
+    }
+
+    pub fn uv_in_venv(id: &'a str, package: &'a str) -> Self {
+        Self {
+            backend: DevelopBackend::Uv {
+                install_uv_package: true,
+            },
             prereq_packages: &["uv"],
-            ..Self::pip(id, package)
+            ..Self::auto(id, package)
         }
     }
 
@@ -80,21 +106,32 @@ impl<'a> DevelopCase<'a> {
 pub fn test_develop(case: &DevelopCase<'_>) -> Result<()> {
     let package_path = prepare_case_package(case.id, case.package, case.package_copy)?;
     let package = package_path.as_path();
-    let uv = matches!(case.backend, TestInstallBackend::Uv);
+    let (uv, pip_mode) = match case.backend {
+        DevelopBackend::Auto => (false, VenvPipMode::BareUv),
+        DevelopBackend::Pip => (false, VenvPipMode::NonUvPip),
+        DevelopBackend::Uv { .. } => (true, VenvPipMode::BareUv),
+    };
     let supported_uv_platform = cfg!(any(
         target_os = "linux",
         target_os = "macos",
         target_os = "windows"
     ));
-    let prereq_packages = if uv && !supported_uv_platform && has_uv() {
-        &[][..]
-    } else {
-        case.prereq_packages
+    let fallback_uv_prereq: &[&str] = &["uv"];
+    let prereq_packages = match case.backend {
+        DevelopBackend::Uv {
+            install_uv_package: true,
+        } if !supported_uv_platform && has_uv() => &[][..],
+        DevelopBackend::Uv {
+            install_uv_package: false,
+        } if !has_uv() && supported_uv_platform && case.prereq_packages.is_empty() => {
+            fallback_uv_prereq
+        }
+        _ => case.prereq_packages,
     };
     let PreparedEnv {
         env_dir: venv_dir,
         python,
-    } = prepare_test_env(case.id, case.env_kind, prereq_packages, None)?;
+    } = prepare_test_env(case.id, case.env_kind, pip_mode, prereq_packages, None)?;
 
     // Ensure the test doesn't wrongly pass
     check_installed(package, &python).unwrap_err();
@@ -105,13 +142,11 @@ pub fn test_develop(case: &DevelopCase<'_>) -> Result<()> {
 
     // Conda cases build against a different interpreter than everything else, which would
     // invalidate pyo3 build script fingerprints back and forth in a shared target dir.
-    let (target_dir, fixture_lock) = match case.env_kind {
-        TestEnvKind::Venv => (
-            shared_target_dir(case.package),
-            Some(crate::common::lock_fixture(case.package)?),
-        ),
-        TestEnvKind::Conda { .. } => (case_target_dir(case.id), None),
+    let target_dir = match case.env_kind {
+        TestEnvKind::Venv => BuildTargetDir::shared(case.package),
+        TestEnvKind::Conda { .. } => BuildTargetDir::isolated(case.id),
     };
+    let fixture_lock = target_dir.lock()?;
     let develop_options = DevelopOptions {
         bindings: case
             .bindings
@@ -126,7 +161,7 @@ pub fn test_develop(case: &DevelopCase<'_>) -> Result<()> {
         cargo_options: CargoOptions {
             manifest_path: Some(manifest_path_for_package(package)),
             quiet: true,
-            target_dir: Some(target_dir),
+            target_dir: Some(target_dir.path().to_path_buf()),
             ..Default::default()
         },
         uv,

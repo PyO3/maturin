@@ -857,6 +857,51 @@ mod tests {
     }
 
     #[test]
+    fn resolve_platform_tags_rejects_cli_pypi_for_unsupported_target() {
+        let target = Target::from_target_triple(Some(&TargetTriple::Regular(
+            "riscv32gc-unknown-linux-gnu".to_string(),
+        )))
+        .unwrap();
+        let mut pyproject_options = Vec::new();
+
+        let err = resolve_for_test(
+            vec![CompatibilityTag::Pypi],
+            &target,
+            None,
+            &mut pyproject_options,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "Rust target riscv32gc-unknown-linux-gnu is not supported by PyPI"
+        );
+    }
+
+    #[test]
+    fn resolve_platform_tags_cli_pypi_with_linux_retains_linux_and_pypi_validation() {
+        let target = Target::from_target_triple(Some(&TargetTriple::Regular(
+            "x86_64-unknown-linux-gnu".to_string(),
+        )))
+        .unwrap();
+        let mut pyproject_options = Vec::new();
+
+        let resolved = resolve_for_test(
+            vec![
+                CompatibilityTag::Pypi,
+                CompatibilityTag::Platform(PlatformTag::Linux),
+            ],
+            &target,
+            None,
+            &mut pyproject_options,
+        )
+        .unwrap();
+
+        assert_eq!(resolved.platform_tags, vec![PlatformTag::Linux]);
+        assert!(resolved.pypi_validation);
+    }
+
+    #[test]
     fn merge_and_dedup_sbom_includes_removes_non_adjacent_duplicates() {
         let pyproject = vec![
             PathBuf::from("a.json"),

@@ -1165,4 +1165,65 @@ default-members = ["crate-a", "crate-c"]
             "expected default-members to be removed, got: {result}"
         );
     }
+
+    #[test]
+    fn strip_non_workspace_tables_preserves_effective_resolver() {
+        let manifest_path = Path::new("Cargo.toml");
+        let cases = [
+            (
+                "[package]\nname = \"root\"\nversion = \"0.1.0\"\nedition = \"2018\"\n[dependencies]\nfoo = \"1\"\n[workspace]\nmembers = [\"py\"]\n[profile.release]\nlto = true\n",
+                None,
+                true,
+            ),
+            (
+                "[package]\nname = \"root\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\nmembers = [\"py\"]\n",
+                Some("2"),
+                false,
+            ),
+            (
+                "[package]\nname = \"root\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\nmembers = [\"py\"]\n",
+                Some("3"),
+                false,
+            ),
+            (
+                "[package]\nname = \"root\"\nversion = \"0.1.0\"\nedition.workspace = true\n[workspace]\nmembers = [\"py\"]\n[workspace.package]\nedition = \"2021\"\n",
+                Some("2"),
+                false,
+            ),
+            (
+                "[package]\nname = \"root\"\nversion = \"0.1.0\"\nedition.workspace = true\n[workspace]\nmembers = [\"py\"]\n[workspace.package]\nedition = \"2024\"\n",
+                Some("3"),
+                false,
+            ),
+            (
+                "[package]\nname = \"root\"\nversion = \"0.1.0\"\nresolver = \"2\"\n[workspace]\nmembers = [\"py\"]\n",
+                Some("2"),
+                false,
+            ),
+            (
+                "[package]\nname = \"root\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\nresolver = \"2\"\nmembers = [\"py\"]\n",
+                Some("2"),
+                false,
+            ),
+        ];
+
+        for (toml_str, expected_resolver, expect_profile) in cases {
+            let mut doc = toml_str.parse::<DocumentMut>().unwrap();
+            strip_non_workspace_tables(&mut doc, manifest_path);
+            let parsed: toml::Value = toml::from_str(&doc.to_string()).unwrap();
+            assert!(parsed.get("package").is_none(), "package remained: {doc}");
+            assert!(
+                parsed.get("dependencies").is_none(),
+                "dependencies remained: {doc}"
+            );
+            assert_eq!(
+                parsed["workspace"]
+                    .get("resolver")
+                    .and_then(toml::Value::as_str),
+                expected_resolver,
+                "unexpected resolver for:\n{toml_str}"
+            );
+            assert_eq!(parsed.get("profile").is_some(), expect_profile);
+        }
+    }
 }

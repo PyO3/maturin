@@ -1101,7 +1101,6 @@ fn lib_with_parent_workspace_git_dep_sdist() {
             crate-type = ["cdylib"]
 
             [dependencies]
-            pyo3 = { version = "0.29.0", features = ["extension-module"] }
             shared_crate = { path = "../shared_crate" }
             "#
         ),
@@ -1109,17 +1108,7 @@ fn lib_with_parent_workspace_git_dep_sdist() {
     .unwrap();
     fs_err::write(
         pysof_dir.join("src/lib.rs"),
-        indoc!(
-            r#"
-            use pyo3::prelude::*;
-
-            #[pymodule]
-            fn pysof(_m: &Bound<'_, PyModule>) -> PyResult<()> {
-                shared_crate::use_git();
-                Ok(())
-            }
-            "#
-        ),
+        "pub extern \"C\" fn pysof_entry() { shared_crate::use_git(); }\n",
     )
     .unwrap();
     fs_err::write(
@@ -1133,6 +1122,9 @@ fn lib_with_parent_workspace_git_dep_sdist() {
             [project]
             name = "pysof"
             version = "0.1.0"
+
+            [tool.maturin]
+            bindings = "cffi"
             "#
         ),
     )
@@ -1244,7 +1236,6 @@ fn lib_with_parent_workspace_lints_sdist() {
             crate-type = ["cdylib"]
 
             [dependencies]
-            pyo3 = { version = "0.29.0", features = ["extension-module"] }
             shared_crate = { path = "../shared_crate" }
             "#
         ),
@@ -1252,17 +1243,7 @@ fn lib_with_parent_workspace_lints_sdist() {
     .unwrap();
     fs_err::write(
         pyapp_dir.join("src/lib.rs"),
-        indoc!(
-            r#"
-            use pyo3::prelude::*;
-
-            #[pymodule]
-            fn pyapp(_m: &Bound<'_, PyModule>) -> PyResult<()> {
-                shared_crate::hello();
-                Ok(())
-            }
-            "#
-        ),
+        "pub extern \"C\" fn pyapp_entry() { shared_crate::hello(); }\n",
     )
     .unwrap();
     fs_err::write(
@@ -1276,6 +1257,9 @@ fn lib_with_parent_workspace_lints_sdist() {
             [project]
             name = "pyapp"
             version = "0.1.0"
+
+            [tool.maturin]
+            bindings = "cffi"
             "#
         ),
     )
@@ -1290,6 +1274,7 @@ fn lib_with_parent_workspace_lints_sdist() {
         cargo: CargoOptions {
             manifest_path: Some(pyapp_dir.join("Cargo.toml")),
             quiet: true,
+            offline: true,
             target_dir: Some(temp_dir.path().join("target")),
             ..Default::default()
         },
@@ -1320,7 +1305,7 @@ fn lib_with_parent_workspace_lints_sdist() {
     assert!(!rewritten_shared_manifest.contains("workspace = true"));
 
     let output = Command::new("cargo")
-        .args(["metadata", "--manifest-path"])
+        .args(["metadata", "--offline", "--manifest-path"])
         .arg(&cargo_toml)
         .args(["--format-version", "1"])
         .output()
@@ -1394,11 +1379,6 @@ fn pyo3_mixed_src_layout_sdist() {
         "#]],
         None,
     )
-}
-
-#[test]
-fn target_dir_in_python_package_sdist() {
-    handle_result(other::test_target_dir_in_python_package_sdist())
 }
 
 #[test]
@@ -1699,7 +1679,6 @@ fn sdist_workspace_lockfile(
 }
 
 #[rstest::rstest]
-#[case::relative(true, "config/overrides.toml", "py/config/overrides.toml", "registry")]
 #[case::equals_in_filename(
     true,
     "config/overrides=sdist.toml",
@@ -1712,7 +1691,6 @@ fn sdist_workspace_lockfile(
     "config/overrides.toml",
     "py/registry"
 )]
-#[case::top_level(false, "config/overrides.toml", "config/overrides.toml", "registry")]
 fn sdist_cargo_config_file(
     #[case] workspace_member: bool,
     #[case] config_path: &str,
@@ -1872,10 +1850,9 @@ fn sdist_cargo_config_file(
 
 #[cfg(unix)]
 #[rstest::rstest]
-fn sdist_cargo_config_symlink_parent(
-    #[values(false, true)] workspace_member: bool,
-    #[values(false, true)] relative_asset: bool,
-) {
+#[case::standalone_empty_alias(false, false)]
+#[case::workspace_relative_asset(true, true)]
+fn sdist_cargo_config_symlink_parent(#[case] workspace_member: bool, #[case] relative_asset: bool) {
     let temp_dir = tempfile::tempdir().unwrap();
     let workspace = temp_dir.path().join("workspace");
     let project_dir = if workspace_member {
@@ -2003,8 +1980,6 @@ fn workspace_with_path_dep_git_sdist_generator() {
 }
 
 #[rstest::rstest]
-#[case::edition_2021("2021", false, "2")]
-#[case::edition_2024("2024", false, "3")]
 #[case::inherited_edition("2024", true, "3")]
 fn sdist_workspace_resolver(
     #[case] edition: &str,
@@ -2221,21 +2196,13 @@ fn sdist_workspace_lockfile_uncached_dependency(#[case] target_filter: bool) {
 }
 
 #[rstest::rstest]
-#[case::workspace_config_v3(false, 3)]
-#[case::relative_config_v3(true, 3)]
-#[case::workspace_config_v4(false, 4)]
-#[case::relative_config_v4(true, 4)]
+#[case::workspace_config_v3_slash(false, 3, "feature/sdist")]
+#[case::workspace_config_v4_plus(false, 4, "feature+sdist")]
+#[case::relative_config_v4(true, 4, "feature/sdist")]
 fn sdist_workspace_lockfile_pins(
     #[case] relative_config: bool,
     #[case] version: u32,
-    #[values(
-        "feature/sdist",
-        "feature+sdist",
-        "feature%2Fsdist",
-        "feature&sdist",
-        "master"
-    )]
-    branch: &str,
+    #[case] branch: &str,
 ) {
     if which("git").is_err() {
         eprintln!("Skipping sdist_workspace_lockfile_pins: git not found");

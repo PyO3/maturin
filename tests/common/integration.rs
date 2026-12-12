@@ -1,16 +1,15 @@
 use crate::common::{
-    PreparedEnv, TestEnvKind, TestPackageCopy, case_target_dir, case_wheel_dir, check_installed,
-    cleanup_case, create_named_virtualenv, prepare_case_package, prepare_test_env,
-    shared_target_dir, test_python_path,
+    BuildTargetDir, PreparedEnv, TestEnvKind, TestPackageCopy, VenvPipMode, case_target_dir,
+    case_wheel_dir, check_installed, cleanup_case, default_test_python,
+    ensure_cffi_provider_python, package_is_cffi, prepare_case_package, prepare_test_env,
+    test_python_path,
 };
 use anyhow::{Context, Result, bail};
 #[cfg(feature = "zig")]
 use cargo_zigbuild::Zig;
 use clap::Parser;
 use fs_err::File;
-use fs4::fs_err3::FileExt;
 use maturin::{BuildOptions, BuildOrchestrator, BuiltArtifactTag, Target};
-use normpath::PathExt;
 use std::collections::HashSet;
 use std::env;
 use std::path::{Path, PathBuf};
@@ -134,7 +133,6 @@ fn install_and_check_wheel(
         "-m",
         "pip",
         "--disable-pip-version-check",
-        "--no-cache-dir",
         "install",
         "--force-reinstall",
     ];
@@ -175,13 +173,10 @@ pub fn test_integration(case: &IntegrationCase<'_>) -> Result<()> {
 
     // The first argument is ignored by clap
     let shed = case_wheel_dir(case.id);
-    // pgo and zig change compile flags and an explicit target changes the toolchain, so those
-    // cases keep an isolated target dir instead of the shared per-family one.
-    let isolated_target_dir = case.pgo || case.zig || case.target.is_some();
-    let target_dir = if isolated_target_dir {
-        case_target_dir(case.id)
+    let target_dir = if case.pgo || case.zig || case.target.is_some() {
+        BuildTargetDir::isolated(case.id)
     } else {
-        shared_target_dir(case.package)
+        BuildTargetDir::shared(case.package)
     };
     let python_interp = test_python_path();
     let mut cli: Vec<std::ffi::OsString> = vec![
@@ -190,7 +185,7 @@ pub fn test_integration(case: &IntegrationCase<'_>) -> Result<()> {
         "--manifest-path".into(),
         package_string.into(),
         "--target-dir".into(),
-        target_dir.into_os_string(),
+        target_dir.path().as_os_str().to_owned(),
         "--out".into(),
         shed.clone().into_os_string(),
     ];
@@ -219,80 +214,26 @@ pub fn test_integration(case: &IntegrationCase<'_>) -> Result<()> {
         false
     };
 
-    // One scope up to extend the lifetime
-    let venvs_dir = Path::new("test-crates")
-        .normalize()?
-        .into_path_buf()
-        .join("venvs");
-    fs_err::create_dir_all(&venvs_dir)?;
-    let cffi_provider = "cffi-provider";
-    let cffi_venv = venvs_dir.join(cffi_provider);
-
-    // on PyPy, we should use the bundled cffi
-    let build_python = if let Some(interp) = python_interp
+    let default_python = default_test_python();
+    let is_cffi = case.bindings == Some("cffi") || package_is_cffi(package);
+    let is_pypy = python_interp
         .as_ref()
-        .filter(|interp| interp.contains("pypy"))
-    {
-        cli.push("--interpreter".into());
-        cli.push(interp.into());
-        Some(PathBuf::from(interp))
-    } else {
-        // Install cffi in a separate environment
-
-        // All tests try to use this venv at the same time, so we need to make sure only one
-        // modifies it at a time and that during that time, no other test reads it.
-        let file = File::create(venvs_dir.join("cffi-provider.lock"))?;
-        file.lock_exclusive()?;
-
-        let target_triple = Target::from_target_triple(None)?;
-        let mut python = target_triple.get_venv_python(&cffi_venv);
-
-        // possible arch mismatch between the python interpreter and the cffi venv if e.g.
-        // testing in containers that on the host, clean up conservatively if so
-        if python.exists() {
-            let output = Command::new(&python)
-                .args(["-c", "import cffi"])
-                .output()
-                .with_context(|| format!("cffi import check failed with {python:?}"))?;
-            if !output.status.success() {
-                fs_err::remove_dir_all(&cffi_venv)?;
-            }
-        }
-
-        // ... and then create if needed
-        if !cffi_venv.is_dir() {
-            create_named_virtualenv(cffi_provider, python_interp.clone().map(PathBuf::from))?;
-            // re-resolve python because on windows `get_venv_python` depends on what's
-            // actually installed
-            python = target_triple.get_venv_python(&cffi_venv);
-            assert!(python.is_file(), "cffi venv not created correctly");
-            let pip_install_cffi = [
-                "-m",
-                "pip",
-                "--disable-pip-version-check",
-                "--no-cache-dir",
-                "install",
-                "cffi",
-            ];
-            let output = Command::new(&python)
-                .args(pip_install_cffi)
-                .output()
-                .with_context(|| format!("pip install cffi failed with {python:?}"))?;
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                bail!(
-                    "Installing cffi into {} failed.\nstdout: {}\nstderr: {}",
-                    cffi_venv.display(),
-                    stdout,
-                    stderr
-                );
-            }
-        };
-        file.unlock()?;
+        .is_some_and(|interp| interp.contains("pypy"));
+    let build_python = if is_cffi && !is_pypy {
+        let python = ensure_cffi_provider_python()?;
         cli.push("--interpreter".into());
         cli.push(python.as_os_str().to_owned());
-        Some(python)
+        python
+    } else if let Some(ref interp) = python_interp {
+        cli.push("--interpreter".into());
+        cli.push(interp.into());
+        PathBuf::from(interp)
+    } else {
+        if case.pgo {
+            cli.push("--interpreter".into());
+            cli.push(default_python.as_os_str().to_owned());
+        }
+        default_python
     };
 
     if case.generate_stubs {
@@ -313,7 +254,13 @@ pub fn test_integration(case: &IntegrationCase<'_>) -> Result<()> {
             let PreparedEnv {
                 env_dir: venv_dir,
                 python,
-            } = prepare_test_env(&venv_name, TestEnvKind::Venv, &[], build_python.clone())?;
+            } = prepare_test_env(
+                &venv_name,
+                TestEnvKind::Venv,
+                VenvPipMode::Seeded,
+                &[],
+                Some(build_python.clone()),
+            )?;
 
             install_and_check_wheel(package, &filename, &venv_dir, &python)?;
         }
@@ -328,19 +275,14 @@ pub fn test_integration(case: &IntegrationCase<'_>) -> Result<()> {
         .editable(false)
         .pgo(case.pgo)
         .build()?;
-    let fixture_lock = if isolated_target_dir {
-        None
-    } else {
-        Some(crate::common::lock_fixture(case.package)?)
-    };
+    let fixture_lock = target_dir.lock()?;
     let wheels = BuildOrchestrator::new(&build_context).build_wheels()?;
     drop(fixture_lock);
 
-    // For abi3 on unix, we didn't use a python interpreter, but we need one here
     let interpreter = if build_context.python.interpreter.is_empty() {
-        let error_message = "python3 should be a python interpreter";
+        let error_message = "default python should be a python interpreter";
         let venv_interpreter = maturin::PythonInterpreter::check_executable(
-            python_interp.as_deref().unwrap_or("python3"),
+            &build_python,
             &build_context.project.target,
             build_context.project.bridge(),
         )
@@ -372,6 +314,7 @@ pub fn test_integration(case: &IntegrationCase<'_>) -> Result<()> {
         } = prepare_test_env(
             &venv_name,
             TestEnvKind::Venv,
+            VenvPipMode::Seeded,
             &[],
             python_interpreter.executable().map(Path::to_path_buf),
         )?;

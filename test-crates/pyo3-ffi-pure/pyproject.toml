@@ -14,3 +14,6 @@ maintainers = [
 ]
 license = { file = "LICENSE" }
 dynamic = ["version"]
+
+[tool.maturin]
+editable-profile = "dev"

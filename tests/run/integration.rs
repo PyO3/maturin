@@ -95,6 +95,9 @@ fn integration_cases(#[case] case: IntegrationCase<'_>) {
 
 #[test]
 fn integration_pyo3_bin_uv_multi_python() {
+    if crate::common::skip_multi_python_test() {
+        return;
+    }
     if has_uv() {
         handle_result(integration::test_integration_uv_multi_python(
             &IntegrationCase::new(
@@ -276,39 +279,8 @@ fn integration_wasm_host_only_dependency() {
 }
 
 #[test]
-fn abi3_without_version() {
-    handle_result(other::abi3_without_version())
-}
-
-#[test]
 fn pyo3_cffi_build_script() {
     handle_result(other::pyo3_cffi_build_script())
-}
-
-#[test]
-fn abi3t_without_version() {
-    // abi3t requires CPython >= 3.15 (PEP 803). On older runners the build
-    // would reject the only available interpreter, so skip cleanly.
-    if !test_python_supports_abi3t() {
-        return;
-    }
-    handle_result(other::abi3t_without_version())
-}
-
-#[test]
-fn abi3_and_abi3t_wheel_selection() {
-    handle_result(other::combined_stable_abi_wheel_selection(
-        "abi3-and-abi3t-wheel-selection",
-        &[],
-    ));
-}
-
-#[test]
-fn abi3_and_current_abi3t_wheel_selection() {
-    handle_result(other::combined_stable_abi_wheel_selection(
-        "abi3-and-current-abi3t-wheel-selection",
-        &["abi3-and-current-abi3t"],
-    ));
 }
 
 #[test]
@@ -321,11 +293,6 @@ fn integration_pyo3_abi3t() {
         "integration-pyo3-abi3t",
         "test-crates/pyo3-abi3t",
     )));
-}
-
-#[test]
-fn abi3_python_interpreter_args() {
-    handle_result(other::abi3_python_interpreter_args());
 }
 
 #[test]

@@ -4,7 +4,7 @@ use std::process::Command;
 
 #[test]
 fn pep517_default_profile() {
-    let case = Pep517Case::new("pep517-pyo3-pure", "test-crates/pyo3-pure");
+    let case = Pep517Case::new("pep517-pyo3-ffi-pure", "test-crates/pyo3-ffi-pure");
     handle_result(test_pep517(&case));
 
     assert!(target_has_profile(case.id, "release"));
@@ -13,7 +13,8 @@ fn pep517_default_profile() {
 
 #[test]
 fn pep517_editable_profile() {
-    let case = Pep517Case::new("pep517-pyo3-pure-editable", "test-crates/pyo3-pure").editable();
+    let case =
+        Pep517Case::new("pep517-pyo3-ffi-pure-editable", "test-crates/pyo3-ffi-pure").editable();
     handle_result(test_pep517(&case));
 
     assert!(!target_has_profile(case.id, "release"));
@@ -31,7 +32,7 @@ fn pep517_tracing_does_not_leak_to_stdout() {
         // Any subcommand that triggers setup_logging will do; `--help` is
         // handled by clap before logging is initialised, so use `list-python`
         // which is cheap and deterministic.
-        .args(["list-python"])
+        .args(["list-python", "--target", "x86_64-unknown-linux-gnu"])
         .env("RUST_LOG", "info")
         .output()
         .expect("failed to run maturin");

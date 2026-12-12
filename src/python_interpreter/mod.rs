@@ -163,6 +163,9 @@ pub struct InterpreterProbe {
     /// `None` on macOS, where the platform tag is derived from the deployment
     /// target instead.
     pub platform: Option<String>,
+    /// Whether this is a prerelease (alpha/beta/rc) interpreter, from
+    /// `sys.version_info.releaselevel`.
+    pub is_prerelease: bool,
 }
 
 /// A Python interpreter that maturin builds for.
@@ -232,6 +235,13 @@ impl PythonInterpreter {
     /// The interpreter's executable, if maturin can run it.
     pub fn executable(&self) -> Option<&Path> {
         self.probe.as_ref().map(|probe| probe.executable.as_path())
+    }
+
+    /// Whether this is a prerelease (alpha/beta/rc) interpreter.
+    ///
+    /// Returns `false` for non-probed interpreters (sysconfig / placeholders).
+    pub fn is_prerelease(&self) -> bool {
+        self.probe.as_ref().is_some_and(|probe| probe.is_prerelease)
     }
 
     /// Does this interpreter have PEP 384 stable api aka. abi3 support?
@@ -710,6 +720,7 @@ mod tests {
         InterpreterProbe {
             executable: PathBuf::from(executable),
             platform: platform.map(str::to_string),
+            is_prerelease: false,
         }
     }
 

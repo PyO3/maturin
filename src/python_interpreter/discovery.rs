@@ -29,6 +29,10 @@ use tracing::{debug, instrument};
 /// version and abi as json through stdout
 const GET_INTERPRETER_METADATA: &str = include_str!("get_interpreter_metadata.py");
 
+fn default_releaselevel() -> String {
+    "final".to_string()
+}
+
 /// The output format of [GET_INTERPRETER_METADATA]
 #[derive(Deserialize)]
 pub(super) struct InterpreterMetadataMessage {
@@ -36,6 +40,8 @@ pub(super) struct InterpreterMetadataMessage {
     pub executable: Option<String>,
     pub major: usize,
     pub minor: usize,
+    #[serde(default = "default_releaselevel")]
+    pub releaselevel: String,
     pub abiflags: Option<String>,
     pub interpreter: String,
     pub ext_suffix: Option<String>,
@@ -748,6 +754,7 @@ fn from_metadata_message(
         probe: Some(InterpreterProbe {
             executable,
             platform,
+            is_prerelease: message.releaselevel != "final",
         }),
     }))
 }
@@ -1129,6 +1136,7 @@ mod tests {
         let message = |major, minor, platform: &str| InterpreterMetadataMessage {
             major,
             minor,
+            releaselevel: "final".to_string(),
             interpreter: "cpython".to_string(),
             implementation_name: "CPython".to_string(),
             abiflags: None,
@@ -1196,6 +1204,7 @@ mod tests {
                     probe: Some(InterpreterProbe {
                         executable: PathBuf::from("python3.10"),
                         platform: Some(platform.replace("-", "_")),
+                        is_prerelease: false,
                     }),
                 }
             );
@@ -1243,6 +1252,7 @@ mod tests {
                 probe: Some(InterpreterProbe {
                     executable: PathBuf::from("python3.10"),
                     platform: Some("unknown_platform".to_string()),
+                    is_prerelease: false,
                 }),
             }
         );
@@ -1264,6 +1274,7 @@ mod tests {
         let message_314 = InterpreterMetadataMessage {
             major: 3,
             minor: 14,
+            releaselevel: "final".to_string(),
             interpreter: "cpython".to_string(),
             implementation_name: "CPython".to_string(),
             abiflags: Some("".to_string()),
@@ -1289,6 +1300,7 @@ mod tests {
         let message_314t = InterpreterMetadataMessage {
             major: 3,
             minor: 14,
+            releaselevel: "final".to_string(),
             interpreter: "cpython".to_string(),
             implementation_name: "CPython".to_string(),
             abiflags: Some("t".to_string()),
@@ -1324,6 +1336,7 @@ mod tests {
             let message = InterpreterMetadataMessage {
                 major: 3,
                 minor: 13,
+                releaselevel: "final".to_string(),
                 interpreter: "cpython".to_string(),
                 implementation_name: "cpython".to_string(),
                 abiflags: None,
@@ -1350,6 +1363,7 @@ mod tests {
         InterpreterMetadataMessage {
             major: 3,
             minor: 15,
+            releaselevel: "final".to_string(),
             interpreter: "cpython".to_string(),
             implementation_name: "cpython".to_string(),
             abiflags: Some(String::new()),
@@ -1499,6 +1513,7 @@ mod tests {
             let message = InterpreterMetadataMessage {
                 major: 3,
                 minor,
+                releaselevel: "final".to_string(),
                 interpreter: "cpython".to_string(),
                 implementation_name: "cpython".to_string(),
                 abiflags: flags.map(str::to_string),
@@ -1519,6 +1534,47 @@ mod tests {
                     .unwrap();
             assert_eq!(interpreter.abiflags, expected);
         }
+    }
+
+    #[test]
+    fn test_interpreter_releaselevel_marks_prerelease() {
+        let target = Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
+        let bridge = BridgeModel::PyO3(PyO3 {
+            crate_name: PyO3Crate::PyO3,
+            version: semver::Version::new(0, 26, 0),
+            stable_abi: None,
+            metadata: None,
+        });
+        let message = |releaselevel: &str| InterpreterMetadataMessage {
+            major: 3,
+            minor: 14,
+            releaselevel: releaselevel.to_string(),
+            interpreter: "cpython".to_string(),
+            implementation_name: "CPython".to_string(),
+            abiflags: Some("".to_string()),
+            ext_suffix: Some(".cpython-314-x86_64-linux-gnu.so".to_string()),
+            platform: "linux-x86_64".to_string(),
+            executable: None,
+            soabi: None,
+            soabi_platform: None,
+            libdir: None,
+            gil_disabled: false,
+            debug: false,
+            system: "linux".to_string(),
+            pointer_width: None,
+        };
+
+        for level in ["alpha", "beta", "candidate"] {
+            let interp = from_metadata_message("python3.14", &target, &bridge, message(level))
+                .unwrap()
+                .unwrap();
+            assert!(interp.is_prerelease(), "{level} should be a prerelease");
+        }
+
+        let interp = from_metadata_message("python3.14", &target, &bridge, message("final"))
+            .unwrap()
+            .unwrap();
+        assert!(!interp.is_prerelease(), "final should not be a prerelease");
     }
 
     #[test]
@@ -1637,6 +1693,7 @@ mod tests {
             executable: Some("C:\\Python\\python.exe".to_string()),
             major: 3,
             minor: 12,
+            releaselevel: "final".to_string(),
             abiflags: Some(String::new()),
             interpreter: "cpython".to_string(),
             ext_suffix: Some(".cp312-win_amd64.pyd".to_string()),
@@ -1690,6 +1747,7 @@ mod tests {
             executable: Some("/usr/bin/python3".to_string()),
             major: 3,
             minor: 12,
+            releaselevel: "final".to_string(),
             abiflags: Some(String::new()),
             interpreter: "cpython".to_string(),
             ext_suffix: Some(".cpython-312-darwin.so".to_string()),
@@ -1717,6 +1775,7 @@ mod tests {
                 executable: Some("/usr/bin/python".to_string()),
                 major,
                 minor,
+                releaselevel: "final".to_string(),
                 abiflags: Some(String::new()),
                 interpreter: "cpython".to_string(),
                 ext_suffix: Some(".so".to_string()),
@@ -1927,6 +1986,7 @@ with-space               C:\\Program Files\\Conda Envs\\py312
         let cpython_msg = InterpreterMetadataMessage {
             major: 3,
             minor: 14,
+            releaselevel: "final".to_string(),
             interpreter: "cpython".to_string(),
             implementation_name: "cpython".to_string(),
             abiflags: Some(String::new()),
@@ -1965,6 +2025,7 @@ with-space               C:\\Program Files\\Conda Envs\\py312
         let android_msg = InterpreterMetadataMessage {
             major: 3,
             minor: 13,
+            releaselevel: "final".to_string(),
             interpreter: "cpython".to_string(),
             implementation_name: "cpython".to_string(),
             abiflags: Some(String::new()),
@@ -2006,6 +2067,7 @@ with-space               C:\\Program Files\\Conda Envs\\py312
         let graalpy_msg = InterpreterMetadataMessage {
             major: 3,
             minor: 11,
+            releaselevel: "final".to_string(),
             interpreter: "graalvm".to_string(),
             implementation_name: "graalpy".to_string(),
             abiflags: Some(String::new()),
@@ -2041,6 +2103,7 @@ with-space               C:\\Program Files\\Conda Envs\\py312
         let cffi_msg = InterpreterMetadataMessage {
             major: 3,
             minor: 12,
+            releaselevel: "final".to_string(),
             interpreter: "cpython".to_string(),
             implementation_name: "cpython".to_string(),
             abiflags: Some(String::new()),

@@ -412,6 +412,7 @@ pub fn develop(develop_options: DevelopOptions, venv_dir: &Path) -> Result<()> {
         python: PythonOptions {
             interpreter: vec![python.clone()],
             find_interpreter: false,
+            allow_prereleases: false,
             bindings,
         },
         platform: PlatformOptions {
@@ -760,6 +761,7 @@ Files:\r
         runnable.probe = Some(InterpreterProbe {
             executable: PathBuf::from("/custom/venv/bin/python3"),
             platform: None,
+            is_prerelease: false,
         });
         let resolved_direct = resolve_install_interpreter_executable_with(
             &[runnable],
@@ -787,6 +789,7 @@ Files:\r
                 interp.probe = Some(InterpreterProbe {
                     executable: PathBuf::from("/probed/venv/bin/python"),
                     platform: None,
+                    is_prerelease: false,
                 });
                 Ok(Some(interp))
             },

@@ -205,6 +205,7 @@ pub struct InterpreterResolver<'a> {
     requires_python: Option<&'a VersionSpecifiers>,
     user_interpreters: &'a [PathBuf],
     find_interpreter: bool,
+    allow_prereleases: bool,
     has_import_lib_support: bool,
 }
 
@@ -224,8 +225,16 @@ impl<'a> InterpreterResolver<'a> {
             requires_python,
             user_interpreters,
             find_interpreter,
+            allow_prereleases: false,
             has_import_lib_support,
         }
+    }
+
+    /// Whether `--find-interpreter` should include prerelease (alpha/beta/rc)
+    /// interpreters instead of skipping them.
+    pub fn allow_prereleases(mut self, allow_prereleases: bool) -> Self {
+        self.allow_prereleases = allow_prereleases;
+        self
     }
 
     /// Main entry point: resolve interpreters while upgrading the bridge's
@@ -465,8 +474,11 @@ impl<'a> InterpreterResolver<'a> {
     fn discover_native(&self, fixed_abi3: Option<(u8, u8)>) -> Result<DiscoveryResult> {
         // --- Step 1+2: Find real interpreters with per-interpreter sysconfig fallback ---
         let found = if self.find_interpreter {
-            super::discovery::find_all(self.target, self.bridge, self.requires_python)
-                .context("Finding python interpreters failed")?
+            let found = super::discovery::find_all(self.target, self.bridge, self.requires_python)
+                .context("Finding python interpreters failed")?;
+            // Skip prereleases (alpha/beta/rc) unless opted in, so `--find-interpreter`
+            // doesn't silently build wheels for preview Python (e.g. published to PyPI).
+            filter_prereleases(found, self.allow_prereleases)
         } else {
             self.find_specified_interpreters()?
         };
@@ -1086,6 +1098,29 @@ impl<'a> InterpreterResolver<'a> {
     }
 }
 
+/// Filter out prerelease (alpha/beta/rc) interpreters unless `allow_prereleases`
+/// is set, printing a warning for each skipped interpreter.
+fn filter_prereleases(
+    found: Vec<PythonInterpreter>,
+    allow_prereleases: bool,
+) -> Vec<PythonInterpreter> {
+    if allow_prereleases {
+        return found;
+    }
+    found
+        .into_iter()
+        .filter(|interp| {
+            if interp.is_prerelease() {
+                eprintln!(
+                    "⚠️  Skipping prerelease interpreter {interp}; \
+                     pass `--allow-prereleases` to build for it"
+                );
+            }
+            !interp.is_prerelease()
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1312,6 +1347,7 @@ mod tests {
                 probe: Some(super::super::InterpreterProbe {
                     executable: PathBuf::from(executable),
                     platform: Some("macosx_14_0_arm64".to_string()),
+                    is_prerelease: false,
                 }),
             },
             source: CandidateSource::Executable,
@@ -1902,5 +1938,37 @@ mod tests {
         let mut unknown = pypy_data;
         unknown.insert("SOABI".to_string(), "jython-310".to_string());
         assert!(resolver.interpreter_from_sysconfigdata(&unknown).is_err());
+    }
+
+    #[test]
+    fn filter_prereleases_skips_by_default_and_keeps_when_allowed() {
+        let mut stable = probed_candidate(
+            InterpreterKind::CPython,
+            3,
+            13,
+            "",
+            ".cpython-313-darwin.so",
+            "/usr/bin/python3.13",
+        )
+        .into_interpreter();
+        stable.probe.as_mut().unwrap().is_prerelease = false;
+
+        let mut prerelease = probed_candidate(
+            InterpreterKind::CPython,
+            3,
+            15,
+            "",
+            ".cpython-315-darwin.so",
+            "/usr/bin/python3.15",
+        )
+        .into_interpreter();
+        prerelease.probe.as_mut().unwrap().is_prerelease = true;
+
+        let skipped = filter_prereleases(vec![stable.clone(), prerelease.clone()], false);
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].minor, 13);
+
+        let kept = filter_prereleases(vec![stable, prerelease], true);
+        assert_eq!(kept.len(), 2);
     }
 }

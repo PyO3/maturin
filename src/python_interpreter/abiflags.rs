@@ -214,6 +214,7 @@ mod tests {
             executable: None,
             major,
             minor,
+            releaselevel: "final".to_string(),
             abiflags: abiflags.map(ToString::to_string),
             interpreter: "cpython".to_string(),
             ext_suffix: None,

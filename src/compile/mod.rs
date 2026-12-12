@@ -764,6 +764,7 @@ mod tests {
         interp.probe = runnable.then(|| crate::python_interpreter::InterpreterProbe {
             executable: PathBuf::from("python3"),
             platform: None,
+            is_prerelease: false,
         });
         interp
     }

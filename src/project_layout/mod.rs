@@ -262,13 +262,11 @@ impl ProjectLayout {
     /// `pyproject.toml` resolution stays valid; stale `.pyi` files inside a
     /// listed stub directory are still cleaned).
     pub fn write_stubs(&self, output: &Path, stubs: HashMap<PathBuf, String>) -> Result<()> {
-        let protected: Vec<&Path> = self
+        let protected = self
             .python
-            .iter()
-            .flat_map(|py| py.configured_packages())
-            .map(PathBuf::as_path)
-            .collect();
-        self.stub_layout().write_to_dir(output, &protected, stubs)
+            .as_ref()
+            .map_or(&[][..], PythonLayout::configured_packages);
+        self.stub_layout().write_to_dir(output, protected, stubs)
     }
 
     pub(crate) fn resolve_from_pyproject(

@@ -1,7 +1,8 @@
 use super::ExtensionPlacement;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use fs_err as fs;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 /// Collect `.pyi` and `py.typed` files under `dir` in deterministic order,
@@ -109,19 +110,27 @@ impl StubLayout {
 
     /// Write introspected stub files to `output` on disk, cleaning only stale
     /// `.pyi` files and pruning directories emptied by their removal while
-    /// preserving unrelated files, symlinks, and exact paths in
-    /// `protected_paths`.
+    /// preserving unrelated files, symlinks, hard-linked targets, and exact
+    /// paths in `protected_paths`.
     ///
-    /// Protection is exact-path only: it keeps entries listed in
-    /// `python-packages` existing on disk so subsequent `pyproject.toml`
-    /// resolution stays valid (stale `.pyi` files inside a listed stub
-    /// directory are still cleaned, while the directory itself is not pruned).
-    /// Fails before mutating disk if a stale `.pyi` file is listed in
-    /// `protected_paths` or if any write target traverses a symlink.
+    /// Cleanup is conservative:
+    /// - `<ext>/` is only scanned for stale `.pyi` files when `<ext>/__init__.pyi`
+    ///   already exists as a regular file (indicating previous generated stub
+    ///   output), so unrelated handwritten `.pyi` files are preserved on
+    ///   first-time generation.
+    /// - Protection is exact-path only: it keeps entries listed in
+    ///   `python-packages` existing on disk so subsequent `pyproject.toml`
+    ///   resolution stays valid (stale `.pyi` files inside a listed stub
+    ///   directory are still cleaned, while the directory itself is not pruned).
+    /// - Preflight checks fail before mutating disk if a stale `.pyi` file is
+    ///   listed in `protected_paths` or if any write target traverses a symlink.
+    /// - Replacement stubs are written atomically (temp file + rename) before
+    ///   removing stale files, so a write failure preserves previous working
+    ///   stubs and hard-linked files outside `output` are never overwritten.
     pub(crate) fn write_to_dir(
         &self,
         output: &Path,
-        protected_paths: &[&Path],
+        protected_paths: &[PathBuf],
         stubs: HashMap<PathBuf, String>,
     ) -> Result<()> {
         let laid_out = self.layout_generated_files(stubs);
@@ -129,9 +138,10 @@ impl StubLayout {
 
         // Refuse to write through a symlinked target file, `<ext>/`, or any
         // directory inside it. Ancestors above `<ext>/` may be symlinks.
-        let mut targets: Vec<PathBuf> = laid_out.keys().map(|rel| output.join(rel)).collect();
-        targets.sort();
-        for target in &targets {
+        let mut ordered_writes: Vec<(&PathBuf, &String)> = laid_out.iter().collect();
+        ordered_writes.sort_by_key(|(a, _)| *a);
+        for (rel, _) in &ordered_writes {
+            let target = output.join(rel);
             let mut checked = target
                 .ancestors()
                 .take_while(|p| *p == target.as_path() || p.starts_with(&stub_dir));
@@ -145,37 +155,18 @@ impl StubLayout {
             }
         }
 
-        // Stale stubs: `<ext>.pyi` when no longer generated, plus any `.pyi`
-        // under a real `<ext>/` directory that this run does not rewrite.
-        let mut candidates: Vec<PathBuf> = self
-            .stale_file(&laid_out)
-            .map(|rel| output.join(rel))
-            .into_iter()
-            .collect();
-        if stub_dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-            for entry in walkdir::WalkDir::new(&stub_dir).follow_root_links(false) {
-                let path = entry?.into_path();
-                let rel = path
-                    .strip_prefix(output)
-                    .expect("WalkDir entry under stub_dir is prefixed by output");
-                if path.extension().and_then(|e| e.to_str()) == Some("pyi")
-                    && !laid_out.contains_key(rel)
-                {
-                    candidates.push(path);
-                }
-            }
-        }
+        let protected = canonicalize_protected_paths(protected_paths)?;
 
+        // Collect stale stubs in one pass before writing or deleting anything:
+        // `<ext>.pyi` when no longer generated, plus stale `.pyi` files under a
+        // real `<ext>/` that already contains a regular `__init__.pyi`.
         let mut stale_files = Vec::new();
         let mut skipped_symlinks = Vec::new();
-        for path in candidates {
-            let Ok(meta) = path.symlink_metadata() else {
-                continue;
-            };
-            if meta.is_symlink() {
+        let mut record_stale = |path: PathBuf, is_file: bool, is_symlink: bool| -> Result<()> {
+            if is_symlink {
                 skipped_symlinks.push(path);
-            } else if meta.is_file() {
-                if is_protected_path(&path, protected_paths) {
+            } else if is_file {
+                if is_protected_path(&path, &protected)? {
                     bail!(
                         "Cannot remove stale stub file `{}` because it is listed directly in `python-packages`, \
                          so deleting it would break subsequent builds. Remove the entry from `python-packages` \
@@ -185,6 +176,46 @@ impl StubLayout {
                 }
                 stale_files.push(path);
             }
+            Ok(())
+        };
+
+        if let Some(rel) = self.stale_file(&laid_out) {
+            let path = output.join(rel);
+            if let Ok(meta) = path.symlink_metadata() {
+                record_stale(path, meta.is_file(), meta.is_symlink())?;
+            }
+        }
+
+        let has_generated_stub_dir = stub_dir.symlink_metadata().is_ok_and(|m| m.is_dir())
+            && stub_dir
+                .join("__init__.pyi")
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file());
+        if has_generated_stub_dir {
+            for entry in walkdir::WalkDir::new(&stub_dir).follow_root_links(false) {
+                let entry = entry?;
+                let file_type = entry.file_type();
+                if (!file_type.is_file() && !file_type.is_symlink())
+                    || entry.path().extension().and_then(|e| e.to_str()) != Some("pyi")
+                {
+                    continue;
+                }
+                let path = entry.into_path();
+                let rel = path
+                    .strip_prefix(output)
+                    .expect("WalkDir entry under stub_dir is prefixed by output");
+                if !laid_out.contains_key(rel) {
+                    record_stale(path, file_type.is_file(), file_type.is_symlink())?;
+                }
+            }
+        }
+
+        // Write replacement stubs atomically before removing stale files so a
+        // write error preserves previous working stubs and hard-linked files
+        // outside `output` are never modified in place.
+        for (rel_path, content) in ordered_writes {
+            let path = output.join(rel_path);
+            write_file_atomically(&path, content)?;
         }
 
         for path in &skipped_symlinks {
@@ -196,23 +227,80 @@ impl StubLayout {
         for path in &stale_files {
             fs::remove_file(path)?;
         }
-        prune_empty_dirs(&stale_files, &stub_dir, protected_paths)?;
-
-        for (rel_path, content) in laid_out {
-            let path = output.join(rel_path);
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(path, content)?;
-        }
+        prune_empty_dirs(&stale_files, &stub_dir, &protected)?;
         Ok(())
     }
 }
 
-fn is_protected_path(path: &Path, protected_paths: &[&Path]) -> bool {
-    protected_paths
-        .iter()
-        .any(|protected| same_file::is_same_file(path, protected).unwrap_or(false))
+/// Write `content` to a temporary file in `path`'s parent directory and
+/// atomically rename it into place so existing hard links are unlinked rather
+/// than overwritten in place.
+fn write_file_atomically(path: &Path, content: &str) -> Result<()> {
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    fs::create_dir_all(parent)?;
+
+    // Request `0o666` on Unix so `open(2)` applies the process umask (matching
+    // `fs::write`, typically yielding `0o644`) instead of `NamedTempFile`'s `0o600`.
+    let mut temp_builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        temp_builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let mut temp_file = temp_builder.tempfile_in(parent).with_context(|| {
+        format!(
+            "Failed to create temporary stub file in `{}`",
+            parent.display()
+        )
+    })?;
+    temp_file.write_all(content.as_bytes())?;
+    temp_file
+        .persist(path)
+        .map_err(|err| err.error)
+        .with_context(|| format!("Failed to write stub file `{}`", path.display()))?;
+    Ok(())
+}
+
+/// Resolve existing `python-packages` entries to canonical paths once.
+///
+/// Uses `canonicalize` rather than opening files for reading so unreadable
+/// (e.g. `0000`) configured files are still protected, and propagates any
+/// non-`NotFound` I/O error instead of silently disabling protection.
+fn canonicalize_protected_paths(protected_paths: &[PathBuf]) -> Result<HashSet<PathBuf>> {
+    let mut canonical = HashSet::with_capacity(protected_paths.len());
+    for path in protected_paths {
+        match fs::canonicalize(path) {
+            Ok(resolved) => {
+                canonical.insert(resolved);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "Failed to resolve protected `python-packages` path `{}`",
+                        path.display()
+                    )
+                });
+            }
+        }
+    }
+    Ok(canonical)
+}
+
+fn is_protected_path(path: &Path, protected_paths: &HashSet<PathBuf>) -> Result<bool> {
+    if protected_paths.is_empty() {
+        return Ok(false);
+    }
+    let canonical = fs::canonicalize(path).with_context(|| {
+        format!(
+            "Failed to resolve path `{}` while checking `python-packages` protection",
+            path.display()
+        )
+    })?;
+    Ok(protected_paths.contains(&canonical))
 }
 
 /// Remove directories under `stop_at` (inclusive) left empty by deleting
@@ -221,13 +309,13 @@ fn is_protected_path(path: &Path, protected_paths: &[&Path]) -> bool {
 fn prune_empty_dirs(
     removed_files: &[PathBuf],
     stop_at: &Path,
-    protected_paths: &[&Path],
+    protected_paths: &HashSet<PathBuf>,
 ) -> Result<()> {
     for file in removed_files {
         for dir in file.ancestors().skip(1) {
             if !dir.starts_with(stop_at)
                 || !dir.symlink_metadata().is_ok_and(|m| m.is_dir())
-                || is_protected_path(dir, protected_paths)
+                || is_protected_path(dir, protected_paths)?
                 || fs::read_dir(dir)?.next().is_some()
             {
                 break;

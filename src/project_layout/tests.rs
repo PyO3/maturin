@@ -1087,11 +1087,13 @@ fn write_stubs_preserves_unrelated_files_inside_extension_dir() {
     fs::create_dir_all(ext_dir.join("empty_user_dir")).unwrap();
     fs::write(out.join("my_pkg/__init__.py"), "").unwrap();
     fs::write(ext_dir.join("helper.py"), "HELPER = 1\n").unwrap();
+    fs::write(ext_dir.join("helper.pyi"), "HELPER: int\n").unwrap();
     fs::write(ext_dir.join("handwritten.rs"), "// keep\n").unwrap();
 
     let in_pkg = ProjectLayout::resolve_from_pyproject(out, "my_pkg._native", None).unwrap();
 
-    // 1. First-time single-file stub generation must not touch unrelated files or dirs.
+    // 1. First-time single-file stub generation must not touch unrelated files,
+    //    handwritten `.pyi` stubs (when no generated `__init__.pyi` exists), or dirs.
     in_pkg.write_stubs(out, single_stub("x: int\n")).unwrap();
     assert_eq!(
         fs::read_to_string(out.join("my_pkg/_native.pyi")).unwrap(),
@@ -1102,16 +1104,23 @@ fn write_stubs_preserves_unrelated_files_inside_extension_dir() {
         "HELPER = 1\n"
     );
     assert_eq!(
+        fs::read_to_string(ext_dir.join("helper.pyi")).unwrap(),
+        "HELPER: int\n"
+    );
+    assert_eq!(
         fs::read_to_string(ext_dir.join("handwritten.rs")).unwrap(),
         "// keep\n"
     );
     assert!(ext_dir.join("empty_user_dir").is_dir());
 
-    // 2. Stale `.pyi` files and directories emptied by their removal are pruned
-    //    without touching unrelated files or unrelated empty dirs.
+    // 2. When `<pkg>/<ext>/__init__.pyi` exists (indicating previous generated
+    //    multi-file stubs), stale `.pyi` files and directories emptied by their
+    //    removal are pruned without touching unrelated files or empty user dirs.
+    fs::write(ext_dir.join("__init__.pyi"), "# previous generated\n").unwrap();
     fs::write(ext_dir.join("old.pyi"), "# stale\n").unwrap();
     fs::write(ext_dir.join("sub/stale.pyi"), "# stale\n").unwrap();
     in_pkg.write_stubs(out, single_stub("y: int\n")).unwrap();
+    assert!(!ext_dir.join("__init__.pyi").exists());
     assert!(!ext_dir.join("old.pyi").exists());
     assert!(!ext_dir.join("sub").exists());
     assert!(ext_dir.join("helper.py").is_file());
@@ -1126,17 +1135,29 @@ fn write_stubs_preserves_unrelated_files_inside_extension_dir() {
     assert!(ext_dir.join("helper.py").is_file());
     assert!(ext_dir.join("handwritten.rs").is_file());
 
-    // 4. Wrapped layout preserves non-`.pyi` files (e.g. `py.typed`, helper files).
+    // 4. Wrapped layout preserves handwritten `.pyi` on first-time generation
+    //    (no `__init__.pyi` yet), and preserves non-`.pyi` files (`py.typed`,
+    //    `notes.txt`) while cleaning stale `.pyi` on subsequent runs.
     let wrapped_root = tempfile::tempdir().unwrap();
     let wrapped_dir = wrapped_root.path().join("wrapped_pkg");
     fs::create_dir_all(&wrapped_dir).unwrap();
     fs::write(wrapped_dir.join("py.typed"), "").unwrap();
     fs::write(wrapped_dir.join("notes.txt"), "keep\n").unwrap();
-    fs::write(wrapped_dir.join("old.pyi"), "# stale\n").unwrap();
+    fs::write(wrapped_dir.join("handwritten.pyi"), "HANDWRITTEN: int\n").unwrap();
     let wrapped =
         ProjectLayout::resolve_from_pyproject(wrapped_root.path(), "wrapped_pkg", None).unwrap();
     wrapped
         .write_stubs(wrapped_root.path(), single_stub("z: int\n"))
+        .unwrap();
+    assert!(wrapped_dir.join("__init__.pyi").is_file());
+    assert!(wrapped_dir.join("handwritten.pyi").is_file());
+    assert!(wrapped_dir.join("py.typed").is_file());
+    assert!(wrapped_dir.join("notes.txt").is_file());
+
+    // Subsequent run (now that `__init__.pyi` exists) cleans stale `.pyi` files.
+    fs::write(wrapped_dir.join("old.pyi"), "# stale\n").unwrap();
+    wrapped
+        .write_stubs(wrapped_root.path(), single_stub("z2: int\n"))
         .unwrap();
     assert!(!wrapped_dir.join("old.pyi").exists());
     assert!(wrapped_dir.join("__init__.pyi").is_file());
@@ -1420,4 +1441,128 @@ python-packages = ["missing/../my_pkg/_native.pyi"]
 
     // Subsequent project resolution still succeeds.
     ProjectLayout::resolve_from_pyproject(root, "my_pkg._native", Some(&pyproject)).unwrap();
+}
+
+#[test]
+fn write_stubs_does_not_overwrite_hard_linked_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let outside = root.join("outside.pyi");
+    fs::write(&outside, "EXTERNAL: int\n").unwrap();
+
+    let py_dir = root.join("python");
+    fs::create_dir_all(py_dir.join("my_pkg/_native")).unwrap();
+    fs::write(py_dir.join("my_pkg/__init__.py"), "").unwrap();
+    fs::hard_link(&outside, py_dir.join("my_pkg/_native/sub.pyi")).unwrap();
+    fs::hard_link(&outside, py_dir.join("my_pkg/_native.pyi")).unwrap();
+
+    let pyproject: PyProjectToml = toml::from_str(
+        "[build-system]\nrequires = [\"maturin\"]\nbuild-backend = \"maturin\"\n\
+         [tool.maturin]\npython-source = \"python\"\n",
+    )
+    .unwrap();
+    let layout =
+        ProjectLayout::resolve_from_pyproject(root, "my_pkg._native", Some(&pyproject)).unwrap();
+
+    // 1. Multi-file write replaces `my_pkg/_native/sub.pyi` atomically without
+    //    modifying the hard-linked external file.
+    layout.write_stubs(&py_dir, multi_stubs("sub.pyi")).unwrap();
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "EXTERNAL: int\n");
+    assert_eq!(
+        fs::read_to_string(py_dir.join("my_pkg/_native/sub.pyi")).unwrap(),
+        "def g() -> int: ...\n"
+    );
+
+    // 2. Single-file write replaces a hard-linked `my_pkg/_native.pyi` atomically
+    //    without modifying the hard-linked external file.
+    fs::hard_link(&outside, py_dir.join("my_pkg/_native.pyi")).unwrap();
+    layout
+        .write_stubs(&py_dir, single_stub("GENERATED: int\n"))
+        .unwrap();
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "EXTERNAL: int\n");
+    assert_eq!(
+        fs::read_to_string(py_dir.join("my_pkg/_native.pyi")).unwrap(),
+        "GENERATED: int\n"
+    );
+}
+
+#[test]
+fn write_stubs_preserves_previous_stubs_when_write_fails() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let py_dir = root.join("python");
+    fs::create_dir_all(py_dir.join("my_pkg")).unwrap();
+    fs::write(py_dir.join("my_pkg/__init__.py"), "").unwrap();
+    fs::write(py_dir.join("my_pkg/_native.pyi"), "WORKING: int\n").unwrap();
+    // An unrelated regular file named `_native` blocks creating `_native/` for multi-file stubs.
+    fs::write(py_dir.join("my_pkg/_native"), "not a directory\n").unwrap();
+
+    let pyproject: PyProjectToml = toml::from_str(
+        "[build-system]\nrequires = [\"maturin\"]\nbuild-backend = \"maturin\"\n\
+         [tool.maturin]\npython-source = \"python\"\n",
+    )
+    .unwrap();
+    let layout =
+        ProjectLayout::resolve_from_pyproject(root, "my_pkg._native", Some(&pyproject)).unwrap();
+
+    let err = layout
+        .write_stubs(&py_dir, multi_stubs("sub.pyi"))
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("_native"),
+        "unexpected error: {err}"
+    );
+    // Previous working `_native.pyi` must remain untouched because writes run before cleanup.
+    assert_eq!(
+        fs::read_to_string(py_dir.join("my_pkg/_native.pyi")).unwrap(),
+        "WORKING: int\n"
+    );
+    assert_eq!(
+        fs::read_to_string(py_dir.join("my_pkg/_native")).unwrap(),
+        "not a directory\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn write_stubs_protects_unreadable_configured_stub_file() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let pyproject: PyProjectToml = toml::from_str(
+        r#"
+[build-system]
+requires = ["maturin"]
+build-backend = "maturin"
+[tool.maturin]
+module-name = "_native"
+extension-layout = "top-level"
+python-source = "python"
+python-packages = ["my_pkg", "_native.pyi"]
+"#,
+    )
+    .unwrap();
+    let py_dir = root.join("python");
+    fs::create_dir_all(py_dir.join("my_pkg")).unwrap();
+    fs::write(py_dir.join("my_pkg/__init__.py"), "").unwrap();
+    let stub_path = py_dir.join("_native.pyi");
+    fs::write(&stub_path, "PROTECTED: int\n").unwrap();
+    fs::set_permissions(&stub_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let layout = ProjectLayout::resolve_from_pyproject(root, "_native", Some(&pyproject)).unwrap();
+    let result = layout.write_stubs(&py_dir, multi_stubs("sub.pyi"));
+
+    // Restore permissions before assertions so tempdir cleanup always succeeds.
+    let _ = fs::set_permissions(&stub_path, std::fs::Permissions::from_mode(0o644));
+
+    let err = result.unwrap_err();
+    assert!(
+        err.to_string().contains("python-packages"),
+        "unexpected error: {err}"
+    );
+    assert!(stub_path.is_file());
+    assert!(!py_dir.join("_native").exists());
+    // Subsequent project resolution still succeeds.
+    ProjectLayout::resolve_from_pyproject(root, "_native", Some(&pyproject)).unwrap();
 }

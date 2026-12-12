@@ -3042,4 +3042,41 @@ fn sdist_excludes_previous_archive_for_cwd_relative_and_brace_out_dirs() {
         // iteration doesn't package an unrelated directory from an earlier loop.
         fs_err::remove_dir_all(parent_dir.join(out_rel)).unwrap();
     }
+
+    // Symlinked `--out alias/..` where `alias` points to `demo/distlink/sub`
+    // must resolve the symlink before `..` so `demo/distlink/demo-0.1.0.tar.gz`
+    // is excluded on the second run.
+    #[cfg(unix)]
+    {
+        let distlink = project_dir.join("distlink");
+        let sub = distlink.join("sub");
+        fs_err::create_dir_all(&sub).unwrap();
+        std::os::unix::fs::symlink(&sub, parent_dir.join("alias")).unwrap();
+
+        for _ in 0..2 {
+            let output = Command::new(env!("CARGO_BIN_EXE_maturin"))
+                .args(["sdist", "-m", "demo/Cargo.toml", "-o", "alias/.."])
+                .current_dir(parent_dir)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "maturin sdist failed for `-o alias/..`:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let sdist_path = distlink.join("demo-0.1.0.tar.gz");
+        let tar_gz = fs_err::File::open(&sdist_path).unwrap();
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(tar_gz));
+        let files: BTreeSet<String> = archive
+            .entries()
+            .unwrap()
+            .map(|entry| entry.unwrap().path().unwrap().display().to_string())
+            .collect();
+        assert!(
+            !files.iter().any(|f| f.ends_with(".tar.gz")),
+            "sdist for `-o alias/..` must not include previous archive: {files:#?}"
+        );
+    }
 }

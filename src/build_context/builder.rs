@@ -173,6 +173,9 @@ impl BuildContextBuilder {
         let crate_deps = CrateDependencies::resolve(&cargo_metadata, &cargo_options)?;
         let bridge = find_bridge_with_deps(&cargo_metadata, bindings, &crate_deps)?;
 
+        let extension_layout = pyproject.map(|p| p.extension_layout()).unwrap_or_default();
+        validate_extension_layout_for_bridge(&bridge, extension_layout)?;
+
         if !bridge.is_bin() && project_layout.extension_name.contains('-') {
             bail!(
                 "The module name must not contain a minus `-` \
@@ -718,6 +721,18 @@ fn filter_cargo_targets(
     Ok(targets)
 }
 
+fn validate_extension_layout_for_bridge(
+    bridge: &BridgeModel,
+    extension_layout: crate::ExtensionLayout,
+) -> Result<()> {
+    if bridge.is_bin() && extension_layout != crate::ExtensionLayout::Auto {
+        bail!(
+            "`extension-layout` cannot be set with `bin` bindings (only `\"auto\"` is supported)"
+        );
+    }
+    Ok(())
+}
+
 /// Checks for bridge/platform type edge cases
 fn validate_bridge_type(
     bridge: &BridgeModel,
@@ -1176,5 +1191,51 @@ mod tests {
             err.to_string().contains("No Cargo targets matched"),
             "unexpected error: {err:#}"
         );
+    }
+
+    #[test]
+    fn validate_extension_layout_rejects_bin_and_allows_extension_bindings() {
+        use crate::ExtensionLayout;
+        use crate::bridge::{PyO3, PyO3Crate};
+
+        let pyo3 = BridgeModel::PyO3(PyO3 {
+            crate_name: PyO3Crate::PyO3,
+            version: semver::Version::new(0, 29, 0),
+            stable_abi: None,
+            metadata: None,
+        });
+        let bin_with_pyo3 = BridgeModel::Bin(Some(PyO3 {
+            crate_name: PyO3Crate::PyO3,
+            version: semver::Version::new(0, 29, 0),
+            stable_abi: None,
+            metadata: None,
+        }));
+
+        for bin in [&BridgeModel::Bin(None), &bin_with_pyo3] {
+            validate_extension_layout_for_bridge(bin, ExtensionLayout::Auto).unwrap();
+            for layout in [
+                ExtensionLayout::Wrapped,
+                ExtensionLayout::InPackage,
+                ExtensionLayout::TopLevel,
+            ] {
+                let err = validate_extension_layout_for_bridge(bin, layout).unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains("`extension-layout` cannot be set with `bin` bindings"),
+                    "unexpected error for {bin} + {layout:?}: {err}"
+                );
+            }
+        }
+
+        for bridge in [&pyo3, &BridgeModel::Cffi, &BridgeModel::UniFfi] {
+            for layout in [
+                ExtensionLayout::Auto,
+                ExtensionLayout::Wrapped,
+                ExtensionLayout::InPackage,
+                ExtensionLayout::TopLevel,
+            ] {
+                validate_extension_layout_for_bridge(bridge, layout).unwrap();
+            }
+        }
     }
 }

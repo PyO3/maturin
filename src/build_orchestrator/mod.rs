@@ -2270,4 +2270,78 @@ include = [
         );
         assert_eq!(after_second_editable, after_disk_stubs);
     }
+
+    #[test]
+    fn pure_rust_explicit_top_level_extension_builds_bare_wheel_and_editable_without_pth() {
+        let h = EditableLayoutHarness::new();
+        let pkg_root = h.project_dir("pure_rust_top_level");
+        fs_err::write(pkg_root.join("_native.pyi"), "def f() -> int: ...\n").unwrap();
+        let pyproject = r#"
+[build-system]
+requires = ["maturin"]
+build-backend = "maturin"
+[project]
+name = "demo-pkg"
+version = "0.1.0"
+[tool.maturin]
+module-name = "_native"
+extension-layout = "top-level"
+"#;
+        // 1. Editable build: bare extension at wheel root, no generated wrapper, no stray `.pth`.
+        let (before, editable_wheel) = h.run_editable_pyo3(
+            &pkg_root,
+            "_native",
+            pyproject,
+            crate::ExtensionPlacement::TopLevel,
+        );
+        assert!(editable_wheel.contains("_native.cpython-312-x86_64-linux-gnu.so"));
+        assert!(!editable_wheel.contains("_native/__init__.py"));
+        assert!(
+            !editable_wheel.iter().any(|name| name.ends_with(".pth")),
+            "pure-Rust top-level editable wheel must not write a .pth file: {editable_wheel:?}"
+        );
+
+        // 2. Non-editable wheel: bare extension + hand-written `_native.pyi`, no wrapper.
+        let parsed = crate::PyProjectToml::new(pkg_root.join("pyproject.toml")).unwrap();
+        let mut ctx =
+            synthetic_pyo3_context(&pkg_root, h.target.clone(), None, vec![h.interp.clone()]);
+        ctx.project.project_layout = before;
+        ctx.project.pyproject_toml_path = pkg_root.join("pyproject.toml");
+        ctx.project.pyproject_toml = Some(parsed);
+        ctx.project.metadata24 = Metadata24::new("demo-pkg".to_string(), Version::new([0, 1, 0]));
+        ctx.project.crate_name = "demo-pkg".to_string();
+        ctx.project.module_name = "_native".to_string();
+        ctx.project.target_dir = h.tmp.path().join("target");
+        ctx.artifact.out = h.tmp.path().join("wheels/pure_rust_top_level_non_editable");
+        let mut audited = [AuditedArtifact {
+            artifact: BuildArtifact {
+                path: h.dummy_cdylib.clone(),
+                import_lib_path: None,
+                debuginfo_path: None,
+                linked_paths: Vec::new(),
+                thin_artifacts: Vec::new(),
+                staging: CargoOutputState::NotStaged,
+            },
+            external_libs: Vec::new(),
+            arch_requirements: HashMap::new(),
+        }];
+        let wheel_path = BuildOrchestrator::new(&ctx)
+            .write_wheel(
+                &h.tag,
+                &mut audited,
+                Some(&h.interp),
+                |td| Ok(Pyo3BindingGenerator::new_version_specific(&h.interp, td)),
+                &None,
+                &HashMap::new(),
+            )
+            .unwrap();
+        let wheel = zip::ZipArchive::new(fs_err::File::open(&wheel_path).unwrap()).unwrap();
+        let names: std::collections::BTreeSet<String> = wheel
+            .file_names()
+            .map(|n| n.unwrap().into_owned())
+            .collect();
+        assert!(names.contains("_native.cpython-312-x86_64-linux-gnu.so"));
+        assert!(names.contains("_native.pyi"));
+        assert!(!names.contains("_native/__init__.py"));
+    }
 }

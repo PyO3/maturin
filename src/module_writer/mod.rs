@@ -610,7 +610,9 @@ pub fn write_pth(
     project_layout: &ProjectLayout,
     metadata24: &Metadata24,
 ) -> Result<()> {
-    if let Some(python_dir) = project_layout.python_dir() {
+    if !project_layout.python_package_dirs().is_empty()
+        && let Some(python_dir) = project_layout.python_dir()
+    {
         let absolute_path = python_dir
             .normalize()
             .with_context(|| {

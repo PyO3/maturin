@@ -204,6 +204,26 @@ pub struct TargetConfig {
     pub macos_deployment_target: Option<String>,
 }
 
+/// Controls where the compiled extension module is placed inside the wheel.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub enum ExtensionLayout {
+    /// Infer extension placement from `module-name`, `python-source`, `python-packages`,
+    /// and the project directory tree (default).
+    #[default]
+    Auto,
+    /// Place the extension in a generated `<ext>/__init__.py` wrapper package at
+    /// `<ext>/<ext>.<so>` (pure-Rust wrapper layout).
+    Wrapped,
+    /// Place the extension inside an existing Python package on disk
+    /// (`<module_dir>/<ext>.<so>`).
+    InPackage,
+    /// Place the extension directly at the wheel root (`<ext>.<so>`) with no generated
+    /// wrapper package.
+    TopLevel,
+}
+
 /// Source distribution generator
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -360,6 +380,9 @@ pub struct ToolMaturin {
     // maturin specific options
     /// Module name, accepts setuptools style import name like `foo.bar`
     pub module_name: Option<String>,
+    /// Controls where the compiled extension module is placed inside the wheel.
+    #[serde(default)]
+    pub extension_layout: ExtensionLayout,
     /// Include files matching the given glob pattern(s).
     /// Patterns are resolved relative to the directory containing `pyproject.toml`.
     /// When `python-source` is configured, patterns are also tried relative to
@@ -664,6 +687,13 @@ impl PyProjectToml {
     /// Returns the value of `[tool.maturin.module-name]` in pyproject.toml
     pub fn module_name(&self) -> Option<&str> {
         self.maturin()?.module_name.as_deref()
+    }
+
+    /// Returns the value of `[tool.maturin.extension-layout]` in pyproject.toml
+    pub fn extension_layout(&self) -> ExtensionLayout {
+        self.maturin()
+            .map(|maturin| maturin.extension_layout)
+            .unwrap_or_default()
     }
 
     /// Returns the value of `[tool.maturin.include]` in pyproject.toml

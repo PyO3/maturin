@@ -69,7 +69,7 @@ pub use crate::module_writer::{
 #[cfg(feature = "scaffolding")]
 pub use crate::new_project::{GenerateProjectOptions, init_project, new_project};
 pub use crate::project_layout::{ExtensionPlacement, ProjectLayout, PythonLayout};
-pub use crate::pyproject_toml::PyProjectToml;
+pub use crate::pyproject_toml::{ExtensionLayout, PyProjectToml};
 pub use crate::python_interpreter::{
     InterpreterKind, InterpreterProbe, PythonInterpreter, TargetPythonAbi,
 };

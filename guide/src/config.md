@@ -54,6 +54,9 @@ These are `cargo` build options, refer Cargo documentation [here](https://doc.ru
 # installed as a submodule (useful for mixed Python/Rust projects).
 # See the project layout docs for a full example.
 module-name = "my_package._native"
+# Controls where the compiled extension module is placed inside the wheel:
+# "auto" (default), "wrapped", "in-package", or "top-level".
+extension-layout = "auto"
 # Include additional files
 include = []
 # Exclude files
@@ -116,6 +119,42 @@ Python package, which is the usual layout for mixed Python/Rust projects.
 See [Import Rust as a submodule of your project](./project_layout.md#import-rust-as-a-submodule-of-your-project)
 for a complete example (including matching `#[pymodule]` / `#[pyo3(name = ...)]`
 changes).
+
+#### `extension-layout`
+
+Controls where the compiled extension module is placed inside the wheel.
+Valid values are:
+
+- `"auto"` (default): infer placement from `module-name`, `python-source`,
+  `python-packages`, and the project directory tree.
+- `"wrapped"`: place the extension inside a generated `<ext>/__init__.py`
+  wrapper package at `<ext>/<ext>.<so>`. Requires a single-segment
+  `module-name` and fails if `<module_root>/__init__.py` already exists on disk.
+- `"in-package"`: place the extension inside an existing Python package on disk
+  (`<module_dir>/<ext>.<so>`). Fails if `<module_root>` is missing or (for a
+  single-segment `module-name`) is not a Python package directory.
+- `"top-level"`: place the extension directly at the wheel root (`<ext>.<so>`)
+  with no generated wrapper package. Works with or without `python-source` and
+  `python-packages`. Requires a single-segment `module-name` and fails if
+  `<ext>.py` is listed in `python-packages`.
+
+`extension-layout` only controls extension placement; Python package discovery
+remains unchanged from `"auto"`. When set to anything other than `"auto"`,
+maturin validates the declared layout instead of probing disk to choose one, so
+stray directories or files on disk cannot silently flip the layout.
+
+For `bin` bindings, only `"auto"` is supported. For `cffi` and `uniffi`
+bindings, both `"wrapped"` and `"top-level"` place the generated `<ext>/`
+package at the wheel root, while `"in-package"` nests it inside the Python
+package.
+
+```toml
+# Pure-Rust extension installed directly at the wheel root (`_native.so`),
+# without a generated `_native/__init__.py` wrapper package:
+[tool.maturin]
+module-name = "_native"
+extension-layout = "top-level"
+```
 
 #### `data`
 

@@ -522,7 +522,17 @@ where
                 }
             }
         }
-        crate::ExtensionPlacement::TopLevel if !context.project.editable => {
+        // Include pre-existing top-level stubs in non-editable wheels, and also
+        // in editable wheels when there are no Python packages (because no `.pth`
+        // file is emitted to expose `python_dir` on `sys.path`).
+        crate::ExtensionPlacement::TopLevel
+            if !context.project.editable
+                || context
+                    .project
+                    .project_layout
+                    .python_package_dirs()
+                    .is_empty() =>
+        {
             if let Some(python_dir) = python_dir {
                 for stub_file in context.project.project_layout.top_level_stubs() {
                     let rel = stub_file.strip_prefix(python_dir)?;

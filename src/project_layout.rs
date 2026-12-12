@@ -197,8 +197,8 @@ pub struct ProjectLayout {
     pub extension_name: String,
     /// Where the compiled extension module is placed inside the wheel.
     pub placement: ExtensionPlacement,
-    /// Python source tree details when the project includes Python packages;
-    /// `None` when there are no Python source packages on disk.
+    /// Python source tree details when `python-source` is configured, Python
+    /// packages exist, or top-level stubs are present; `None` otherwise.
     pub python: Option<PythonLayout>,
     /// The location of the wheel data, if any
     pub data: Option<PathBuf>,
@@ -995,15 +995,16 @@ impl ProjectLayout {
             crate::ui::status!("🍹 Building a mixed python/rust project");
         }
 
-        let python = if !package_dirs.is_empty() || !top_level_stubs.is_empty() {
-            Some(PythonLayout {
-                python_dir: python_root,
-                package_dirs,
-                top_level_stubs,
-            })
-        } else {
-            None
-        };
+        let python =
+            if custom_python_source || !package_dirs.is_empty() || !top_level_stubs.is_empty() {
+                Some(PythonLayout {
+                    python_dir: python_root,
+                    package_dirs,
+                    top_level_stubs,
+                })
+            } else {
+                None
+            };
 
         debug!(
             project_root = %project_root.display(),
@@ -1714,9 +1715,17 @@ module-name = "_native"
             &[normalize_lexical(&flat_top.path().join("helpers"))]
         );
 
-        // 1c. `python-source` set with no `python-packages` works under explicit `top-level`.
+        // 1c. `python-source` set with no `python-packages` works under explicit `top-level`
+        //     and preserves `python_dir()` so `[tool.maturin] include` patterns still resolve
+        //     relative to `python-source`.
         let src_only_top = tempfile::tempdir().unwrap();
         fs::create_dir_all(src_only_top.path().join("src")).unwrap();
+        let norm_src_only = src_only_top
+            .path()
+            .join("src")
+            .normalize()
+            .unwrap()
+            .into_path_buf();
         let pp_src_only = pyproject(
             "python-source = \"src\"\nmodule-name = \"_native\"\nextension-layout = \"top-level\"",
         );
@@ -1728,6 +1737,7 @@ module-name = "_native"
         .unwrap();
         assert_eq!(src_only_layout.placement, ExtensionPlacement::TopLevel);
         assert!(src_only_layout.python_package_dirs().is_empty());
+        assert_eq!(src_only_layout.python_dir(), Some(norm_src_only.as_path()));
 
         // 1d. `top-level` errors: dotted `module-name` and `<ext>.py` clash (including `./<ext>.py`).
         let err =

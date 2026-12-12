@@ -2287,21 +2287,39 @@ version = "0.1.0"
 module-name = "_native"
 extension-layout = "top-level"
 "#;
-        // 1. Editable build: bare extension at wheel root, no generated wrapper, no stray `.pth`.
-        let (before, editable_wheel) = h.run_editable_pyo3(
+        // 1. Editable build without auto stub generation: bare extension and hand-written
+        //    `_native.pyi` both go into the editable wheel (no wrapper, no stray `.pth`).
+        let (before, editable_wheel) = h.run_editable_with(
             &pkg_root,
             "_native",
             pyproject,
             crate::ExtensionPlacement::TopLevel,
+            false,
+            |td| Ok(Pyo3BindingGenerator::new_version_specific(&h.interp, td)),
         );
         assert!(editable_wheel.contains("_native.cpython-312-x86_64-linux-gnu.so"));
+        assert!(editable_wheel.contains("_native.pyi"));
         assert!(!editable_wheel.contains("_native/__init__.py"));
         assert!(
             !editable_wheel.iter().any(|name| name.ends_with(".pth")),
             "pure-Rust top-level editable wheel must not write a .pth file: {editable_wheel:?}"
         );
 
-        // 2. Non-editable wheel: bare extension + hand-written `_native.pyi`, no wrapper.
+        // 2. Editable build with auto stub generation: generated stubs replace hand-written
+        //    `_native.pyi` without duplicating entries or writing a `.pth`.
+        let (_, editable_gen_stubs_wheel) = h.run_editable_pyo3(
+            &pkg_root,
+            "_native",
+            pyproject,
+            crate::ExtensionPlacement::TopLevel,
+        );
+        assert!(editable_gen_stubs_wheel.contains("_native.cpython-312-x86_64-linux-gnu.so"));
+        assert!(editable_gen_stubs_wheel.contains("_native/__init__.pyi"));
+        assert!(editable_gen_stubs_wheel.contains("_native/sub.pyi"));
+        assert!(!editable_gen_stubs_wheel.contains("_native.pyi"));
+        assert!(!editable_gen_stubs_wheel.iter().any(|n| n.ends_with(".pth")));
+
+        // 3. Non-editable wheel: bare extension + hand-written `_native.pyi`, no wrapper.
         let parsed = crate::PyProjectToml::new(pkg_root.join("pyproject.toml")).unwrap();
         let mut ctx =
             synthetic_pyo3_context(&pkg_root, h.target.clone(), None, vec![h.interp.clone()]);
@@ -2342,6 +2360,79 @@ extension-layout = "top-level"
             .collect();
         assert!(names.contains("_native.cpython-312-x86_64-linux-gnu.so"));
         assert!(names.contains("_native.pyi"));
+        assert!(!names.contains("_native/__init__.py"));
+    }
+
+    #[test]
+    fn explicit_top_level_with_python_source_and_no_packages_resolves_includes() {
+        let h = EditableLayoutHarness::new();
+        let pkg_root = h.project_dir("top_level_py_source_include");
+        fs_err::create_dir_all(pkg_root.join("python")).unwrap();
+        fs_err::write(pkg_root.join("python/helper.py"), "X = 1\n").unwrap();
+        let pyproject_path = pkg_root.join("pyproject.toml");
+        fs_err::write(
+            &pyproject_path,
+            r#"
+[build-system]
+requires = ["maturin"]
+build-backend = "maturin"
+[project]
+name = "demo-pkg"
+version = "0.1.0"
+[tool.maturin]
+module-name = "_native"
+extension-layout = "top-level"
+python-source = "python"
+include = ["helper.py"]
+"#,
+        )
+        .unwrap();
+        let parsed = crate::PyProjectToml::new(&pyproject_path).unwrap();
+        let layout =
+            ProjectLayout::resolve_from_pyproject(&pkg_root, "_native", Some(&parsed)).unwrap();
+        assert_eq!(layout.placement, crate::ExtensionPlacement::TopLevel);
+        assert!(layout.python_package_dirs().is_empty());
+        assert!(layout.python_dir().is_some());
+
+        let mut ctx =
+            synthetic_pyo3_context(&pkg_root, h.target.clone(), None, vec![h.interp.clone()]);
+        ctx.project.project_layout = layout;
+        ctx.project.pyproject_toml_path = pyproject_path;
+        ctx.project.pyproject_toml = Some(parsed);
+        ctx.project.metadata24 = Metadata24::new("demo-pkg".to_string(), Version::new([0, 1, 0]));
+        ctx.project.crate_name = "demo-pkg".to_string();
+        ctx.project.module_name = "_native".to_string();
+        ctx.project.target_dir = h.tmp.path().join("target");
+        ctx.artifact.out = h.tmp.path().join("wheels/top_level_py_source_include");
+        let mut audited = [AuditedArtifact {
+            artifact: BuildArtifact {
+                path: h.dummy_cdylib.clone(),
+                import_lib_path: None,
+                debuginfo_path: None,
+                linked_paths: Vec::new(),
+                thin_artifacts: Vec::new(),
+                staging: CargoOutputState::NotStaged,
+            },
+            external_libs: Vec::new(),
+            arch_requirements: HashMap::new(),
+        }];
+        let wheel_path = BuildOrchestrator::new(&ctx)
+            .write_wheel(
+                &h.tag,
+                &mut audited,
+                Some(&h.interp),
+                |td| Ok(Pyo3BindingGenerator::new_version_specific(&h.interp, td)),
+                &None,
+                &HashMap::new(),
+            )
+            .unwrap();
+        let wheel = zip::ZipArchive::new(fs_err::File::open(&wheel_path).unwrap()).unwrap();
+        let names: std::collections::BTreeSet<String> = wheel
+            .file_names()
+            .map(|n| n.unwrap().into_owned())
+            .collect();
+        assert!(names.contains("_native.cpython-312-x86_64-linux-gnu.so"));
+        assert!(names.contains("helper.py"));
         assert!(!names.contains("_native/__init__.py"));
     }
 }

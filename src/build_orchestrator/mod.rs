@@ -1751,4 +1751,100 @@ pub(crate) mod tests {
             "unexpected error: {err:#}"
         );
     }
+
+    #[test]
+    fn top_level_extension_packages_pregenerated_multifile_stubs_in_wheel() {
+        use crate::{PyProjectToml, WheelTag};
+        use std::collections::BTreeSet;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg_root = tmp.path().join("proj");
+        fs_err::create_dir_all(pkg_root.join("src/my_pkg")).unwrap();
+        fs_err::write(pkg_root.join("src/my_pkg/__init__.py"), "").unwrap();
+        fs_err::create_dir_all(pkg_root.join("src/_native")).unwrap();
+        fs_err::write(
+            pkg_root.join("src/_native/__init__.pyi"),
+            "def f() -> int: ...\n",
+        )
+        .unwrap();
+        fs_err::write(
+            pkg_root.join("src/_native/sub.pyi"),
+            "def g() -> int: ...\n",
+        )
+        .unwrap();
+        let pyproject_path = pkg_root.join("pyproject.toml");
+        fs_err::write(
+            &pyproject_path,
+            r#"
+[build-system]
+requires = ["maturin"]
+build-backend = "maturin"
+[project]
+name = "my-pkg"
+version = "0.1.0"
+[tool.maturin]
+python-source = "src"
+python-packages = ["my_pkg"]
+module-name = "_native"
+"#,
+        )
+        .unwrap();
+        let pyproject = PyProjectToml::new(&pyproject_path).unwrap();
+        let layout =
+            ProjectLayout::resolve_from_pyproject(&pkg_root, "_native", Some(&pyproject)).unwrap();
+        assert_eq!(layout.module_dir(), Path::new(""));
+
+        let dummy_cdylib = tmp.path().join("lib_native.so");
+        fs_err::write(&dummy_cdylib, b"\x7fELFdummy").unwrap();
+        let target = Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
+        let interp = linux_cpython(&target, 12, "", Some("x86_64-linux-gnu"));
+
+        let mut ctx = synthetic_pyo3_context(&pkg_root, target.clone(), None, vec![interp.clone()]);
+        ctx.project.project_layout = layout;
+        ctx.project.pyproject_toml_path = pyproject_path;
+        ctx.project.pyproject_toml = Some(pyproject);
+        ctx.project.metadata24 = Metadata24::new("my-pkg".to_string(), Version::new([0, 1, 0]));
+        ctx.project.crate_name = "my-pkg".to_string();
+        ctx.project.module_name = "_native".to_string();
+        ctx.project.target_dir = tmp.path().join("target");
+        ctx.artifact.out = tmp.path().join("wheels");
+
+        let mut audited = [AuditedArtifact {
+            artifact: BuildArtifact {
+                path: dummy_cdylib,
+                import_lib_path: None,
+                debuginfo_path: None,
+                linked_paths: Vec::new(),
+                thin_artifacts: Vec::new(),
+                staging: CargoOutputState::NotStaged,
+            },
+            external_libs: Vec::new(),
+            arch_requirements: HashMap::new(),
+        }];
+        let tag = WheelTag::new(
+            ["cp312".to_string()],
+            ["cp312".to_string()],
+            ["linux_x86_64".to_string()],
+        );
+        let wheel_path = BuildOrchestrator::new(&ctx)
+            .write_wheel(
+                &tag,
+                &mut audited,
+                Some(&interp),
+                |td| Ok(Pyo3BindingGenerator::new_version_specific(&interp, td)),
+                &None,
+                &HashMap::new(),
+            )
+            .unwrap();
+
+        let wheel = zip::ZipArchive::new(fs_err::File::open(&wheel_path).unwrap()).unwrap();
+        let names: BTreeSet<String> = wheel
+            .file_names()
+            .map(|n| n.unwrap().into_owned())
+            .collect();
+        assert!(names.contains("_native.cpython-312-x86_64-linux-gnu.so"));
+        assert!(names.contains("_native/__init__.pyi"));
+        assert!(names.contains("_native/sub.pyi"));
+        assert!(names.contains("my_pkg/__init__.py"));
+    }
 }

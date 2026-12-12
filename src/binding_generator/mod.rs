@@ -503,16 +503,31 @@ where
                 writer.add_empty_file(module.join("py.typed"))?;
             }
         }
-    } else if !context.project.editable
-        && let Some(type_stub) = context.project.project_layout.top_level_stub()
-    {
-        if context.artifact.generate_stubs {
-            crate::ui::warning!(
-                "⚠️  Warning: Ignoring the type stub file at {ext_name}.pyi, stubs are automatically generated instead"
-            );
-        } else {
-            crate::ui::status!("📖 Found type stub file at {ext_name}.pyi");
-            writer.add_file(PathBuf::from(format!("{ext_name}.pyi")), type_stub, false)?;
+    } else if !context.project.editable {
+        let python_dir = context.project.project_layout.python_dir();
+        for stub_path in context.project.project_layout.top_level_stub_paths() {
+            let display_name = stub_path
+                .strip_prefix(python_dir)
+                .unwrap_or(&stub_path)
+                .display();
+            if context.artifact.generate_stubs {
+                crate::ui::warning!(
+                    "⚠️  Warning: Ignoring the type stub(s) at {display_name}, stubs are automatically generated instead"
+                );
+            } else if stub_path.is_file() {
+                crate::ui::status!("📖 Found type stub file at {display_name}");
+                let rel = stub_path.strip_prefix(python_dir)?;
+                writer.add_file(rel, &stub_path, false)?;
+            } else if stub_path.is_dir() {
+                crate::ui::status!("📖 Found type stub directory at {display_name}");
+                for entry in WalkDir::new(&stub_path) {
+                    let entry = entry?;
+                    if entry.file_type().is_file() {
+                        let rel = entry.path().strip_prefix(python_dir)?;
+                        writer.add_file(rel, entry.path(), false)?;
+                    }
+                }
+            }
         }
     }
 

@@ -555,23 +555,34 @@ impl ProjectLayout {
         dirs
     }
 
-    /// Hand-written `<extension_name>.pyi` stub sitting alongside a top-level
-    /// extension module in a mixed project (when not already covered by
-    /// `python-packages`).
-    pub fn top_level_stub(&self) -> Option<PathBuf> {
-        let py = self.python.as_ref()?;
+    /// Top-level stub paths (`<extension_name>.pyi` file and/or a stub-only
+    /// `<extension_name>/` directory) sitting alongside a top-level extension
+    /// module in a mixed project, excluding any already covered by
+    /// `python-packages`.
+    pub fn top_level_stub_paths(&self) -> Vec<PathBuf> {
+        let Some(py) = self.python.as_ref() else {
+            return Vec::new();
+        };
         if !py.extension_dir.as_os_str().is_empty() {
-            return None;
-        }
-        let stub = py.python_dir.join(format!("{}.pyi", self.extension_name));
-        if !stub.is_file() {
-            return None;
+            return Vec::new();
         }
         let pkg_dirs = self.python_package_dirs();
-        if pkg_dirs.iter().any(|p| p == &stub) {
-            return None;
+        let mut stubs = Vec::new();
+
+        let stub_file = py.python_dir.join(format!("{}.pyi", self.extension_name));
+        if stub_file.is_file() && !pkg_dirs.iter().any(|p| p == &stub_file) {
+            stubs.push(stub_file);
         }
-        Some(stub)
+
+        let stub_dir = py.python_dir.join(&self.extension_name);
+        if stub_dir.is_dir()
+            && is_stub_only_dir(&stub_dir)
+            && !pkg_dirs.iter().any(|p| p == &stub_dir)
+        {
+            stubs.push(stub_dir);
+        }
+
+        stubs
     }
 
     /// Directory the wheel's contents are resolved against, for a mixed python/rust project.
@@ -758,15 +769,12 @@ impl ProjectLayout {
                 // Top-level extension module sitting at the wheel root next to
                 // `python-packages`. Reject clashes with a top-level `.py` file
                 // of the same name (nested paths like `my_pkg/_native.py` have a
-                // distinct import path and are allowed).
-                let top_level_py = format!("{extension_name}.py");
-                let top_level_py_path = Path::new(&top_level_py);
+                // distinct import path and are allowed; joining onto
+                // `python_root` normalizes leading `./` segments).
+                let top_level_py = python_root.join(format!("{extension_name}.py"));
                 for package in &packages {
-                    if Path::new(package)
-                        .components()
-                        .eq(top_level_py_path.components())
-                        && python_root.join(package).is_file()
-                    {
+                    let pkg_path = python_root.join(package);
+                    if pkg_path == top_level_py && pkg_path.is_file() {
                         bail!(
                             "module-name `{extension_name}` conflicts with Python module `{package}` in `python-packages`"
                         );
@@ -1181,14 +1189,14 @@ module-name = "_native"
             ]
         );
         assert_eq!(
-            layout.top_level_stub(),
-            Some(
+            layout.top_level_stub_paths(),
+            vec![
                 root.join("src")
                     .normalize()
                     .unwrap()
                     .into_path_buf()
                     .join("_native.pyi")
-            )
+            ]
         );
 
         // 2. Flat layout (no python-source) + python-packages + top-level extension
@@ -1216,10 +1224,11 @@ module-name = "_ext"
             flat_layout.python_package_dirs(),
             vec![flat.path().join("pkg_a"), flat.path().join("helper.py")]
         );
-        assert_eq!(flat_layout.top_level_stub(), None);
+        assert!(flat_layout.top_level_stub_paths().is_empty());
 
-        // 3. Single-file .py clash with top-level module-name is rejected,
-        //    but nested `<pkg>/_ext.py` is a distinct import path and allowed.
+        // 3. Single-file .py clash with top-level module-name is rejected
+        //    (including with a leading `./`), while nested `<pkg>/_ext.py` is
+        //    a distinct import path and allowed.
         let clash_err =
             ProjectLayout::resolve_from_pyproject(flat.path(), "helper", Some(&flat_pyproject))
                 .unwrap_err();
@@ -1228,6 +1237,30 @@ module-name = "_ext"
                 .to_string()
                 .contains("conflicts with Python module"),
             "unexpected error: {clash_err}"
+        );
+
+        let curdir_clash_pyproject: PyProjectToml = toml::from_str(
+            r#"
+[build-system]
+requires = ["maturin"]
+build-backend = "maturin"
+[tool.maturin]
+python-packages = ["pkg_a", "./helper.py"]
+module-name = "helper"
+"#,
+        )
+        .unwrap();
+        let curdir_clash_err = ProjectLayout::resolve_from_pyproject(
+            flat.path(),
+            "helper",
+            Some(&curdir_clash_pyproject),
+        )
+        .unwrap_err();
+        assert!(
+            curdir_clash_err
+                .to_string()
+                .contains("conflicts with Python module"),
+            "unexpected error: {curdir_clash_err}"
         );
 
         fs::write(flat.path().join("pkg_a/_ext.py"), "Y = 2\n").unwrap();
@@ -1249,7 +1282,8 @@ module-name = "_ext"
         assert_eq!(nested_py_layout.module_dir(), Path::new(""));
         assert_eq!(nested_py_layout.editable_extension_base_path(), None);
 
-        // 4. Layout stays stable after multi-file stubs are generated in `python_dir`
+        // 4. Layout stays stable after multi-file stubs are generated in `python_dir`,
+        //    and the stub-only directory is still surfaced for packaging.
         let before_stubs =
             ProjectLayout::resolve_from_pyproject(root, "_native", Some(&pyproject)).unwrap();
         assert_eq!(before_stubs.editable_extension_base_path(), None);
@@ -1263,6 +1297,11 @@ module-name = "_ext"
         let after_stubs =
             ProjectLayout::resolve_from_pyproject(root, "_native", Some(&pyproject)).unwrap();
         assert_eq!(after_stubs, before_stubs);
+        let norm_src = root.join("src").normalize().unwrap().into_path_buf();
+        assert_eq!(
+            after_stubs.top_level_stub_paths(),
+            vec![norm_src.join("_native.pyi"), norm_src.join("_native")]
+        );
 
         // 5. Typo in python-packages is rejected
         let typo_pkg: PyProjectToml = toml::from_str(

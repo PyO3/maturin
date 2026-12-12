@@ -316,9 +316,7 @@ pub(super) fn add_python_sources_from_layout(
     root_dir: &Path,
 ) -> Result<()> {
     let mut python_packages = project_layout.python_package_dirs();
-    if let Some(stub) = project_layout.top_level_stub() {
-        python_packages.push(stub);
-    }
+    python_packages.extend(project_layout.top_level_stub_paths());
     for package_path in &python_packages {
         trace!("Resolved python package: {}", package_path.display());
     }

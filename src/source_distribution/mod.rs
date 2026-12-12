@@ -790,10 +790,10 @@ fn add_main_crate(writer: &mut VirtualWriter<SDistWriter>, ctx: &SdistContext<'_
                         .map(Path::to_path_buf)
                 })
                 .collect();
-            if let Some(stub) = ctx.project.project_layout.top_level_stub()
-                && let Ok(rel) = stub.strip_prefix(&ctx.abs_manifest_dir)
-            {
-                prefixes.push(rel.to_path_buf());
+            for stub in ctx.project.project_layout.top_level_stub_paths() {
+                if let Ok(rel) = stub.strip_prefix(&ctx.abs_manifest_dir) {
+                    prefixes.push(rel.to_path_buf());
+                }
             }
             prefixes
         } else {

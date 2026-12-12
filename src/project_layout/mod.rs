@@ -6,7 +6,7 @@ mod tests;
 
 pub use placement::ExtensionPlacement;
 pub use resolver::ProjectResolver;
-pub use stubs::StubLayout;
+pub(crate) use stubs::StubLayout;
 
 use crate::PyProjectToml;
 use crate::pyproject_toml::ExtensionLayout;
@@ -14,7 +14,7 @@ use crate::util::normalize_lexical;
 use anyhow::{Context, Result, bail};
 use normpath::PathExt as _;
 use placement::{ModuleName, resolve_extension_placement};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use tracing::debug;
 
@@ -243,8 +243,13 @@ impl ProjectLayout {
     }
 
     /// Layout and precedence rules for this extension's type stub files.
-    pub fn stub_layout(&self) -> StubLayout {
+    pub(crate) fn stub_layout(&self) -> StubLayout {
         StubLayout::from_placement(&self.placement, &self.extension_name)
+    }
+
+    /// Write introspected stub files to `output` according to this layout.
+    pub fn write_stubs(&self, output: &Path, stubs: HashMap<PathBuf, String>) -> Result<()> {
+        self.stub_layout().write_to_dir(output, stubs)
     }
 
     pub(crate) fn resolve_from_pyproject(

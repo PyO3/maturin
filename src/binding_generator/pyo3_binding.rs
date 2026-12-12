@@ -33,6 +33,8 @@ use super::GeneratorOutput;
 pub struct Pyo3BindingGenerator<'a> {
     binding_type: BindingType<'a>,
     tempdir: Rc<TempDir>,
+    #[cfg(test)]
+    stub_files_override: Option<HashMap<PathBuf, String>>,
 }
 
 enum BindingType<'a> {
@@ -58,6 +60,8 @@ impl<'a> Pyo3BindingGenerator<'a> {
                 min_version,
             },
             tempdir,
+            #[cfg(test)]
+            stub_files_override: None,
         }
     }
 
@@ -65,7 +69,15 @@ impl<'a> Pyo3BindingGenerator<'a> {
         Self {
             binding_type: BindingType::VersionSpecific(interpreter),
             tempdir,
+            #[cfg(test)]
+            stub_files_override: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_stub_files(mut self, stub_files: HashMap<PathBuf, String>) -> Self {
+        self.stub_files_override = Some(stub_files);
+        self
     }
 }
 
@@ -164,12 +176,21 @@ impl<'a> BindingGenerator for Pyo3BindingGenerator<'a> {
         };
 
         let stubs_files = if context.artifact.generate_stubs {
-            let introspect_path = artifact_source_override
-                .as_deref()
-                .unwrap_or(&artifact.path);
-            let module_introspection = introspect_cdylib(introspect_path, ext_name).context("Failed to introspect the built libraries to generate type stubs, have you enabled the \"experimental-inspect\" PyO3 Cargo feature?")?;
-            crate::ui::status!("📖 Type stub extracted from the built binary");
-            Some(module_stub_files(&module_introspection))
+            #[cfg(test)]
+            let override_stubs = self.stub_files_override.take();
+            #[cfg(not(test))]
+            let override_stubs: Option<HashMap<PathBuf, String>> = None;
+
+            if let Some(stubs) = override_stubs {
+                Some(stubs)
+            } else {
+                let introspect_path = artifact_source_override
+                    .as_deref()
+                    .unwrap_or(&artifact.path);
+                let module_introspection = introspect_cdylib(introspect_path, ext_name).context("Failed to introspect the built libraries to generate type stubs, have you enabled the \"experimental-inspect\" PyO3 Cargo feature?")?;
+                crate::ui::status!("📖 Type stub extracted from the built binary");
+                Some(module_stub_files(&module_introspection))
+            }
         } else {
             None
         };

@@ -1,6 +1,6 @@
 use sha2::{Digest, Sha256};
 use std::io;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use zip::DateTime;
 
 use fs_err as fs;
@@ -122,6 +122,37 @@ pub(crate) fn zip_mtime_from_epoch(epoch: Option<i64>) -> DateTime {
     }
 }
 
+/// Normalize `.` and `..` components lexically without following symlinks.
+///
+/// Unlike `normpath::PathExt::normalize` (which calls `canonicalize` on Unix),
+/// this never touches the filesystem, so symlinked paths keep their logical
+/// location under a parent directory (for example, `strip_prefix(python_dir)`).
+pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut components = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => match components.last() {
+                Some(Component::Normal(_)) => {
+                    components.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {
+                    // Clamp `..` at the filesystem root (`/a/../../x` -> `/x`).
+                }
+                None | Some(Component::ParentDir | Component::CurDir) => {
+                    components.push(comp);
+                }
+            },
+            other => components.push(other),
+        }
+    }
+    if components.is_empty() && !path.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        components.iter().collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,5 +185,25 @@ mod tests {
             .try_into()
             .unwrap();
         assert_eq!(later_zip_dt, datetime!(2023-11-14 22:13:20));
+    }
+
+    #[test]
+    fn normalize_lexical_handles_relative_parent_root_clamping_and_curdir() {
+        let cases = [
+            ("../../x", "../../x"),
+            ("../a/../b", "../b"),
+            ("/a/../../x", "/x"),
+            ("./a/./b/../c", "a/c"),
+            (".", "."),
+            ("a/..", "."),
+            ("", ""),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                normalize_lexical(Path::new(input)),
+                Path::new(expected),
+                "normalize_lexical({input:?}) should equal {expected:?}"
+            );
+        }
     }
 }

@@ -187,16 +187,32 @@ fn build_dir_gitignore(dir: &Path, in_git_repo: bool) -> Option<ignore::gitignor
     }
 }
 
-/// Adds the python part of a mixed project to the writer,
-pub fn write_python_part(
+/// Returns `true` if `relative` (wheel-relative path) is a pre-existing
+/// extension stub file that would be replaced when `--generate-stubs` is
+/// enabled, while leaving unrelated package files and stubs untouched.
+fn is_preexisting_extension_stub(relative: &Path, project_layout: &ProjectLayout) -> bool {
+    let module_dir = project_layout.module_dir();
+    let is_pyi = relative.extension().and_then(|e| e.to_str()) == Some("pyi");
+    if project_layout.is_mixed() {
+        let ext_name = &project_layout.extension_name;
+        is_pyi
+            && (relative == module_dir.join(format!("{ext_name}.pyi"))
+                || relative.starts_with(module_dir.join(ext_name)))
+    } else {
+        relative.starts_with(&module_dir) && (is_pyi || relative == module_dir.join("py.typed"))
+    }
+}
+
+/// Adds the Python source packages of a project to the writer.
+pub(crate) fn write_python_packages(
     writer: &mut impl ModuleWriter,
     project_layout: &ProjectLayout,
-    pyproject_toml: Option<&PyProjectToml>,
     target_dir: &Path,
+    generate_stubs: bool,
 ) -> Result<()> {
-    let python_dir = project_layout
-        .python_dir()
-        .unwrap_or(&project_layout.project_root);
+    let Some(python_dir) = project_layout.python_dir() else {
+        return Ok(());
+    };
     let python_packages = project_layout.python_package_dirs();
 
     // Walk each Python package directory directly rather than walking all of `project_root`.
@@ -302,6 +318,13 @@ pub fn write_python_part(
                 debug!("Ignoring develop build artifact {}", relative.display());
                 continue;
             }
+            if generate_stubs && is_preexisting_extension_stub(relative, project_layout) {
+                crate::ui::warning!(
+                    "⚠️  Warning: Ignoring the type stub file at {}, stubs are automatically generated instead",
+                    relative.display()
+                );
+                continue;
+            }
             let mode = file_permission_mode(&absolute)?;
             writer
                 .add_file(relative, &absolute, permission_is_executable(mode))
@@ -309,26 +332,38 @@ pub fn write_python_part(
         }
     }
 
-    // Include additional files
-    if let Some(pyproject) = pyproject_toml {
-        let project_root = &project_layout.project_root;
-        if let Some(glob_patterns) = pyproject.include() {
-            for pattern in glob_patterns
-                .iter()
-                .filter_map(|glob_pattern| glob_pattern.targets(Format::Wheel))
-            {
-                crate::ui::status!("📦 Including files matching \"{pattern}\"");
-                let matches = glob::resolve_include_matches(
-                    pattern,
-                    Format::Wheel,
-                    project_root,
-                    python_dir,
-                )?;
-                for m in matches {
-                    let mode = file_permission_mode(m.source.as_ref())?;
-                    writer.add_file(m.target, m.source, permission_is_executable(mode))?;
-                }
-            }
+    Ok(())
+}
+
+/// Adds files matched by `[tool.maturin] include` for wheel builds to the writer.
+///
+/// Kept separate from [`write_python_packages`] so pure Rust projects (where
+/// `project_layout.python_dir()` is `None`) still package wheel `include` files.
+pub(crate) fn write_included_files(
+    writer: &mut impl ModuleWriter,
+    project_layout: &ProjectLayout,
+    pyproject_toml: Option<&PyProjectToml>,
+) -> Result<()> {
+    let Some(pyproject) = pyproject_toml else {
+        return Ok(());
+    };
+    let Some(glob_patterns) = pyproject.include() else {
+        return Ok(());
+    };
+    let project_root = &project_layout.project_root;
+    let python_dir = project_layout
+        .python_dir()
+        .unwrap_or(&project_layout.project_root);
+    for pattern in glob_patterns
+        .iter()
+        .filter_map(|glob_pattern| glob_pattern.targets(Format::Wheel))
+    {
+        crate::ui::status!("📦 Including files matching \"{pattern}\"");
+        let matches =
+            glob::resolve_include_matches(pattern, Format::Wheel, project_root, python_dir)?;
+        for m in matches {
+            let mode = file_permission_mode(m.source.as_ref())?;
+            writer.add_file(m.target, m.source, permission_is_executable(mode))?;
         }
     }
 
@@ -599,7 +634,9 @@ pub fn write_pth(
     project_layout: &ProjectLayout,
     metadata24: &Metadata24,
 ) -> Result<()> {
-    if let Some(python_dir) = project_layout.python_dir() {
+    if !project_layout.python_package_dirs().is_empty()
+        && let Some(python_dir) = project_layout.python_dir()
+    {
         let absolute_path = python_dir
             .normalize()
             .with_context(|| {
@@ -893,8 +930,8 @@ Tag: cp315-abi3t-manylinux_2_17_x86_64
     }
 
     #[test]
-    fn test_write_python_part_respects_project_gitignore_not_ancestor() -> Result<()> {
-        use super::{ProjectLayout, write_python_part};
+    fn test_write_python_packages_respects_project_gitignore_not_ancestor() -> Result<()> {
+        use super::{ProjectLayout, write_python_packages};
 
         let outer = TempDir::new()?;
         // Simulate a monorepo `.git` + `.gitignore` ignoring `vendor/` above `project_root`.
@@ -944,7 +981,7 @@ Tag: cp315-abi3t-manylinux_2_17_x86_64
             SimpleFileOptions::default(),
         )?;
         let mut writer = VirtualWriter::new(wheel_writer, Override::empty());
-        write_python_part(&mut writer, &layout, None, &target_dir)?;
+        write_python_packages(&mut writer, &layout, &target_dir, false)?;
         let wheel_path = writer.finish(
             &metadata,
             &project_root,
@@ -977,8 +1014,8 @@ Tag: cp315-abi3t-manylinux_2_17_x86_64
     }
 
     #[test]
-    fn test_write_python_part_skips_target_and_cachedir_tag() -> Result<()> {
-        use super::{ProjectLayout, write_python_part};
+    fn test_write_python_packages_skips_target_and_cachedir_tag() -> Result<()> {
+        use super::{ProjectLayout, write_python_packages};
         use normpath::PathExt as _;
 
         let temp_dir = TempDir::new()?;
@@ -1045,7 +1082,7 @@ Tag: cp315-abi3t-manylinux_2_17_x86_64
             SimpleFileOptions::default(),
         )?;
         let mut writer = VirtualWriter::new(wheel_writer, Override::empty());
-        write_python_part(&mut writer, &layout, None, &target_dir)?;
+        write_python_packages(&mut writer, &layout, &target_dir, false)?;
         let wheel_path = writer.finish(
             &metadata,
             &project_root,
@@ -1078,8 +1115,11 @@ Tag: cp315-abi3t-manylinux_2_17_x86_64
     }
 
     #[test]
-    fn test_write_python_part_develop_artifacts_nested_module_and_format_includes() -> Result<()> {
-        use super::{ProjectLayout, is_develop_build_artifact, write_python_part};
+    fn test_write_python_packages_develop_artifacts_nested_module_and_format_includes() -> Result<()>
+    {
+        use super::{
+            ProjectLayout, is_develop_build_artifact, write_included_files, write_python_packages,
+        };
         use normpath::PathExt as _;
         use std::path::Path;
 
@@ -1165,12 +1205,8 @@ include = [
             SimpleFileOptions::default(),
         )?;
         let mut writer = VirtualWriter::new(wheel_writer, Override::empty());
-        write_python_part(
-            &mut writer,
-            &layout,
-            Some(&pyproject),
-            &temp_dir.path().join("target"),
-        )?;
+        write_python_packages(&mut writer, &layout, &temp_dir.path().join("target"), false)?;
+        write_included_files(&mut writer, &layout, Some(&pyproject))?;
         let wheel_path = writer.finish(
             &metadata,
             &project_root,
@@ -1198,8 +1234,8 @@ include = [
 
     #[cfg(unix)]
     #[test]
-    fn test_write_python_part_and_add_data_preserve_executable_permissions() -> Result<()> {
-        use super::{ProjectLayout, add_data, write_python_part};
+    fn test_write_python_packages_and_add_data_preserve_executable_permissions() -> Result<()> {
+        use super::{ProjectLayout, add_data, write_included_files, write_python_packages};
         use normpath::PathExt as _;
         use std::os::unix::fs::PermissionsExt;
 
@@ -1253,12 +1289,8 @@ include = [
             SimpleFileOptions::default(),
         )?;
         let mut writer = VirtualWriter::new(wheel_writer, Override::empty());
-        write_python_part(
-            &mut writer,
-            &layout,
-            Some(&pyproject),
-            &temp_dir.path().join("target"),
-        )?;
+        write_python_packages(&mut writer, &layout, &temp_dir.path().join("target"), false)?;
+        write_included_files(&mut writer, &layout, Some(&pyproject))?;
         add_data(&mut writer, &metadata, layout.data.as_deref())?;
         let wheel_path = writer.finish(
             &metadata,
@@ -1296,8 +1328,8 @@ include = [
     }
 
     #[test]
-    fn test_write_python_part_includes_files_for_pure_rust_wheel() -> Result<()> {
-        use super::{ProjectLayout, write_python_part};
+    fn test_write_included_files_for_pure_rust_wheel() -> Result<()> {
+        use super::{ProjectLayout, write_included_files, write_python_packages};
         use normpath::PathExt as _;
 
         let temp_dir = TempDir::new()?;
@@ -1329,12 +1361,8 @@ include = [{ path = "notice.txt", format = "wheel" }]
             SimpleFileOptions::default(),
         )?;
         let mut writer = VirtualWriter::new(wheel_writer, Override::empty());
-        write_python_part(
-            &mut writer,
-            &layout,
-            Some(&pyproject),
-            &temp_dir.path().join("target"),
-        )?;
+        write_python_packages(&mut writer, &layout, &temp_dir.path().join("target"), false)?;
+        write_included_files(&mut writer, &layout, Some(&pyproject))?;
         let wheel_path = writer.finish(
             &metadata,
             &project_root,
@@ -1352,8 +1380,8 @@ include = [{ path = "notice.txt", format = "wheel" }]
 
     #[cfg(unix)]
     #[test]
-    fn test_write_python_part_preserves_symlinked_python_packages() -> Result<()> {
-        use super::{ProjectLayout, write_python_part};
+    fn test_write_python_packages_preserves_symlinked_python_packages() -> Result<()> {
+        use super::{ProjectLayout, write_python_packages};
         use normpath::PathExt as _;
 
         let outer = TempDir::new()?;
@@ -1395,12 +1423,7 @@ module-name = "_native"
             SimpleFileOptions::default(),
         )?;
         let mut writer = VirtualWriter::new(wheel_writer, Override::empty());
-        write_python_part(
-            &mut writer,
-            &layout,
-            Some(&pyproject),
-            &project_root.join("target"),
-        )?;
+        write_python_packages(&mut writer, &layout, &project_root.join("target"), false)?;
         let wheel_path = writer.finish(
             &metadata,
             &project_root,

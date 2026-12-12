@@ -173,6 +173,14 @@ impl BuildContextBuilder {
         let crate_deps = CrateDependencies::resolve(&cargo_metadata, &cargo_options)?;
         let bridge = find_bridge_with_deps(&cargo_metadata, bindings, &crate_deps)?;
 
+        // Validated after bridge detection rather than inside `ProjectLayout`
+        // so layout resolution stays independent of bindings and both explicit
+        // `bindings = "bin"` and auto-detected binary crates share one check.
+        // Note: as a result, a `bin` crate with `extension-layout = "in-package"`
+        // and no Python package directory reports the missing-package error first.
+        let extension_layout = pyproject.map(|p| p.extension_layout()).unwrap_or_default();
+        validate_extension_layout_for_bridge(&bridge, extension_layout)?;
+
         if !bridge.is_bin() && project_layout.extension_name.contains('-') {
             bail!(
                 "The module name must not contain a minus `-` \
@@ -718,6 +726,18 @@ fn filter_cargo_targets(
     Ok(targets)
 }
 
+fn validate_extension_layout_for_bridge(
+    bridge: &BridgeModel,
+    extension_layout: crate::ExtensionLayout,
+) -> Result<()> {
+    if bridge.is_bin() && extension_layout != crate::ExtensionLayout::Auto {
+        bail!(
+            "`extension-layout` cannot be set with `bin` bindings (only `\"auto\"` is supported)"
+        );
+    }
+    Ok(())
+}
+
 /// Checks for bridge/platform type edge cases
 fn validate_bridge_type(
     bridge: &BridgeModel,
@@ -1175,6 +1195,120 @@ mod tests {
         assert!(
             err.to_string().contains("No Cargo targets matched"),
             "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn validate_extension_layout_rejects_bin_and_allows_extension_bindings() {
+        use crate::ExtensionLayout;
+        use crate::bridge::{PyO3, PyO3Crate};
+
+        let pyo3 = BridgeModel::PyO3(PyO3 {
+            crate_name: PyO3Crate::PyO3,
+            version: semver::Version::new(0, 29, 0),
+            stable_abi: None,
+            metadata: None,
+        });
+        let bin_with_pyo3 = BridgeModel::Bin(Some(PyO3 {
+            crate_name: PyO3Crate::PyO3,
+            version: semver::Version::new(0, 29, 0),
+            stable_abi: None,
+            metadata: None,
+        }));
+
+        for bin in [&BridgeModel::Bin(None), &bin_with_pyo3] {
+            validate_extension_layout_for_bridge(bin, ExtensionLayout::Auto).unwrap();
+            for layout in [
+                ExtensionLayout::Wrapped,
+                ExtensionLayout::InPackage,
+                ExtensionLayout::TopLevel,
+            ] {
+                let err = validate_extension_layout_for_bridge(bin, layout).unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains("`extension-layout` cannot be set with `bin` bindings"),
+                    "unexpected error for {bin} + {layout:?}: {err}"
+                );
+            }
+        }
+
+        for bridge in [&pyo3, &BridgeModel::Cffi, &BridgeModel::UniFfi] {
+            for layout in [
+                ExtensionLayout::Auto,
+                ExtensionLayout::Wrapped,
+                ExtensionLayout::InPackage,
+                ExtensionLayout::TopLevel,
+            ] {
+                validate_extension_layout_for_bridge(bridge, layout).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn build_context_rejects_explicit_bin_bindings_with_non_auto_extension_layout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs_err::create_dir_all(root.join("src")).unwrap();
+        fs_err::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        fs_err::write(
+            root.join("Cargo.toml"),
+            r#"
+[package]
+name = "demo_bin"
+version = "0.1.0"
+edition = "2021"
+"#,
+        )
+        .unwrap();
+
+        let build_for_layout = |layout_val: &str| {
+            fs_err::write(
+                root.join("pyproject.toml"),
+                format!(
+                    r#"
+[build-system]
+requires = ["maturin"]
+build-backend = "maturin"
+[project]
+name = "demo_bin"
+version = "0.1.0"
+[tool.maturin]
+bindings = "bin"
+extension-layout = "{layout_val}"
+"#
+                ),
+            )
+            .unwrap();
+            BuildOptions {
+                cargo: crate::CargoOptions {
+                    manifest_path: Some(root.join("Cargo.toml")),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .into_build_context()
+            .sdist_only(true)
+            .build()
+        };
+
+        build_for_layout("auto").unwrap();
+        for layout_val in ["wrapped", "top-level"] {
+            let err = build_for_layout(layout_val).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("`extension-layout` cannot be set with `bin` bindings"),
+                "unexpected error for explicit bindings = \"bin\" + {layout_val}: {err:#}"
+            );
+        }
+
+        // Also cover `in-package` with explicit `bindings = "bin"` when a Python package exists.
+        fs_err::create_dir_all(root.join("demo_bin")).unwrap();
+        fs_err::write(root.join("demo_bin/__init__.py"), "").unwrap();
+        let err = build_for_layout("in-package").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("`extension-layout` cannot be set with `bin` bindings"),
+            "unexpected error for explicit bindings = \"bin\" + in-package: {err:#}"
         );
     }
 }

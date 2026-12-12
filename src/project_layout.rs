@@ -1,4 +1,6 @@
 use crate::cargo_options::CargoOptions;
+use crate::pyproject_toml::ExtensionLayout;
+use crate::util::normalize_lexical;
 use crate::{CargoToml, Metadata24, PyProjectToml};
 use anyhow::{Context, Result, bail, format_err};
 use cargo_metadata::{Metadata, MetadataCommand};
@@ -47,39 +49,6 @@ fn collect_stub_files(dir: &Path) -> Vec<PathBuf> {
         files
     } else {
         Vec::new()
-    }
-}
-
-/// Normalize `.` and `..` components lexically without following symlinks.
-///
-/// Unlike `normpath::PathExt::normalize` (which calls `canonicalize` on Unix),
-/// this preserves symlinked `python-packages` entries under `python_dir` so
-/// `strip_prefix(python_dir)` continues to succeed.
-fn normalize_lexical(path: &Path) -> PathBuf {
-    use std::path::Component;
-
-    let mut components = Vec::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => match components.last() {
-                Some(Component::Normal(_)) => {
-                    components.pop();
-                }
-                Some(Component::RootDir | Component::Prefix(_)) => {
-                    // Clamp `..` at the filesystem root (`/a/../../x` -> `/x`).
-                }
-                None | Some(Component::ParentDir | Component::CurDir) => {
-                    components.push(comp);
-                }
-            },
-            other => components.push(other),
-        }
-    }
-    if components.is_empty() && !path.as_os_str().is_empty() {
-        PathBuf::from(".")
-    } else {
-        components.iter().collect()
     }
 }
 
@@ -228,8 +197,8 @@ pub struct ProjectLayout {
     pub extension_name: String,
     /// Where the compiled extension module is placed inside the wheel.
     pub placement: ExtensionPlacement,
-    /// Python source tree details when the project includes Python packages;
-    /// `None` when there are no Python source packages on disk.
+    /// Python source tree details when `python-source` is configured, Python
+    /// packages exist, or top-level stubs are present; `None` otherwise.
     pub python: Option<PythonLayout>,
     /// The location of the wheel data, if any
     pub data: Option<PathBuf>,
@@ -793,6 +762,7 @@ impl ProjectLayout {
             }
         });
         let custom_python_source = pyproject.and_then(|x| x.python_source()).is_some();
+        let extension_layout = pyproject.map(|x| x.extension_layout()).unwrap_or_default();
         Self::determine(
             project_root,
             module_name,
@@ -800,12 +770,12 @@ impl ProjectLayout {
             python_packages,
             data,
             custom_python_source,
+            extension_layout,
         )
     }
 
     /// Resolve whether the project uses a wrapped pure-Rust layout, an
-    /// in-package mixed layout, or a top-level extension next to
-    /// `python-packages`.
+    /// in-package mixed layout, or a top-level extension module.
     fn determine(
         project_root: &Path,
         module_name: &str,
@@ -813,42 +783,20 @@ impl ProjectLayout {
         configured_packages: Vec<String>,
         data: Option<PathBuf>,
         custom_python_source: bool,
+        extension_layout: ExtensionLayout,
     ) -> Result<ProjectLayout> {
         let parts: Vec<&str> = module_name.split('.').collect();
+        let is_dotted = parts.len() > 1;
         let module_root = parts[0];
         let extension_name = parts[parts.len() - 1].to_string();
 
         let python_root = normalize_lexical(&python_root);
-
-        // Check whether `<python_root>/<module_root>` is a runtime Python
-        // package directory:
-        // - Always exclude Rust crate directories (`Cargo.toml` without
-        //   `__init__.py`), even if they contain Python utility scripts.
-        // - For single-segment `module-name`, require at least one `.py` file
-        //   somewhere under the directory so stub-only directories (even with
-        //   stray `.DS_Store` / swap files) are never mistaken for runtime
-        //   Python packages.
-        // - For dotted `module-name` (`a.b._ext`), allow empty PEP 420
-        //   namespace directories.
         let module_pkg_path = python_root.join(module_root);
-        let has_module_pkg = if !module_pkg_path.is_dir() {
-            false
-        } else if module_pkg_path.join("Cargo.toml").is_file()
-            && !module_pkg_path.join("__init__.py").is_file()
-        {
-            debug!("No __init__.py file found in {}", module_pkg_path.display());
-            false
-        } else {
-            parts.len() > 1 || contains_python_source(&module_pkg_path)
-        };
 
         // Normalize `python-packages` entries lexically (without following
         // symlinks, so symlinked packages under `python_root` stay prefixed by
         // `python_root` for `strip_prefix`) and verify each exists on disk.
         let mut raw_package_dirs = Vec::new();
-        if has_module_pkg {
-            raw_package_dirs.push(normalize_lexical(&module_pkg_path));
-        }
         for package in &configured_packages {
             let package_path = normalize_lexical(&python_root.join(package));
             if !package_path.exists() {
@@ -859,7 +807,6 @@ impl ProjectLayout {
             }
             raw_package_dirs.push(package_path);
         }
-        let package_dirs = deduplicate_package_dirs(raw_package_dirs);
 
         let data = if let Some(data) = data {
             if !data.is_dir() {
@@ -872,87 +819,187 @@ impl ProjectLayout {
             None
         };
 
-        let (placement, top_level_stubs) = if has_module_pkg {
-            let dir = if parts.len() > 1 {
+        // Check whether `<python_root>/<module_root>` is a runtime Python
+        // package directory:
+        // - Always exclude Rust crate directories (`Cargo.toml` without
+        //   `__init__.py`), even if they contain Python utility scripts.
+        // - For single-segment `module-name`, require at least one `.py` file
+        //   somewhere under the directory so stub-only directories (even with
+        //   stray `.DS_Store` / swap files) are never mistaken for runtime
+        //   Python packages.
+        // - For dotted `module-name` (`a.b._ext`), allow empty PEP 420
+        //   namespace directories.
+        let is_module_pkg = || {
+            if !module_pkg_path.is_dir() {
+                false
+            } else if module_pkg_path.join("Cargo.toml").is_file()
+                && !module_pkg_path.join("__init__.py").is_file()
+            {
+                debug!("No __init__.py file found in {}", module_pkg_path.display());
+                false
+            } else {
+                is_dotted || contains_python_source(&module_pkg_path)
+            }
+        };
+
+        let in_package_dir = || {
+            if is_dotted {
                 parts[..parts.len() - 1].iter().collect()
             } else {
                 PathBuf::from(module_name)
-            };
-            crate::ui::status!("🍹 Building a mixed python/rust project");
-            (ExtensionPlacement::InPackage(dir), Vec::new())
-        } else if custom_python_source {
-            if !package_dirs.is_empty() {
-                if parts.len() > 1 {
-                    bail!(
-                        "module-name `{module_name}` refers to package `{module_root}`, \
-                        which does not exist at `{}`.",
-                        module_pkg_path.display()
-                    );
-                }
-                // Top-level extension at the wheel root next to `python-packages`.
-                // Reject clashes with a top-level `<extension_name>.py` module
-                // (paths are already normalized, so `./_native.py` is caught
-                // while nested `my_pkg/_native.py` is allowed).
-                let top_level_py =
-                    normalize_lexical(&python_root.join(format!("{extension_name}.py")));
-                for pkg_path in &package_dirs {
-                    if pkg_path == &top_level_py && pkg_path.is_file() {
-                        let rel = pkg_path.strip_prefix(&python_root).unwrap_or(pkg_path);
+            }
+        };
+
+        // When `extension-layout` is explicit (anything other than `auto`),
+        // validate against disk/config without probing disk to pick placement.
+        let (placement, include_module_pkg) = match extension_layout {
+            ExtensionLayout::InPackage => {
+                if !is_module_pkg() {
+                    if is_dotted {
                         bail!(
-                            "module-name `{extension_name}` conflicts with Python module `{}` in `python-packages`",
-                            rel.display()
+                            "extension-layout = \"in-package\" requires package `{module_root}` \
+                             for module-name `{module_name}`, which does not exist at `{}`.",
+                            module_pkg_path.display()
+                        );
+                    } else {
+                        bail!(
+                            "extension-layout = \"in-package\" requires `{}` to be a Python \
+                             package directory (containing Python source files), but none was found.",
+                            module_pkg_path.display()
                         );
                     }
                 }
-
-                // Pre-discover top-level stubs (`<ext>.pyi` and `.pyi`/`py.typed`
-                // files under a non-package `<ext>/` dir), excluding any already
-                // covered by `package_dirs`.
-                let mut stubs = Vec::new();
-                let stub_file = python_root.join(format!("{extension_name}.pyi"));
-                if stub_file.is_file()
-                    && !package_dirs
-                        .iter()
-                        .any(|p| p == &stub_file || stub_file.starts_with(p))
-                {
-                    stubs.push(stub_file);
-                }
-                if module_pkg_path.is_dir()
-                    && !package_dirs
-                        .iter()
-                        .any(|p| p == &module_pkg_path || module_pkg_path.starts_with(p))
-                {
-                    stubs.extend(collect_stub_files(&module_pkg_path));
-                }
-
-                crate::ui::status!("🍹 Building a mixed python/rust project");
-                (ExtensionPlacement::TopLevel, stubs)
-            } else {
-                bail!(
-                    "python-source is set to `{}`, but the python module at `{}` \
-                    does not exist. Either create the Python module, specify \
-                    `python-packages`, or remove the `python-source` setting \
-                    from pyproject.toml.",
-                    python_root.display(),
-                    module_pkg_path.display()
-                );
+                (ExtensionPlacement::InPackage(in_package_dir()), true)
             }
-        } else {
-            // Pure-Rust wrapper package (`<ext>/__init__.py` + `<ext>/<ext>.<so>`).
-            // Any extra `python-packages` in flat layout are still preserved in
-            // `python` for full backward compatibility.
-            (ExtensionPlacement::Wrapped, Vec::new())
+            ExtensionLayout::TopLevel => {
+                if is_dotted {
+                    bail!(
+                        "extension-layout = \"top-level\" requires a single-segment \
+                         module-name, got `{module_name}`."
+                    );
+                }
+                if module_pkg_path.join("__init__.py").is_file() {
+                    bail!(
+                        "extension-layout = \"top-level\" conflicts with existing Python package \
+                         at `{}` (contains `__init__.py`, which would shadow the top-level \
+                         extension).",
+                        module_pkg_path.display()
+                    );
+                }
+                (ExtensionPlacement::TopLevel, false)
+            }
+            ExtensionLayout::Wrapped => {
+                if is_dotted {
+                    bail!(
+                        "extension-layout = \"wrapped\" requires a single-segment \
+                         module-name, got `{module_name}`."
+                    );
+                }
+                if module_pkg_path.join("__init__.py").is_file() {
+                    bail!(
+                        "extension-layout = \"wrapped\" conflicts with existing Python package \
+                         at `{}` (contains `__init__.py`, which would collide with the generated \
+                         wrapper package).",
+                        module_pkg_path.display()
+                    );
+                }
+                (ExtensionPlacement::Wrapped, false)
+            }
+            ExtensionLayout::Auto => {
+                if is_module_pkg() {
+                    (ExtensionPlacement::InPackage(in_package_dir()), true)
+                } else if custom_python_source {
+                    if !raw_package_dirs.is_empty() {
+                        if is_dotted {
+                            bail!(
+                                "module-name `{module_name}` refers to package `{module_root}`, \
+                                which does not exist at `{}`.",
+                                module_pkg_path.display()
+                            );
+                        }
+                        (ExtensionPlacement::TopLevel, false)
+                    } else {
+                        bail!(
+                            "python-source is set to `{}`, but the python module at `{}` \
+                            does not exist. Either create the Python module, specify \
+                            `python-packages`, or remove the `python-source` setting \
+                            from pyproject.toml.",
+                            python_root.display(),
+                            module_pkg_path.display()
+                        );
+                    }
+                } else {
+                    // Pure-Rust wrapper package (`<ext>/__init__.py` + `<ext>/<ext>.<so>`).
+                    // Any extra `python-packages` in flat layout are still preserved in
+                    // `python` for full backward compatibility.
+                    (ExtensionPlacement::Wrapped, false)
+                }
+            }
         };
 
-        let python = if !package_dirs.is_empty() {
-            Some(PythonLayout {
-                python_dir: python_root,
-                package_dirs,
-                top_level_stubs,
-            })
+        if include_module_pkg {
+            raw_package_dirs.insert(0, normalize_lexical(&module_pkg_path));
+        }
+        let package_dirs = deduplicate_package_dirs(raw_package_dirs);
+
+        let top_level_stubs = if placement.is_top_level() {
+            // Reject clashes with a top-level `<extension_name>.py` module
+            // (paths are already normalized, so `./_native.py` is caught
+            // while nested `my_pkg/_native.py` is allowed). A listed
+            // `<extension_name>/` directory without `__init__.py` (such as a
+            // stub-only directory) does not shadow `<extension_name>.<so>` and
+            // is allowed; packages with `__init__.py` are rejected above.
+            let top_level_py = normalize_lexical(&python_root.join(format!("{extension_name}.py")));
+            for pkg_path in &package_dirs {
+                if pkg_path == &top_level_py && pkg_path.is_file() {
+                    let rel = pkg_path.strip_prefix(&python_root).unwrap_or(pkg_path);
+                    bail!(
+                        "module-name `{extension_name}` conflicts with Python module `{}` in `python-packages`",
+                        rel.display()
+                    );
+                }
+            }
+
+            // Pre-discover top-level stubs (`<ext>.pyi` and `.pyi`/`py.typed`
+            // files under a non-package `<ext>/` dir), excluding any already
+            // covered by `package_dirs`.
+            let mut stubs = Vec::new();
+            let stub_file = python_root.join(format!("{extension_name}.pyi"));
+            if stub_file.is_file()
+                && !package_dirs
+                    .iter()
+                    .any(|p| p == &stub_file || stub_file.starts_with(p))
+            {
+                stubs.push(stub_file);
+            }
+            if module_pkg_path.is_dir()
+                && !package_dirs
+                    .iter()
+                    .any(|p| p == &module_pkg_path || module_pkg_path.starts_with(p))
+            {
+                stubs.extend(collect_stub_files(&module_pkg_path));
+            }
+            stubs
         } else {
-            None
+            Vec::new()
         };
+
+        if matches!(placement, ExtensionPlacement::InPackage(_))
+            || (placement.is_top_level() && !package_dirs.is_empty())
+        {
+            crate::ui::status!("🍹 Building a mixed python/rust project");
+        }
+
+        let python =
+            if custom_python_source || !package_dirs.is_empty() || !top_level_stubs.is_empty() {
+                Some(PythonLayout {
+                    python_dir: python_root,
+                    package_dirs,
+                    top_level_stubs,
+                })
+            } else {
+                None
+            };
 
         debug!(
             project_root = %project_root.display(),
@@ -1559,19 +1606,325 @@ module-name = "_native"
     }
 
     #[test]
-    fn normalize_lexical_handles_relative_parent_root_clamping_and_curdir() {
+    fn explicit_extension_layout_values_validation_and_stray_file_immunity() {
+        let pyproject = |extra: &str| -> PyProjectToml {
+            toml::from_str(&format!(
+                "[build-system]\nrequires = [\"maturin\"]\nbuild-backend = \"maturin\"\n[tool.maturin]\n{extra}\n"
+            ))
+            .unwrap()
+        };
+
+        // --- 1. `top-level` ---
+        // 1a. Pure Rust bare `<ext>.so` (#3204): no `python-source`, no `python-packages`.
+        let pure_top = tempfile::tempdir().unwrap();
+        let pp = pyproject("module-name = \"_native\"\nextension-layout = \"top-level\"");
+        let layout =
+            ProjectLayout::resolve_from_pyproject(pure_top.path(), "_native", Some(&pp)).unwrap();
+        assert_eq!(layout.placement, ExtensionPlacement::TopLevel);
+        assert_eq!(layout.module_dir(), Path::new(""));
+        assert_eq!(layout.artifact_dir(false), Path::new(""));
+        // CFFI/UniFFI place their generated `<ext>/` package at wheel root for `top-level`.
+        assert_eq!(layout.artifact_dir(true), Path::new("_native"));
+        assert!(layout.python_package_dirs().is_empty());
+        assert!(layout.python.is_none());
+
+        // Pre-existing stub `_native.pyi` is surfaced for pure-Rust `top-level` without adding packages.
+        fs::write(pure_top.path().join("_native.pyi"), "def f() -> int: ...\n").unwrap();
+        let layout_with_stub =
+            ProjectLayout::resolve_from_pyproject(pure_top.path(), "_native", Some(&pp)).unwrap();
+        assert_eq!(layout_with_stub.placement, ExtensionPlacement::TopLevel);
+        assert!(layout_with_stub.python_package_dirs().is_empty());
         assert_eq!(
-            normalize_lexical(Path::new("../../x")),
-            Path::new("../../x")
+            layout_with_stub.top_level_stubs(),
+            &[normalize_lexical(&pure_top.path().join("_native.pyi"))]
         );
-        assert_eq!(normalize_lexical(Path::new("../a/../b")), Path::new("../b"));
-        assert_eq!(normalize_lexical(Path::new("/a/../../x")), Path::new("/x"));
+
+        // Stray `<ext>/` directory without `__init__.py` (containing `.py` and `.DS_Store`)
+        // cannot flip `top-level` into `in-package` and is not added to `python_package_dirs`.
+        fs::create_dir_all(pure_top.path().join("_native")).unwrap();
+        fs::write(pure_top.path().join("_native/helper.py"), "X = 2\n").unwrap();
+        fs::write(pure_top.path().join("_native/.DS_Store"), b"junk").unwrap();
+        let layout_with_stray =
+            ProjectLayout::resolve_from_pyproject(pure_top.path(), "_native", Some(&pp)).unwrap();
+        assert_eq!(layout_with_stray.placement, ExtensionPlacement::TopLevel);
+        assert!(layout_with_stray.python_package_dirs().is_empty());
+
+        // Listing a stub-only `<ext>/` directory (no `__init__.py`) in `python-packages`
+        // does not shadow the extension and succeeds under both `auto` and explicit `top-level`,
+        // without duplicating its stubs into `top_level_stubs()`.
+        let listed_stub_dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(listed_stub_dir.path().join("src/my_pkg")).unwrap();
+        fs::write(listed_stub_dir.path().join("src/my_pkg/__init__.py"), "").unwrap();
+        fs::create_dir_all(listed_stub_dir.path().join("src/_native")).unwrap();
+        fs::write(
+            listed_stub_dir.path().join("src/_native/__init__.pyi"),
+            "def f() -> int: ...\n",
+        )
+        .unwrap();
+        let norm_stub_src = listed_stub_dir
+            .path()
+            .join("src")
+            .normalize()
+            .unwrap()
+            .into_path_buf();
+        for extra_layout in ["", "\nextension-layout = \"top-level\""] {
+            let pp_listed_stubs = pyproject(&format!(
+                "python-source = \"src\"\npython-packages = [\"my_pkg\", \"_native\"]\nmodule-name = \"_native\"{extra_layout}"
+            ));
+            let resolved = ProjectLayout::resolve_from_pyproject(
+                listed_stub_dir.path(),
+                "_native",
+                Some(&pp_listed_stubs),
+            )
+            .unwrap();
+            assert_eq!(resolved.placement, ExtensionPlacement::TopLevel);
+            assert_eq!(
+                resolved.python_package_dirs(),
+                &[norm_stub_src.join("my_pkg"), norm_stub_src.join("_native")]
+            );
+            assert!(resolved.top_level_stubs().is_empty());
+        }
+
+        // An existing `<ext>/__init__.py` package shadows a top-level extension and is rejected.
+        fs::write(pure_top.path().join("_native/__init__.py"), "SHADOW = 1\n").unwrap();
+        let err = ProjectLayout::resolve_from_pyproject(pure_top.path(), "_native", Some(&pp))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "extension-layout = \"top-level\" conflicts with existing Python package"
+            ),
+            "unexpected error: {err}"
+        );
+        // Same when also listed in `python-packages` under `python-source`.
+        let pkg_clash = tempfile::tempdir().unwrap();
+        fs::create_dir_all(pkg_clash.path().join("src/_native")).unwrap();
+        fs::write(pkg_clash.path().join("src/_native/__init__.py"), "").unwrap();
+        let pp_pkg_clash = pyproject(
+            "python-source = \"src\"\npython-packages = [\"_native\"]\nmodule-name = \"_native\"\nextension-layout = \"top-level\"",
+        );
+        let err =
+            ProjectLayout::resolve_from_pyproject(pkg_clash.path(), "_native", Some(&pp_pkg_clash))
+                .unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "extension-layout = \"top-level\" conflicts with existing Python package"
+            ),
+            "unexpected error: {err}"
+        );
+
+        // 1b. Flat layout with `python-packages` (no `python-source` required when explicit).
+        let flat_top = tempfile::tempdir().unwrap();
+        fs::create_dir_all(flat_top.path().join("helpers")).unwrap();
+        fs::write(flat_top.path().join("helpers/__init__.py"), "").unwrap();
+        fs::write(flat_top.path().join("_native.py"), "").unwrap();
+        let pp_flat = pyproject(
+            "python-packages = [\"helpers\"]\nmodule-name = \"_native\"\nextension-layout = \"top-level\"",
+        );
+        let flat_layout =
+            ProjectLayout::resolve_from_pyproject(flat_top.path(), "_native", Some(&pp_flat))
+                .unwrap();
+        assert_eq!(flat_layout.placement, ExtensionPlacement::TopLevel);
         assert_eq!(
-            normalize_lexical(Path::new("./a/./b/../c")),
-            Path::new("a/c")
+            flat_layout.python_package_dirs(),
+            &[normalize_lexical(&flat_top.path().join("helpers"))]
         );
-        assert_eq!(normalize_lexical(Path::new(".")), Path::new("."));
-        assert_eq!(normalize_lexical(Path::new("a/..")), Path::new("."));
-        assert_eq!(normalize_lexical(Path::new("")), Path::new(""));
+
+        // 1c. `python-source` set with no `python-packages` works under explicit `top-level`
+        //     and preserves `python_dir()` so `[tool.maturin] include` patterns still resolve
+        //     relative to `python-source`.
+        let src_only_top = tempfile::tempdir().unwrap();
+        fs::create_dir_all(src_only_top.path().join("src")).unwrap();
+        let norm_src_only = src_only_top
+            .path()
+            .join("src")
+            .normalize()
+            .unwrap()
+            .into_path_buf();
+        let pp_src_only = pyproject(
+            "python-source = \"src\"\nmodule-name = \"_native\"\nextension-layout = \"top-level\"",
+        );
+        let src_only_layout = ProjectLayout::resolve_from_pyproject(
+            src_only_top.path(),
+            "_native",
+            Some(&pp_src_only),
+        )
+        .unwrap();
+        assert_eq!(src_only_layout.placement, ExtensionPlacement::TopLevel);
+        assert!(src_only_layout.python_package_dirs().is_empty());
+        assert_eq!(src_only_layout.python_dir(), Some(norm_src_only.as_path()));
+
+        // 1d. `top-level` errors: dotted `module-name` and `<ext>.py` clash (including `./<ext>.py`).
+        let err =
+            ProjectLayout::resolve_from_pyproject(pure_top.path(), "my_pkg._native", Some(&pp))
+                .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("extension-layout = \"top-level\" requires a single-segment"),
+            "unexpected error: {err}"
+        );
+        for clash_entry in ["_native.py", "./_native.py"] {
+            let pp_clash = pyproject(&format!(
+                "python-packages = [\"helpers\", \"{clash_entry}\"]\nmodule-name = \"_native\"\nextension-layout = \"top-level\""
+            ));
+            let err =
+                ProjectLayout::resolve_from_pyproject(flat_top.path(), "_native", Some(&pp_clash))
+                    .unwrap_err();
+            assert!(
+                err.to_string().contains("conflicts with Python module"),
+                "unexpected error for {clash_entry}: {err}"
+            );
+        }
+
+        // --- 2. `wrapped` ---
+        let wrapped_dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(wrapped_dir.path().join("helpers")).unwrap();
+        fs::write(wrapped_dir.path().join("helpers/__init__.py"), "").unwrap();
+        // Stray `<ext>/` dir with `.py` (no `__init__.py`) and `.DS_Store` cannot flip `wrapped`
+        // and is not included as a package.
+        fs::create_dir_all(wrapped_dir.path().join("_native/scripts")).unwrap();
+        fs::write(
+            wrapped_dir.path().join("_native/scripts/check.py"),
+            "x = 1\n",
+        )
+        .unwrap();
+        fs::write(wrapped_dir.path().join("_native/.DS_Store"), b"junk").unwrap();
+        let pp_wrapped = pyproject(
+            "python-packages = [\"helpers\"]\nmodule-name = \"_native\"\nextension-layout = \"wrapped\"",
+        );
+        let wrapped_layout =
+            ProjectLayout::resolve_from_pyproject(wrapped_dir.path(), "_native", Some(&pp_wrapped))
+                .unwrap();
+        assert_eq!(wrapped_layout.placement, ExtensionPlacement::Wrapped);
+        assert_eq!(wrapped_layout.module_dir(), Path::new("_native"));
+        // CFFI/UniFFI also place their generated `<ext>/` package at wheel root for `wrapped`.
+        assert_eq!(wrapped_layout.artifact_dir(true), Path::new("_native"));
+        assert_eq!(
+            wrapped_layout.python_package_dirs(),
+            &[normalize_lexical(&wrapped_dir.path().join("helpers"))]
+        );
+
+        // `wrapped` errors: dotted `module-name` and colliding `<module_root>/__init__.py`.
+        let err = ProjectLayout::resolve_from_pyproject(
+            wrapped_dir.path(),
+            "helpers._native",
+            Some(&pp_wrapped),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("extension-layout = \"wrapped\" requires a single-segment"),
+            "unexpected error: {err}"
+        );
+        fs::write(wrapped_dir.path().join("_native/__init__.py"), "").unwrap();
+        let err =
+            ProjectLayout::resolve_from_pyproject(wrapped_dir.path(), "_native", Some(&pp_wrapped))
+                .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("extension-layout = \"wrapped\" conflicts with existing Python package"),
+            "unexpected error: {err}"
+        );
+
+        // --- 3. `in-package` ---
+        let in_pkg_dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(in_pkg_dir.path().join("src/my_pkg")).unwrap();
+        fs::write(in_pkg_dir.path().join("src/my_pkg/__init__.py"), "").unwrap();
+        fs::create_dir_all(in_pkg_dir.path().join("src/helpers")).unwrap();
+        fs::write(in_pkg_dir.path().join("src/helpers/__init__.py"), "").unwrap();
+        // Implicit `<module_root>` discovery stays the same as `auto`: `my_pkg` need not be in `python-packages`.
+        let pp_in_pkg = pyproject(
+            "python-source = \"src\"\npython-packages = [\"helpers\"]\nextension-layout = \"in-package\"",
+        );
+        let single_in_pkg =
+            ProjectLayout::resolve_from_pyproject(in_pkg_dir.path(), "my_pkg", Some(&pp_in_pkg))
+                .unwrap();
+        assert_eq!(
+            single_in_pkg.placement,
+            ExtensionPlacement::InPackage(PathBuf::from("my_pkg"))
+        );
+        // CFFI/UniFFI nest `<dir>/<ext>/` for `in-package`.
+        assert_eq!(single_in_pkg.artifact_dir(true), Path::new("my_pkg/my_pkg"));
+        let norm_src = in_pkg_dir
+            .path()
+            .join("src")
+            .normalize()
+            .unwrap()
+            .into_path_buf();
+        assert_eq!(
+            single_in_pkg.python_package_dirs(),
+            &[norm_src.join("my_pkg"), norm_src.join("helpers")]
+        );
+
+        // Dotted `module-name` with `in-package` (including PEP 420 empty namespace dir).
+        fs::create_dir_all(in_pkg_dir.path().join("src/ns_pkg")).unwrap();
+        let dotted_in_pkg = ProjectLayout::resolve_from_pyproject(
+            in_pkg_dir.path(),
+            "ns_pkg.sub._native",
+            Some(&pp_in_pkg),
+        )
+        .unwrap();
+        assert_eq!(
+            dotted_in_pkg.placement,
+            ExtensionPlacement::InPackage(PathBuf::from("ns_pkg/sub"))
+        );
+        assert_eq!(
+            dotted_in_pkg.artifact_dir(true),
+            Path::new("ns_pkg/sub/_native")
+        );
+
+        // `in-package` errors:
+        // - single-segment when `<module_root>/` is missing
+        let err = ProjectLayout::resolve_from_pyproject(
+            in_pkg_dir.path(),
+            "missing_pkg",
+            Some(&pp_in_pkg),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("extension-layout = \"in-package\" requires"),
+            "unexpected error: {err}"
+        );
+        // - single-segment when `<module_root>/` has only stubs / `.DS_Store` (not a Python package)
+        fs::create_dir_all(in_pkg_dir.path().join("src/stub_only")).unwrap();
+        fs::write(
+            in_pkg_dir.path().join("src/stub_only/__init__.pyi"),
+            "def f() -> int: ...\n",
+        )
+        .unwrap();
+        fs::write(in_pkg_dir.path().join("src/stub_only/.DS_Store"), b"junk").unwrap();
+        let err =
+            ProjectLayout::resolve_from_pyproject(in_pkg_dir.path(), "stub_only", Some(&pp_in_pkg))
+                .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("extension-layout = \"in-package\" requires"),
+            "unexpected error: {err}"
+        );
+        // - dotted when `<module_root>/` is missing
+        let err = ProjectLayout::resolve_from_pyproject(
+            in_pkg_dir.path(),
+            "missing_pkg._native",
+            Some(&pp_in_pkg),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("extension-layout = \"in-package\" requires package `missing_pkg`"),
+            "unexpected error: {err}"
+        );
+
+        // --- 4. `auto` matches default ---
+        let pp_auto = pyproject("extension-layout = \"auto\"");
+        assert_eq!(
+            ProjectLayout::resolve_from_pyproject(
+                wrapped_dir.path(),
+                "nonexistent",
+                Some(&pp_auto)
+            )
+            .unwrap()
+            .placement,
+            ExtensionPlacement::Wrapped
+        );
     }
 }

@@ -15,7 +15,8 @@ use crate::PathWriter;
 use crate::VirtualWriter;
 use crate::archive_source::{ArchiveSource, FileSourceData};
 use crate::module_writer::{
-    ModuleWriterInternal, file_permission_mode, permission_is_executable, write_python_part,
+    ModuleWriterInternal, file_permission_mode, permission_is_executable, write_included_files,
+    write_python_packages,
 };
 use walkdir::WalkDir;
 
@@ -84,6 +85,20 @@ pub(crate) struct GeneratorOutput {
     /// Additional files to be installed (e.g. __init__.py)
     /// The provided PathBuf should be relative to the archive root
     additional_files: HashMap<PathBuf, ArchiveSource>,
+}
+
+#[cfg(test)]
+impl GeneratorOutput {
+    pub(crate) fn for_test(
+        artifact_target: ArtifactTarget,
+        additional_files: HashMap<PathBuf, ArchiveSource>,
+    ) -> Self {
+        Self {
+            artifact_target,
+            artifact_source_override: None,
+            additional_files,
+        }
+    }
 }
 
 enum InstallDest<'writer, 'base, W: ModuleWriterInternal> {
@@ -440,15 +455,21 @@ where
     W: ModuleWriterInternal,
     A: Borrow<BuildArtifact>,
 {
-    // 1. Install the python files
+    // 1. Install the python packages and wheel `include` files
     if !context.project.editable {
-        write_python_part(
+        write_python_packages(
+            writer,
+            &context.project.project_layout,
+            &context.project.target_dir,
+            context.artifact.generate_stubs,
+        )
+        .context("Failed to add the python module to the package")?;
+        write_included_files(
             writer,
             &context.project.project_layout,
             context.project.pyproject_toml.as_ref(),
-            &context.project.target_dir,
         )
-        .context("Failed to add the python module to the package")?;
+        .context("Failed to add included files to the package")?;
     }
 
     let python_dir = context.project.project_layout.python_dir();
@@ -502,7 +523,17 @@ where
                 }
             }
         }
-        crate::ExtensionPlacement::TopLevel if !context.project.editable => {
+        // Include pre-existing top-level stubs in non-editable wheels, and also
+        // in editable wheels when there are no Python packages (because no `.pth`
+        // file is emitted to expose `python_dir` on `sys.path`).
+        crate::ExtensionPlacement::TopLevel
+            if !context.project.editable
+                || context
+                    .project
+                    .project_layout
+                    .python_package_dirs()
+                    .is_empty() =>
+        {
             if let Some(python_dir) = python_dir {
                 for stub_file in context.project.project_layout.top_level_stubs() {
                     let rel = stub_file.strip_prefix(python_dir)?;

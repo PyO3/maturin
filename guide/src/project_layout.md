@@ -150,13 +150,22 @@ my-rust-and-python-project
 ```
 #### Import Rust as a top-level module
 
-The extension does not have to live inside a Python package. To place a compiled extension at the root of the wheel alongside your Python packages, set **both** `python-source` (e.g. `"src"`, or `"."` for a flat layout) and `python-packages`, and set `module-name` to a single top-level name without a matching Python package directory:
+The extension does not have to live inside a Python package. To place a compiled extension directly at the root of the wheel (without a generated `<ext>/__init__.py` wrapper package), set `extension-layout = "top-level"` with a single-segment `module-name`:
+
+```toml
+[tool.maturin]
+module-name = "_my_project"
+extension-layout = "top-level"
+```
+
+This works both for pure-Rust projects (producing a bare `_my_project.<so>` at the wheel root) and alongside Python packages via `python-packages` (with or without `python-source`):
 
 ```toml
 [tool.maturin]
 python-source = "src"
 python-packages = ["my_project"]
 module-name = "_my_project"
+extension-layout = "top-level" # optional when both python-source and python-packages are set
 ```
 
 ```text
@@ -164,6 +173,12 @@ my_project/__init__.py
 _my_project.cpython-312-x86_64-linux-gnu.so
 _my_project.pyi  # optional hand-written or generated stub
 ```
+
+> **Note**
+>
+> Type stubs for a top-level single-file module (`<ext>.pyi`) are outside PEP 561. Pyright uses them, but mypy ignores them for installed packages. If you need mypy support for your extension's type stubs, keep the extension inside a package (either `"in-package"` or `"wrapped"`).
+
+You can also set `extension-layout` to `"wrapped"` or `"in-package"` to enforce a layout explicitly instead of relying on `"auto"` inference (see [`extension-layout`](./config.md#extension-layout)).
 
 #### Import Rust as a submodule of your project
 

@@ -1848,4 +1848,720 @@ module-name = "_native"
         assert!(names.contains("_native/sub.pyi"));
         assert!(names.contains("my_pkg/__init__.py"));
     }
+
+    struct CffiStylePackageGenerator<'a> {
+        interpreter: &'a PythonInterpreter,
+    }
+
+    impl crate::binding_generator::BindingGenerator for CffiStylePackageGenerator<'_> {
+        fn generate_bindings(
+            &mut self,
+            context: &BuildContext,
+            _artifact: &BuildArtifact,
+            _module: &Path,
+        ) -> anyhow::Result<crate::binding_generator::GeneratorOutput> {
+            use crate::archive_source::{ArchiveSource, GeneratedSourceData};
+            use crate::binding_generator::{ArtifactTarget, GeneratorOutput};
+
+            let layout = &context.project.project_layout;
+            let so_name = self.interpreter.get_library_name(&layout.extension_name);
+            let base = layout.artifact_dir(true);
+            let mut additional_files = HashMap::new();
+            for (name, data) in [
+                ("__init__.py", "from .ffi import *\n"),
+                ("ffi.py", "X = 1\n"),
+            ] {
+                additional_files.insert(
+                    base.join(name),
+                    ArchiveSource::Generated(GeneratedSourceData {
+                        data: data.as_bytes().to_vec(),
+                        path: None,
+                        executable: false,
+                    }),
+                );
+            }
+            Ok(GeneratorOutput::for_test(
+                ArtifactTarget::ExtensionModule(base.join(so_name)),
+                additional_files,
+            ))
+        }
+    }
+
+    fn sample_stub_files() -> HashMap<PathBuf, String> {
+        HashMap::from([
+            (
+                PathBuf::from("__init__.pyi"),
+                "def f() -> int: ...\n".into(),
+            ),
+            (PathBuf::from("sub.pyi"), "def g() -> int: ...\n".into()),
+        ])
+    }
+
+    struct EditableLayoutHarness {
+        tmp: tempfile::TempDir,
+        dummy_cdylib: PathBuf,
+        out_dir: PathBuf,
+        target: Target,
+        interp: PythonInterpreter,
+        tag: crate::WheelTag,
+    }
+
+    impl EditableLayoutHarness {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let dummy_cdylib = tmp.path().join("lib_native.so");
+            fs_err::write(&dummy_cdylib, b"\x7fELFdummy").unwrap();
+
+            let out_dir = tmp.path().join("cargo_out_dir");
+            fs_err::create_dir_all(&out_dir).unwrap();
+            fs_err::write(out_dir.join("pkg_gen.py"), "PKG_GEN = 1\n").unwrap();
+            fs_err::write(out_dir.join("native_gen.py"), "NATIVE_GEN = 1\n").unwrap();
+            fs_err::write(out_dir.join("notice.txt"), "NOTICE\n").unwrap();
+
+            let target = Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
+            let interp = linux_cpython(&target, 12, "", Some("x86_64-linux-gnu"));
+            let tag = crate::WheelTag::new(
+                ["cp312".to_string()],
+                ["cp312".to_string()],
+                ["linux_x86_64".to_string()],
+            );
+            Self {
+                tmp,
+                dummy_cdylib,
+                out_dir,
+                target,
+                interp,
+                tag,
+            }
+        }
+
+        fn project_dir(&self, name: &str) -> PathBuf {
+            let dir = self.tmp.path().join(name);
+            fs_err::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        fn run_editable_with<F, G>(
+            &self,
+            pkg_root: &Path,
+            module_name: &str,
+            pyproject_toml: &str,
+            expected_placement: crate::ExtensionPlacement,
+            generate_stubs: bool,
+            make_generator: F,
+        ) -> (ProjectLayout, std::collections::BTreeSet<String>)
+        where
+            F: FnOnce(std::rc::Rc<tempfile::TempDir>) -> anyhow::Result<G>,
+            G: crate::binding_generator::BindingGenerator,
+        {
+            let pyproject_path = pkg_root.join("pyproject.toml");
+            fs_err::write(&pyproject_path, pyproject_toml).unwrap();
+            let pyproject = crate::PyProjectToml::new(&pyproject_path).unwrap();
+
+            let before =
+                ProjectLayout::resolve_from_pyproject(pkg_root, module_name, Some(&pyproject))
+                    .unwrap();
+            assert_eq!(before.placement, expected_placement);
+
+            let mut ctx = synthetic_pyo3_context(
+                pkg_root,
+                self.target.clone(),
+                None,
+                vec![self.interp.clone()],
+            );
+            ctx.project.project_layout = before.clone();
+            ctx.project.pyproject_toml_path = pyproject_path;
+            ctx.project.pyproject_toml = Some(pyproject.clone());
+            ctx.project.metadata24 =
+                Metadata24::new("demo-pkg".to_string(), Version::new([0, 1, 0]));
+            ctx.project.crate_name = "demo-pkg".to_string();
+            ctx.project.module_name = module_name.to_string();
+            ctx.project.editable = true;
+            ctx.project.target_dir = self.tmp.path().join("target");
+            ctx.artifact.out = self
+                .tmp
+                .path()
+                .join("wheels")
+                .join(pkg_root.file_name().unwrap().to_string_lossy().into_owned());
+            ctx.artifact.generate_stubs = generate_stubs;
+
+            let mut audited = [AuditedArtifact {
+                artifact: BuildArtifact {
+                    path: self.dummy_cdylib.clone(),
+                    import_lib_path: None,
+                    debuginfo_path: None,
+                    linked_paths: Vec::new(),
+                    thin_artifacts: Vec::new(),
+                    staging: CargoOutputState::NotStaged,
+                },
+                external_libs: Vec::new(),
+                arch_requirements: HashMap::new(),
+            }];
+            let out_dirs = HashMap::from([("demo-pkg".to_string(), self.out_dir.clone())]);
+            let wheel_path = BuildOrchestrator::new(&ctx)
+                .write_wheel(
+                    &self.tag,
+                    &mut audited,
+                    Some(&self.interp),
+                    make_generator,
+                    &None,
+                    &out_dirs,
+                )
+                .unwrap();
+
+            let after =
+                ProjectLayout::resolve_from_pyproject(pkg_root, module_name, Some(&pyproject))
+                    .unwrap();
+            assert_eq!(
+                after,
+                before,
+                "editable build mutated resolved layout for {}",
+                pkg_root.display()
+            );
+
+            let wheel = zip::ZipArchive::new(fs_err::File::open(&wheel_path).unwrap()).unwrap();
+            let wheel_names = wheel
+                .file_names()
+                .map(|n| n.unwrap().into_owned())
+                .collect();
+            (before, wheel_names)
+        }
+
+        fn run_editable_pyo3(
+            &self,
+            pkg_root: &Path,
+            module_name: &str,
+            pyproject_toml: &str,
+            expected_placement: crate::ExtensionPlacement,
+        ) -> (ProjectLayout, std::collections::BTreeSet<String>) {
+            self.run_editable_with(
+                pkg_root,
+                module_name,
+                pyproject_toml,
+                expected_placement,
+                true,
+                |td| {
+                    Ok(Pyo3BindingGenerator::new_version_specific(&self.interp, td)
+                        .with_stub_files(sample_stub_files()))
+                },
+            )
+        }
+
+        fn run_editable_cffi_style(
+            &self,
+            pkg_root: &Path,
+            module_name: &str,
+            pyproject_toml: &str,
+            expected_placement: crate::ExtensionPlacement,
+        ) -> (ProjectLayout, std::collections::BTreeSet<String>) {
+            self.run_editable_with(
+                pkg_root,
+                module_name,
+                pyproject_toml,
+                expected_placement,
+                false,
+                |_| {
+                    Ok(CffiStylePackageGenerator {
+                        interpreter: &self.interp,
+                    })
+                },
+            )
+        }
+    }
+
+    fn write_disk_stubs(layout: &ProjectLayout, output_root: &Path) {
+        for (rel, content) in
+            crate::binding_generator::layout_stub_files(layout, sample_stub_files())
+        {
+            let dest = output_root.join(rel);
+            fs_err::create_dir_all(dest.parent().unwrap()).unwrap();
+            fs_err::write(dest, content).unwrap();
+        }
+    }
+
+    #[test]
+    fn editable_build_preserves_wrapped_pure_rust_layout() {
+        let h = EditableLayoutHarness::new();
+        let pkg_root = h.project_dir("wrapped_pure");
+        let pyproject = r#"
+[build-system]
+requires = ["maturin"]
+build-backend = "maturin"
+[project]
+name = "demo-pkg"
+version = "0.1.0"
+[tool.maturin]
+module-name = "_native"
+include = [
+    { path = "native_gen.py", from = "out-dir", to = "_native" },
+    { path = "notice.txt", from = "out-dir", to = "" },
+]
+"#;
+        let (before, wheel) = h.run_editable_pyo3(
+            &pkg_root,
+            "_native",
+            pyproject,
+            crate::ExtensionPlacement::Wrapped,
+        );
+        assert!(wheel.contains("_native/__init__.py"));
+        assert!(wheel.contains("_native/_native.cpython-312-x86_64-linux-gnu.so"));
+        assert!(wheel.contains("_native/__init__.pyi"));
+        assert!(wheel.contains("_native/sub.pyi"));
+        assert!(wheel.contains("_native/py.typed"));
+        assert!(wheel.contains("_native/native_gen.py"));
+        assert!(wheel.contains("notice.txt"));
+
+        // Standalone `maturin generate-stubs` writing to project_root also preserves Wrapped.
+        write_disk_stubs(&before, &pkg_root);
+        let parsed = crate::PyProjectToml::new(pkg_root.join("pyproject.toml")).unwrap();
+        assert_eq!(
+            ProjectLayout::resolve_from_pyproject(&pkg_root, "_native", Some(&parsed)).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn editable_build_preserves_wrapped_with_python_packages_layout() {
+        let h = EditableLayoutHarness::new();
+        let pkg_root = h.project_dir("wrapped_compat");
+        fs_err::create_dir_all(pkg_root.join("helpers")).unwrap();
+        fs_err::write(pkg_root.join("helpers/__init__.py"), "").unwrap();
+        let pyproject = r#"
+[build-system]
+requires = ["maturin"]
+build-backend = "maturin"
+[project]
+name = "demo-pkg"
+version = "0.1.0"
+[tool.maturin]
+python-packages = ["helpers"]
+module-name = "_native"
+include = [
+    { path = "pkg_gen.py", from = "out-dir", to = "helpers" },
+    { path = "native_gen.py", from = "out-dir", to = "_native" },
+    { path = "notice.txt", from = "out-dir", to = "" },
+]
+"#;
+        // OUT_DIR includes targeting `_native/` must stay in the editable wheel archive and
+        // not land on disk (which would flip the next resolve from Wrapped to InPackage).
+        let (_, wheel) = h.run_editable_pyo3(
+            &pkg_root,
+            "_native",
+            pyproject,
+            crate::ExtensionPlacement::Wrapped,
+        );
+        assert!(!pkg_root.join("_native").exists());
+        assert!(wheel.contains("_native/__init__.py"));
+        assert!(wheel.contains("_native/native_gen.py"));
+        assert!(wheel.contains("helpers/pkg_gen.py"));
+    }
+
+    #[test]
+    fn editable_build_preserves_in_package_layout() {
+        let h = EditableLayoutHarness::new();
+        let pkg_root = h.project_dir("in_package");
+        fs_err::create_dir_all(pkg_root.join("src/my_pkg")).unwrap();
+        fs_err::write(pkg_root.join("src/my_pkg/__init__.py"), "").unwrap();
+        let pyproject = r#"
+[build-system]
+requires = ["maturin"]
+build-backend = "maturin"
+[project]
+name = "demo-pkg"
+version = "0.1.0"
+[tool.maturin]
+python-source = "src"
+module-name = "my_pkg._native"
+include = [
+    { path = "pkg_gen.py", from = "out-dir", to = "my_pkg" },
+    { path = "notice.txt", from = "out-dir", to = "" },
+]
+"#;
+        let expected = crate::ExtensionPlacement::InPackage(PathBuf::from("my_pkg"));
+        let (before, _) =
+            h.run_editable_pyo3(&pkg_root, "my_pkg._native", pyproject, expected.clone());
+        assert!(
+            pkg_root
+                .join("src/my_pkg/_native.cpython-312-x86_64-linux-gnu.so")
+                .is_file()
+        );
+        assert!(pkg_root.join("src/my_pkg/_native/__init__.pyi").is_file());
+        assert!(pkg_root.join("src/my_pkg/_native/sub.pyi").is_file());
+        assert!(pkg_root.join("src/my_pkg/pkg_gen.py").is_file());
+
+        // CFFI/UniFFI-style generated package under `src/my_pkg/_native/` also preserves layout.
+        let (after_cffi, _) =
+            h.run_editable_cffi_style(&pkg_root, "my_pkg._native", pyproject, expected);
+        assert_eq!(after_cffi, before);
+    }
+
+    #[test]
+    fn editable_build_preserves_top_level_layout() {
+        let h = EditableLayoutHarness::new();
+        let pkg_root = h.project_dir("top_level");
+        fs_err::create_dir_all(pkg_root.join("src/my_pkg")).unwrap();
+        fs_err::write(pkg_root.join("src/my_pkg/__init__.py"), "").unwrap();
+        let pyproject = r#"
+[build-system]
+requires = ["maturin"]
+build-backend = "maturin"
+[project]
+name = "demo-pkg"
+version = "0.1.0"
+[tool.maturin]
+python-source = "src"
+python-packages = ["my_pkg"]
+module-name = "_native"
+include = [
+    { path = "pkg_gen.py", from = "out-dir", to = "my_pkg" },
+    { path = "native_gen.py", from = "out-dir", to = "_native" },
+    { path = "notice.txt", from = "out-dir", to = "" },
+]
+"#;
+        let (before, wheel) = h.run_editable_pyo3(
+            &pkg_root,
+            "_native",
+            pyproject,
+            crate::ExtensionPlacement::TopLevel,
+        );
+        assert!(pkg_root.join("src/my_pkg/pkg_gen.py").is_file());
+        assert!(!pkg_root.join("src/_native").exists());
+        assert!(wheel.contains("_native.cpython-312-x86_64-linux-gnu.so"));
+        assert!(wheel.contains("_native/__init__.pyi"));
+        assert!(wheel.contains("_native/sub.pyi"));
+        assert!(wheel.contains("_native/native_gen.py"));
+        assert!(wheel.contains("notice.txt"));
+
+        // CFFI/UniFFI-style generated package stays in the wheel and preserves TopLevel.
+        let (_, cffi_wheel) = h.run_editable_cffi_style(
+            &pkg_root,
+            "_native",
+            pyproject,
+            crate::ExtensionPlacement::TopLevel,
+        );
+        assert!(!pkg_root.join("src/_native").exists());
+        assert!(cffi_wheel.contains("_native/__init__.py"));
+        assert!(cffi_wheel.contains("_native/ffi.py"));
+
+        // Standalone `maturin generate-stubs -o src` writes multi-file stubs into `src/_native/`;
+        // placement and package dirs stay identical while stubs are surfaced for wheel packaging,
+        // and a subsequent editable build keeps that resolved layout unchanged.
+        write_disk_stubs(&before, &pkg_root.join("src"));
+        let parsed = crate::PyProjectToml::new(pkg_root.join("pyproject.toml")).unwrap();
+        let after_disk_stubs =
+            ProjectLayout::resolve_from_pyproject(&pkg_root, "_native", Some(&parsed)).unwrap();
+        assert_eq!(after_disk_stubs.placement, before.placement);
+        assert_eq!(after_disk_stubs.python_dir(), before.python_dir());
+        assert_eq!(
+            after_disk_stubs.python_package_dirs(),
+            before.python_package_dirs()
+        );
+        assert_eq!(after_disk_stubs.module_dir(), before.module_dir());
+        assert_eq!(
+            after_disk_stubs.editable_extension_dir(),
+            before.editable_extension_dir()
+        );
+        assert_eq!(after_disk_stubs.top_level_stubs().len(), 2);
+        let (after_second_editable, _) = h.run_editable_pyo3(
+            &pkg_root,
+            "_native",
+            pyproject,
+            crate::ExtensionPlacement::TopLevel,
+        );
+        assert_eq!(after_second_editable, after_disk_stubs);
+    }
+
+    #[test]
+    fn pure_rust_explicit_top_level_extension_builds_bare_wheel_and_editable_without_pth() {
+        let h = EditableLayoutHarness::new();
+        let pkg_root = h.project_dir("pure_rust_top_level");
+        fs_err::write(pkg_root.join("_native.pyi"), "def f() -> int: ...\n").unwrap();
+        let pyproject = r#"
+[build-system]
+requires = ["maturin"]
+build-backend = "maturin"
+[project]
+name = "demo-pkg"
+version = "0.1.0"
+[tool.maturin]
+module-name = "_native"
+extension-layout = "top-level"
+"#;
+        // 1. Editable build without auto stub generation: bare extension and hand-written
+        //    `_native.pyi` both go into the editable wheel (no wrapper, no stray `.pth`).
+        let (before, editable_wheel) = h.run_editable_with(
+            &pkg_root,
+            "_native",
+            pyproject,
+            crate::ExtensionPlacement::TopLevel,
+            false,
+            |td| Ok(Pyo3BindingGenerator::new_version_specific(&h.interp, td)),
+        );
+        assert!(editable_wheel.contains("_native.cpython-312-x86_64-linux-gnu.so"));
+        assert!(editable_wheel.contains("_native.pyi"));
+        assert!(!editable_wheel.contains("_native/__init__.py"));
+        assert!(
+            !editable_wheel.iter().any(|name| name.ends_with(".pth")),
+            "pure-Rust top-level editable wheel must not write a .pth file: {editable_wheel:?}"
+        );
+
+        // 2. Editable build with auto stub generation: generated stubs replace hand-written
+        //    `_native.pyi` without duplicating entries or writing a `.pth`.
+        let (_, editable_gen_stubs_wheel) = h.run_editable_pyo3(
+            &pkg_root,
+            "_native",
+            pyproject,
+            crate::ExtensionPlacement::TopLevel,
+        );
+        assert!(editable_gen_stubs_wheel.contains("_native.cpython-312-x86_64-linux-gnu.so"));
+        assert!(editable_gen_stubs_wheel.contains("_native/__init__.pyi"));
+        assert!(editable_gen_stubs_wheel.contains("_native/sub.pyi"));
+        assert!(!editable_gen_stubs_wheel.contains("_native.pyi"));
+        assert!(!editable_gen_stubs_wheel.iter().any(|n| n.ends_with(".pth")));
+
+        // 3. Non-editable wheel: bare extension + hand-written `_native.pyi`, no wrapper.
+        let parsed = crate::PyProjectToml::new(pkg_root.join("pyproject.toml")).unwrap();
+        let mut ctx =
+            synthetic_pyo3_context(&pkg_root, h.target.clone(), None, vec![h.interp.clone()]);
+        ctx.project.project_layout = before;
+        ctx.project.pyproject_toml_path = pkg_root.join("pyproject.toml");
+        ctx.project.pyproject_toml = Some(parsed);
+        ctx.project.metadata24 = Metadata24::new("demo-pkg".to_string(), Version::new([0, 1, 0]));
+        ctx.project.crate_name = "demo-pkg".to_string();
+        ctx.project.module_name = "_native".to_string();
+        ctx.project.target_dir = h.tmp.path().join("target");
+        ctx.artifact.out = h.tmp.path().join("wheels/pure_rust_top_level_non_editable");
+        let mut audited = [AuditedArtifact {
+            artifact: BuildArtifact {
+                path: h.dummy_cdylib.clone(),
+                import_lib_path: None,
+                debuginfo_path: None,
+                linked_paths: Vec::new(),
+                thin_artifacts: Vec::new(),
+                staging: CargoOutputState::NotStaged,
+            },
+            external_libs: Vec::new(),
+            arch_requirements: HashMap::new(),
+        }];
+        let wheel_path = BuildOrchestrator::new(&ctx)
+            .write_wheel(
+                &h.tag,
+                &mut audited,
+                Some(&h.interp),
+                |td| Ok(Pyo3BindingGenerator::new_version_specific(&h.interp, td)),
+                &None,
+                &HashMap::new(),
+            )
+            .unwrap();
+        let wheel = zip::ZipArchive::new(fs_err::File::open(&wheel_path).unwrap()).unwrap();
+        let names: std::collections::BTreeSet<String> = wheel
+            .file_names()
+            .map(|n| n.unwrap().into_owned())
+            .collect();
+        assert!(names.contains("_native.cpython-312-x86_64-linux-gnu.so"));
+        assert!(names.contains("_native.pyi"));
+        assert!(!names.contains("_native/__init__.py"));
+    }
+
+    #[test]
+    fn explicit_top_level_with_python_source_and_no_packages_resolves_includes() {
+        let h = EditableLayoutHarness::new();
+        let pkg_root = h.project_dir("top_level_py_source_include");
+        fs_err::create_dir_all(pkg_root.join("python")).unwrap();
+        fs_err::write(pkg_root.join("python/helper.py"), "X = 1\n").unwrap();
+        let pyproject_path = pkg_root.join("pyproject.toml");
+        fs_err::write(
+            &pyproject_path,
+            r#"
+[build-system]
+requires = ["maturin"]
+build-backend = "maturin"
+[project]
+name = "demo-pkg"
+version = "0.1.0"
+[tool.maturin]
+module-name = "_native"
+extension-layout = "top-level"
+python-source = "python"
+include = ["helper.py"]
+"#,
+        )
+        .unwrap();
+        let parsed = crate::PyProjectToml::new(&pyproject_path).unwrap();
+        let layout =
+            ProjectLayout::resolve_from_pyproject(&pkg_root, "_native", Some(&parsed)).unwrap();
+        assert_eq!(layout.placement, crate::ExtensionPlacement::TopLevel);
+        assert!(layout.python_package_dirs().is_empty());
+        assert!(layout.python_dir().is_some());
+
+        let mut ctx =
+            synthetic_pyo3_context(&pkg_root, h.target.clone(), None, vec![h.interp.clone()]);
+        ctx.project.project_layout = layout;
+        ctx.project.pyproject_toml_path = pyproject_path;
+        ctx.project.pyproject_toml = Some(parsed);
+        ctx.project.metadata24 = Metadata24::new("demo-pkg".to_string(), Version::new([0, 1, 0]));
+        ctx.project.crate_name = "demo-pkg".to_string();
+        ctx.project.module_name = "_native".to_string();
+        ctx.project.target_dir = h.tmp.path().join("target");
+        ctx.artifact.out = h.tmp.path().join("wheels/top_level_py_source_include");
+        let mut audited = [AuditedArtifact {
+            artifact: BuildArtifact {
+                path: h.dummy_cdylib.clone(),
+                import_lib_path: None,
+                debuginfo_path: None,
+                linked_paths: Vec::new(),
+                thin_artifacts: Vec::new(),
+                staging: CargoOutputState::NotStaged,
+            },
+            external_libs: Vec::new(),
+            arch_requirements: HashMap::new(),
+        }];
+        let wheel_path = BuildOrchestrator::new(&ctx)
+            .write_wheel(
+                &h.tag,
+                &mut audited,
+                Some(&h.interp),
+                |td| Ok(Pyo3BindingGenerator::new_version_specific(&h.interp, td)),
+                &None,
+                &HashMap::new(),
+            )
+            .unwrap();
+        let wheel = zip::ZipArchive::new(fs_err::File::open(&wheel_path).unwrap()).unwrap();
+        let names: std::collections::BTreeSet<String> = wheel
+            .file_names()
+            .map(|n| n.unwrap().into_owned())
+            .collect();
+        assert!(names.contains("_native.cpython-312-x86_64-linux-gnu.so"));
+        assert!(names.contains("helper.py"));
+        assert!(!names.contains("_native/__init__.py"));
+    }
+
+    #[test]
+    fn top_level_listed_stub_dir_with_generate_stubs_replaces_preexisting_stubs() {
+        use std::io::Read as _;
+
+        let h = EditableLayoutHarness::new();
+        let pkg_root = h.project_dir("top_level_listed_stubs_gen");
+        fs_err::create_dir_all(pkg_root.join("python/my_pkg")).unwrap();
+        fs_err::write(pkg_root.join("python/my_pkg/__init__.py"), "PKG = 1\n").unwrap();
+        fs_err::write(pkg_root.join("python/my_pkg/__init__.pyi"), "PKG: int\n").unwrap();
+        fs_err::create_dir_all(pkg_root.join("python/_native")).unwrap();
+        fs_err::write(
+            pkg_root.join("python/_native/__init__.pyi"),
+            "# pre-existing stub\n",
+        )
+        .unwrap();
+        fs_err::write(pkg_root.join("python/_native/stale.pyi"), "# stale stub\n").unwrap();
+        fs_err::write(pkg_root.join("python/_native/py.typed"), "").unwrap();
+
+        let pyproject_path = pkg_root.join("pyproject.toml");
+        fs_err::write(
+            &pyproject_path,
+            r#"
+[build-system]
+requires = ["maturin"]
+build-backend = "maturin"
+[project]
+name = "demo-pkg"
+version = "0.1.0"
+[tool.maturin]
+module-name = "_native"
+extension-layout = "top-level"
+python-source = "python"
+python-packages = ["my_pkg", "_native"]
+"#,
+        )
+        .unwrap();
+        let parsed = crate::PyProjectToml::new(&pyproject_path).unwrap();
+        let layout =
+            ProjectLayout::resolve_from_pyproject(&pkg_root, "_native", Some(&parsed)).unwrap();
+        assert_eq!(layout.placement, crate::ExtensionPlacement::TopLevel);
+
+        let build_wheel = |out_name: &str, generate_stubs: bool| {
+            let mut ctx =
+                synthetic_pyo3_context(&pkg_root, h.target.clone(), None, vec![h.interp.clone()]);
+            ctx.project.project_layout = layout.clone();
+            ctx.project.pyproject_toml_path = pyproject_path.clone();
+            ctx.project.pyproject_toml = Some(parsed.clone());
+            ctx.project.metadata24 =
+                Metadata24::new("demo-pkg".to_string(), Version::new([0, 1, 0]));
+            ctx.project.crate_name = "demo-pkg".to_string();
+            ctx.project.module_name = "_native".to_string();
+            ctx.project.target_dir = h.tmp.path().join("target");
+            ctx.artifact.out = h.tmp.path().join("wheels").join(out_name);
+            ctx.artifact.generate_stubs = generate_stubs;
+
+            let mut audited = [AuditedArtifact {
+                artifact: BuildArtifact {
+                    path: h.dummy_cdylib.clone(),
+                    import_lib_path: None,
+                    debuginfo_path: None,
+                    linked_paths: Vec::new(),
+                    thin_artifacts: Vec::new(),
+                    staging: CargoOutputState::NotStaged,
+                },
+                external_libs: Vec::new(),
+                arch_requirements: HashMap::new(),
+            }];
+            BuildOrchestrator::new(&ctx)
+                .write_wheel(
+                    &h.tag,
+                    &mut audited,
+                    Some(&h.interp),
+                    |td| {
+                        let generator = Pyo3BindingGenerator::new_version_specific(&h.interp, td);
+                        Ok(if generate_stubs {
+                            generator.with_stub_files(sample_stub_files())
+                        } else {
+                            generator
+                        })
+                    },
+                    &None,
+                    &HashMap::new(),
+                )
+                .unwrap()
+        };
+
+        // 1. With `--generate-stubs`: generated multi-file stubs replace pre-existing extension
+        //    stubs without failing on duplicate files, while unrelated files are preserved.
+        let gen_wheel_path = build_wheel("listed_stubs_gen", true);
+        let mut gen_wheel =
+            zip::ZipArchive::new(fs_err::File::open(&gen_wheel_path).unwrap()).unwrap();
+        let gen_names: std::collections::BTreeSet<String> = gen_wheel
+            .file_names()
+            .map(|n| n.unwrap().into_owned())
+            .collect();
+        assert!(gen_names.contains("_native.cpython-312-x86_64-linux-gnu.so"));
+        assert!(gen_names.contains("_native/__init__.pyi"));
+        assert!(gen_names.contains("_native/sub.pyi"));
+        assert!(!gen_names.contains("_native/stale.pyi"));
+        assert!(gen_names.contains("_native/py.typed"));
+        assert!(gen_names.contains("my_pkg/__init__.py"));
+        assert!(gen_names.contains("my_pkg/__init__.pyi"));
+        let mut init_stub = String::new();
+        gen_wheel
+            .by_name("_native/__init__.pyi")
+            .unwrap()
+            .read_to_string(&mut init_stub)
+            .unwrap();
+        assert_eq!(init_stub, "def f() -> int: ...\n");
+
+        // 2. Without `--generate-stubs`: pre-existing listed stubs are packaged as-is.
+        let regular_wheel_path = build_wheel("listed_stubs_regular", false);
+        let mut regular_wheel =
+            zip::ZipArchive::new(fs_err::File::open(&regular_wheel_path).unwrap()).unwrap();
+        let regular_names: std::collections::BTreeSet<String> = regular_wheel
+            .file_names()
+            .map(|n| n.unwrap().into_owned())
+            .collect();
+        assert!(regular_names.contains("_native/__init__.pyi"));
+        assert!(regular_names.contains("_native/stale.pyi"));
+        let mut existing_stub = String::new();
+        regular_wheel
+            .by_name("_native/__init__.pyi")
+            .unwrap()
+            .read_to_string(&mut existing_stub)
+            .unwrap();
+        assert_eq!(existing_stub, "# pre-existing stub\n");
+    }
 }

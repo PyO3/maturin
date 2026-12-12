@@ -187,22 +187,6 @@ fn build_dir_gitignore(dir: &Path, in_git_repo: bool) -> Option<ignore::gitignor
     }
 }
 
-/// Returns `true` if `relative` (wheel-relative path) is a pre-existing
-/// extension stub file that would be replaced when `--generate-stubs` is
-/// enabled, while leaving unrelated package files and stubs untouched.
-fn is_preexisting_extension_stub(relative: &Path, project_layout: &ProjectLayout) -> bool {
-    let module_dir = project_layout.module_dir();
-    let is_pyi = relative.extension().and_then(|e| e.to_str()) == Some("pyi");
-    if project_layout.is_mixed() {
-        let ext_name = &project_layout.extension_name;
-        is_pyi
-            && (relative == module_dir.join(format!("{ext_name}.pyi"))
-                || relative.starts_with(module_dir.join(ext_name)))
-    } else {
-        relative.starts_with(&module_dir) && (is_pyi || relative == module_dir.join("py.typed"))
-    }
-}
-
 /// Adds the Python source packages of a project to the writer.
 pub(crate) fn write_python_packages(
     writer: &mut impl ModuleWriter,
@@ -214,6 +198,7 @@ pub(crate) fn write_python_packages(
         return Ok(());
     };
     let python_packages = project_layout.python_package_dirs();
+    let stub_layout = generate_stubs.then(|| project_layout.stub_layout());
 
     // Walk each Python package directory directly rather than walking all of `project_root`.
     // This supports `python-source` directories located outside `project_root` (e.g. `../python`)
@@ -318,7 +303,10 @@ pub(crate) fn write_python_packages(
                 debug!("Ignoring develop build artifact {}", relative.display());
                 continue;
             }
-            if generate_stubs && is_preexisting_extension_stub(relative, project_layout) {
+            if stub_layout
+                .as_ref()
+                .is_some_and(|stubs| stubs.contains_stub(relative))
+            {
                 crate::ui::warning!(
                     "⚠️  Warning: Ignoring the type stub file at {}, stubs are automatically generated instead",
                     relative.display()
@@ -634,7 +622,7 @@ pub fn write_pth(
     project_layout: &ProjectLayout,
     metadata24: &Metadata24,
 ) -> Result<()> {
-    if !project_layout.python_package_dirs().is_empty()
+    if project_layout.has_python_packages()
         && let Some(python_dir) = project_layout.python_dir()
     {
         let absolute_path = python_dir

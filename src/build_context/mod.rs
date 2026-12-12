@@ -64,6 +64,17 @@ impl ProjectContext {
         &self.bridge
     }
 
+    /// Directory holding the compiled artifact relative to the wheel root.
+    ///
+    /// CFFI and UniFFI generate a wrapper package directory (`generated_package_dir`),
+    /// whereas PyO3 places the extension directly in `module_dir`.
+    pub fn artifact_dir(&self) -> PathBuf {
+        match self.bridge() {
+            BridgeModel::Cffi | BridgeModel::UniFfi => self.project_layout.generated_package_dir(),
+            _ => self.project_layout.module_dir(),
+        }
+    }
+
     /// Returns the platform tags for the wheel name
     pub fn get_platform_tag(&self, platform_tags: &[PlatformTag]) -> Result<BTreeSet<String>> {
         let macos_deployment_targets = MacosDeploymentTargets {

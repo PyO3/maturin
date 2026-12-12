@@ -18,6 +18,7 @@ use crate::module_writer::{
     ModuleWriterInternal, file_permission_mode, permission_is_executable, write_included_files,
     write_python_packages,
 };
+use crate::project_layout::InstallLocation;
 use walkdir::WalkDir;
 
 mod bin_binding;
@@ -113,18 +114,14 @@ enum InstallDest<'writer, 'base, W: ModuleWriterInternal> {
 }
 
 impl<'writer, 'base, W: ModuleWriterInternal> InstallDest<'writer, 'base, W> {
-    fn new(
-        writer: &'writer mut VirtualWriter<W>,
-        editable: bool,
-        base_path: Option<&'base Path>,
-    ) -> Self {
-        match (editable, base_path) {
-            (true, Some(base_path)) => Self::Editable {
+    fn new(writer: &'writer mut VirtualWriter<W>, location: InstallLocation<'base>) -> Self {
+        match location {
+            InstallLocation::SourceTree(base_path) => Self::Editable {
                 writer,
                 fs_writer: PathWriter::from_path(base_path),
                 base_path,
             },
-            _ => Self::Archive { writer },
+            InstallLocation::Archive => Self::Archive { writer },
         }
     }
 
@@ -473,11 +470,14 @@ where
     }
 
     let python_dir = context.project.project_layout.python_dir();
-    let editable_ext_dir = context.project.project_layout.editable_extension_dir();
+    let ext_location = context
+        .project
+        .project_layout
+        .extension_install_location(context.project.editable);
     let module = context.project.project_layout.module_dir();
 
     {
-        let mut dest = InstallDest::new(writer, context.project.editable, editable_ext_dir);
+        let mut dest = InstallDest::new(writer, ext_location);
         for artifact in artifacts {
             let artifact = artifact.borrow();
             let GeneratorOutput {
@@ -528,11 +528,7 @@ where
         // file is emitted to expose `python_dir` on `sys.path`).
         crate::ExtensionPlacement::TopLevel
             if !context.project.editable
-                || context
-                    .project
-                    .project_layout
-                    .python_package_dirs()
-                    .is_empty() =>
+                || !context.project.project_layout.has_python_packages() =>
         {
             if let Some(python_dir) = python_dir {
                 for stub_file in context.project.project_layout.top_level_stubs() {
@@ -578,11 +574,11 @@ where
                 );
             }
             for m in matches {
-                let editable_out_dir = context
+                let include_location = context
                     .project
                     .project_layout
-                    .editable_include_dir(&m.target);
-                let mut dest = InstallDest::new(writer, context.project.editable, editable_out_dir);
+                    .include_install_location(context.project.editable, &m.target);
+                let mut dest = InstallDest::new(writer, include_location);
                 dest.add_out_dir_include(&m.target, &m.source)?;
             }
         }

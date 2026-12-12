@@ -264,14 +264,10 @@ impl ProjectLayout {
     pub fn write_stubs(&self, output: &Path, stubs: HashMap<PathBuf, String>) -> Result<()> {
         let protected: Vec<&Path> = self
             .python
-            .as_ref()
-            .map(|py| {
-                py.configured_packages()
-                    .iter()
-                    .map(PathBuf::as_path)
-                    .collect()
-            })
-            .unwrap_or_default();
+            .iter()
+            .flat_map(|py| py.configured_packages())
+            .map(PathBuf::as_path)
+            .collect();
         self.stub_layout().write_to_dir(output, &protected, stubs)
     }
 

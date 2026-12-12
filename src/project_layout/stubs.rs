@@ -125,78 +125,78 @@ impl StubLayout {
         stubs: HashMap<PathBuf, String>,
     ) -> Result<()> {
         let laid_out = self.layout_generated_files(stubs);
+        let stub_dir = output.join(&self.package_dir);
 
-        let mut target_paths: Vec<&Path> = laid_out.keys().map(PathBuf::as_path).collect();
-        target_paths.sort();
-        for rel_path in target_paths {
-            self.check_no_symlink_target(output, rel_path)?;
-        }
-
-        let mut stale_file = None;
-        let mut skipped_stale_symlinks = Vec::new();
-        if let Some(rel) = self.stale_file(&laid_out) {
-            let path = output.join(rel);
-            if let Ok(meta) = path.symlink_metadata() {
-                if meta.is_file() {
-                    stale_file = Some(path);
-                } else if meta.file_type().is_symlink() {
-                    skipped_stale_symlinks.push(path);
-                }
-            }
-        }
-        let stale_dir = output.join(&self.package_dir);
-        let mut stale_dir_files = Vec::new();
-        if stale_dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-            for entry in walkdir::WalkDir::new(&stale_dir).follow_root_links(false) {
-                let entry = entry?;
-                if entry.path().extension().and_then(|e| e.to_str()) != Some("pyi") {
-                    continue;
-                }
-                let file_type = entry.file_type();
-                if !file_type.is_file() && !file_type.is_symlink() {
-                    continue;
-                }
-                let path = entry.into_path();
-                let rel = path
-                    .strip_prefix(output)
-                    .expect("WalkDir entry under stale_dir is prefixed by output");
-                if !laid_out.contains_key(rel) {
-                    if file_type.is_file() {
-                        stale_dir_files.push(path);
-                    } else {
-                        skipped_stale_symlinks.push(path);
-                    }
-                }
-            }
-        }
-
-        for stale_path in stale_file.iter().chain(stale_dir_files.iter()) {
-            if is_protected_path(stale_path, protected_paths) {
+        // Refuse to write through a symlinked target file, `<ext>/`, or any
+        // directory inside it. Ancestors above `<ext>/` may be symlinks.
+        let mut targets: Vec<PathBuf> = laid_out.keys().map(|rel| output.join(rel)).collect();
+        targets.sort();
+        for target in &targets {
+            let mut checked = target
+                .ancestors()
+                .take_while(|p| *p == target.as_path() || p.starts_with(&stub_dir));
+            if let Some(link) = checked.find(|p| p.is_symlink()) {
                 bail!(
-                    "Cannot remove stale stub file `{}` because it is listed directly in `python-packages`, \
-                     so deleting it would break subsequent builds. Remove the entry from `python-packages` \
-                     in pyproject.toml and re-run `maturin generate-stubs`.",
-                    stale_path.display()
+                    "Refusing to write generated stub `{}` through symlink `{}`. \
+                     Remove or replace the symlink before running `maturin generate-stubs`.",
+                    target.display(),
+                    link.display()
                 );
             }
         }
 
-        for symlink_path in &skipped_stale_symlinks {
-            crate::ui::warning!(
-                "⚠️  Warning: Skipping symlink `{}` during stale stub cleanup; remove it manually if it is no longer needed",
-                symlink_path.display()
-            );
+        // Stale stubs: `<ext>.pyi` when no longer generated, plus any `.pyi`
+        // under a real `<ext>/` directory that this run does not rewrite.
+        let mut candidates: Vec<PathBuf> = self
+            .stale_file(&laid_out)
+            .map(|rel| output.join(rel))
+            .into_iter()
+            .collect();
+        if stub_dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            for entry in walkdir::WalkDir::new(&stub_dir).follow_root_links(false) {
+                let path = entry?.into_path();
+                let rel = path
+                    .strip_prefix(output)
+                    .expect("WalkDir entry under stub_dir is prefixed by output");
+                if path.extension().and_then(|e| e.to_str()) == Some("pyi")
+                    && !laid_out.contains_key(rel)
+                {
+                    candidates.push(path);
+                }
+            }
         }
 
-        if let Some(stale_file) = stale_file {
-            fs::remove_file(&stale_file)?;
+        let mut stale_files = Vec::new();
+        let mut skipped_symlinks = Vec::new();
+        for path in candidates {
+            let Ok(meta) = path.symlink_metadata() else {
+                continue;
+            };
+            if meta.is_symlink() {
+                skipped_symlinks.push(path);
+            } else if meta.is_file() {
+                if is_protected_path(&path, protected_paths) {
+                    bail!(
+                        "Cannot remove stale stub file `{}` because it is listed directly in `python-packages`, \
+                         so deleting it would break subsequent builds. Remove the entry from `python-packages` \
+                         in pyproject.toml and re-run `maturin generate-stubs`.",
+                        path.display()
+                    );
+                }
+                stale_files.push(path);
+            }
         }
-        for path in &stale_dir_files {
+
+        for path in &skipped_symlinks {
+            crate::ui::warning!(
+                "⚠️  Warning: Skipping symlink `{}` during stale stub cleanup; remove it manually if it is no longer needed",
+                path.display()
+            );
+        }
+        for path in &stale_files {
             fs::remove_file(path)?;
         }
-        if !stale_dir_files.is_empty() {
-            prune_empty_dirs_from(&stale_dir_files, &stale_dir, protected_paths)?;
-        }
+        prune_empty_dirs(&stale_files, &stub_dir, protected_paths)?;
 
         for (rel_path, content) in laid_out {
             let path = output.join(rel_path);
@@ -207,41 +207,6 @@ impl StubLayout {
         }
         Ok(())
     }
-
-    /// Reject writing a generated stub when the target file itself, or (for
-    /// files under `self.package_dir`) `self.package_dir` or any subdirectory
-    /// inside it, is a symlink. Ancestors above `self.package_dir` / the
-    /// target file (such as `output` or a symlinked monorepo package) are
-    /// intentionally allowed.
-    fn check_no_symlink_target(&self, output: &Path, rel_path: &Path) -> Result<()> {
-        let full_target = output.join(rel_path);
-        if let Ok(sub_rel) = rel_path.strip_prefix(&self.package_dir) {
-            let mut cursor = output.join(&self.package_dir);
-            reject_if_symlink(&cursor, &full_target)?;
-            for component in sub_rel.components() {
-                cursor.push(component);
-                reject_if_symlink(&cursor, &full_target)?;
-            }
-        } else {
-            reject_if_symlink(&full_target, &full_target)?;
-        }
-        Ok(())
-    }
-}
-
-fn reject_if_symlink(path: &Path, target: &Path) -> Result<()> {
-    if path
-        .symlink_metadata()
-        .is_ok_and(|m| m.file_type().is_symlink())
-    {
-        bail!(
-            "Refusing to write generated stub `{}` through symlink `{}`. \
-             Remove or replace the symlink before running `maturin generate-stubs`.",
-            target.display(),
-            path.display()
-        );
-    }
-    Ok(())
 }
 
 fn is_protected_path(path: &Path, protected_paths: &[&Path]) -> bool {
@@ -250,29 +215,24 @@ fn is_protected_path(path: &Path, protected_paths: &[&Path]) -> bool {
         .any(|protected| same_file::is_same_file(path, protected).unwrap_or(false))
 }
 
-/// Prune directories made empty by removing `removed_files`, walking upward up
-/// to `stop_at` while preserving any directory in `protected_paths` (or
-/// symlinks).
-fn prune_empty_dirs_from(
+/// Remove directories under `stop_at` (inclusive) left empty by deleting
+/// `removed_files`, walking upward and keeping any directory in
+/// `protected_paths`.
+fn prune_empty_dirs(
     removed_files: &[PathBuf],
     stop_at: &Path,
     protected_paths: &[&Path],
 ) -> Result<()> {
-    for path in removed_files {
-        let mut current = path.parent();
-        while let Some(dir) = current {
+    for file in removed_files {
+        for dir in file.ancestors().skip(1) {
             if !dir.starts_with(stop_at)
-                || dir.is_symlink()
+                || !dir.symlink_metadata().is_ok_and(|m| m.is_dir())
                 || is_protected_path(dir, protected_paths)
+                || fs::read_dir(dir)?.next().is_some()
             {
                 break;
             }
-            if dir.is_dir() && fs::read_dir(dir)?.next().is_none() {
-                fs::remove_dir(dir)?;
-                current = dir.parent();
-            } else {
-                break;
-            }
+            fs::remove_dir(dir)?;
         }
     }
     Ok(())

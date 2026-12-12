@@ -451,11 +451,18 @@ impl Target {
 
     /// Returns the platform release
     pub fn get_platform_release(&self) -> Result<String> {
+        self.get_platform_release_with_env(|key| env::var(key).ok())
+    }
+
+    pub(crate) fn get_platform_release_with_env(
+        &self,
+        env_var: impl Fn(&str) -> Option<String>,
+    ) -> Result<String> {
         let os = self.os.to_string();
-        let os_version = env::var(format!("MATURIN_{}_VERSION", os.to_ascii_uppercase()));
+        let os_version = env_var(&format!("MATURIN_{}_VERSION", os.to_ascii_uppercase()));
         let release = match os_version {
-            Ok(os_ver) => os_ver,
-            Err(_) => {
+            Some(os_ver) => os_ver,
+            None => {
                 let info = PlatformInfo::new()
                     .map_err(|e| anyhow!("Failed to fetch platform information: {e}"))?;
                 info.release().to_string_lossy().into_owned()

@@ -2971,3 +2971,75 @@ fn sdist_warns_missing_maturin_version_once_with_manifest_path() {
         "expected missing maturin version warning exactly once, got {warning_count}:\n{stderr}"
     );
 }
+
+#[test]
+fn sdist_excludes_previous_archive_for_cwd_relative_and_brace_out_dirs() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let parent_dir = temp_dir.path();
+    let project_dir = parent_dir.join("demo");
+    fs_err::create_dir_all(project_dir.join("src")).unwrap();
+    fs_err::write(project_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs_err::write(
+        project_dir.join("Cargo.toml"),
+        indoc!(
+            r#"
+            [package]
+            name = "demo"
+            version = "0.1.0"
+            edition = "2021"
+            "#
+        ),
+    )
+    .unwrap();
+    fs_err::write(
+        project_dir.join("pyproject.toml"),
+        indoc!(
+            r#"
+            [project]
+            name = "demo"
+            version = "0.1.0"
+
+            [build-system]
+            requires = ["maturin>=1.0,<2.0"]
+            build-backend = "maturin"
+
+            [tool.maturin]
+            bindings = "bin"
+            "#
+        ),
+    )
+    .unwrap();
+
+    // Run twice from parent directory with relative `-m demo/Cargo.toml -o <out>`
+    // including literal brace characters (`dist{a,b}` and `dist{`).
+    for out_rel in ["demo/dist", "demo/dist{a,b}", "demo/dist{"] {
+        for _ in 0..2 {
+            let output = Command::new(env!("CARGO_BIN_EXE_maturin"))
+                .args(["sdist", "-m", "demo/Cargo.toml", "-o", out_rel])
+                .current_dir(parent_dir)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "maturin sdist failed for `-o {out_rel}`:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let sdist_path = parent_dir.join(out_rel).join("demo-0.1.0.tar.gz");
+        let tar_gz = fs_err::File::open(&sdist_path).unwrap();
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(tar_gz));
+        let files: BTreeSet<String> = archive
+            .entries()
+            .unwrap()
+            .map(|entry| entry.unwrap().path().unwrap().display().to_string())
+            .collect();
+        assert!(
+            !files.iter().any(|f| f.ends_with(".tar.gz")),
+            "sdist for `-o {out_rel}` must not include previous archive: {files:#?}"
+        );
+        // Clean up the previous out dir before testing the next one so the next
+        // iteration doesn't package an unrelated directory from an earlier loop.
+        fs_err::remove_dir_all(parent_dir.join(out_rel)).unwrap();
+    }
+}

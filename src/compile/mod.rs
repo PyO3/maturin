@@ -106,6 +106,28 @@ fn cargo_build_command(
     cargo_target: &cargo_metadata::Target,
     pgo_phase: Option<&PgoPhase>,
 ) -> Result<Command> {
+    let manifest_dir = context
+        .project
+        .manifest_path
+        .parent()
+        .context("Cargo manifest path has no parent directory")?;
+    let cargo_config = cargo_config2::Config::load_with_cwd(manifest_dir)?;
+    cargo_build_command_with_config(
+        context,
+        python_interpreter,
+        cargo_target,
+        pgo_phase,
+        &cargo_config,
+    )
+}
+
+fn cargo_build_command_with_config(
+    context: &BuildContext,
+    python_interpreter: Option<&PythonInterpreter>,
+    cargo_target: &cargo_metadata::Target,
+    pgo_phase: Option<&PgoPhase>,
+    cargo_config: &cargo_config2::Config,
+) -> Result<Command> {
     use crate::pyproject_toml::{FeatureConditionEnv, FeatureSpec};
 
     let target = &context.project.target;
@@ -116,8 +138,8 @@ fn cargo_build_command(
     } else {
         None
     };
-    let mut cargo_options = context.project.cargo_options.clone();
 
+    let mut cargo_options = context.project.cargo_options.clone();
     // Resolve conditional features based on the target Python version and implementation
     if let Some(interpreter) = python_interpreter {
         let env = FeatureConditionEnv {
@@ -160,15 +182,7 @@ fn cargo_build_command(
     }
 
     let target_triple = target.target_triple();
-
-    let manifest_dir = context
-        .project
-        .manifest_path
-        .parent()
-        .context("Cargo manifest path has no parent directory")?;
-    let mut rustflags = cargo_config2::Config::load_with_cwd(manifest_dir)?
-        .rustflags(target_triple)?
-        .unwrap_or_default();
+    let mut rustflags = cargo_config.rustflags(target_triple)?.unwrap_or_default();
     let original_rustflags = rustflags.flags.clone();
 
     // Inject PGO flags if a PGO build phase is active
@@ -1302,32 +1316,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial]
     fn cargo_build_command_omits_unchanged_rustflags_and_encodes_spaces() {
-        struct EnvGuard(&'static str, Option<std::ffi::OsString>);
-        impl EnvGuard {
-            fn remove(key: &'static str) -> Self {
-                let prev = std::env::var_os(key);
-                // SAFETY: guarded by `#[serial_test::serial]`.
-                unsafe { std::env::remove_var(key) };
-                Self(key, prev)
-            }
-        }
-        impl Drop for EnvGuard {
-            fn drop(&mut self) {
-                // SAFETY: guarded by `#[serial_test::serial]`.
-                unsafe {
-                    if let Some(val) = &self.1 {
-                        std::env::set_var(self.0, val);
-                    } else {
-                        std::env::remove_var(self.0);
-                    }
-                }
-            }
-        }
-        let _g1 = EnvGuard::remove("RUSTFLAGS");
-        let _g2 = EnvGuard::remove("CARGO_ENCODED_RUSTFLAGS");
-
         let tmp = tempfile::tempdir().unwrap();
         let proj = tmp.path().join("demo");
         fs::create_dir_all(proj.join("src")).unwrap();
@@ -1361,14 +1350,36 @@ mod tests {
         context.artifact.include_debuginfo = false;
         let cargo_target = context.project.compile_targets[0].clone();
 
-        let cmd_plain = super::cargo_build_command(&context, None, &cargo_target, None).unwrap();
+        // Load `.cargo/config.toml` with an empty injected env map so host
+        // `RUSTFLAGS` / `CARGO_ENCODED_RUSTFLAGS` cannot interfere without
+        // mutating process-wide environment variables.
+        let cargo_config = cargo_config2::Config::load_with_options(
+            &proj,
+            cargo_config2::ResolveOptions::default().env(std::iter::empty::<(String, String)>()),
+        )
+        .unwrap();
+
+        let cmd_plain = super::cargo_build_command_with_config(
+            &context,
+            None,
+            &cargo_target,
+            None,
+            &cargo_config,
+        )
+        .unwrap();
         let envs_plain: HashMap<_, _> = cmd_plain.get_envs().collect();
         assert!(!envs_plain.contains_key(std::ffi::OsStr::new("CARGO_ENCODED_RUSTFLAGS")));
         assert!(!envs_plain.contains_key(std::ffi::OsStr::new("RUSTFLAGS")));
 
         let pgo = super::PgoPhase::Generate(PathBuf::from("/tmp/my pgo dir"));
-        let cmd_pgo =
-            super::cargo_build_command(&context, None, &cargo_target, Some(&pgo)).unwrap();
+        let cmd_pgo = super::cargo_build_command_with_config(
+            &context,
+            None,
+            &cargo_target,
+            Some(&pgo),
+            &cargo_config,
+        )
+        .unwrap();
         let envs_pgo: HashMap<_, _> = cmd_pgo.get_envs().collect();
         assert!(!envs_pgo.contains_key(std::ffi::OsStr::new("RUSTFLAGS")));
         let encoded = envs_pgo

@@ -332,6 +332,7 @@ impl<'a> BuildOrchestrator<'a> {
             && let Some(glob_pattern) = sdist_output_exclude_pattern(
                 project_root,
                 &self.context.artifact.out,
+                &std::env::current_dir().context("Failed to detect current directory ಠ_ಠ")?,
                 &self.context.project.metadata24.get_distribution_escaped(),
             )
         {
@@ -983,28 +984,67 @@ struct StableAbiWheelPlan<'a> {
     version_specific: Vec<&'a PythonInterpreter>,
 }
 
+/// Escape characters that `globset` (used by `ignore::overrides::OverrideBuilder`)
+/// interprets as glob syntax so a path segment is matched literally.
+fn escape_globset_literal(segment: &str) -> String {
+    let mut escaped = String::with_capacity(segment.len());
+    for ch in segment.chars() {
+        if matches!(ch, '*' | '?' | '[' | ']' | '{' | '}' | '\\') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
+/// Normalize `path` the same way `SDistWriter::new` resolves `out_dir`,
+/// even when the target directory does not exist on disk yet.
+fn normalize_with_existing_ancestor(path: &std::path::Path) -> PathBuf {
+    let mut lexical = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !lexical.pop() {
+                    lexical.push(component);
+                }
+            }
+            _ => lexical.push(component),
+        }
+    }
+    if let Ok(norm) = lexical.normalize() {
+        return norm.into_path_buf();
+    }
+    let mut tail = Vec::new();
+    let mut current = lexical.as_path();
+    while let Some(parent) = current.parent() {
+        if let Some(name) = current.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(norm_parent) = parent.normalize() {
+            let mut resolved = norm_parent.into_path_buf();
+            for part in tail.into_iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+        current = parent;
+    }
+    lexical
+}
+
 fn sdist_output_exclude_pattern(
     project_root: &std::path::Path,
     out_dir: &std::path::Path,
+    cwd: &std::path::Path,
     dist_escaped: &str,
 ) -> Option<String> {
     let abs_out = if out_dir.is_absolute() {
-        out_dir.to_path_buf()
+        normalize_with_existing_ancestor(out_dir)
     } else {
-        project_root.join(out_dir)
+        normalize_with_existing_ancestor(&cwd.join(out_dir))
     };
-    let rel_out = abs_out
-        .strip_prefix(project_root)
-        .map(std::path::Path::to_path_buf)
-        .ok()
-        .or_else(|| {
-            abs_out.normalize().ok().and_then(|p| {
-                p.as_path()
-                    .strip_prefix(project_root)
-                    .ok()
-                    .map(std::path::Path::to_path_buf)
-            })
-        })?;
+    let rel_out = abs_out.strip_prefix(project_root).ok()?;
     let mut parts = Vec::new();
     for component in rel_out.components() {
         match component {
@@ -1013,7 +1053,7 @@ fn sdist_output_exclude_pattern(
                 parts.pop()?;
             }
             std::path::Component::Normal(seg) => {
-                parts.push(glob::Pattern::escape(&seg.to_string_lossy()));
+                parts.push(escape_globset_literal(&seg.to_string_lossy()));
             }
             _ => return None,
         }
@@ -1598,35 +1638,52 @@ pub(crate) mod tests {
 
     #[test]
     fn excludes_sdist_filters_own_tarball_only() {
+        use super::sdist_output_exclude_pattern;
+        use ignore::overrides::OverrideBuilder;
         use normpath::PathExt as _;
 
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().normalize().unwrap().into_path_buf();
+        let parent = tmp.path().normalize().unwrap().into_path_buf();
+        let root = parent.join("demo");
+        fs_err::create_dir_all(&root).unwrap();
         fs_err::write(root.join("Cargo.toml"), "").unwrap();
-        let target = Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
-        let mut ctx = synthetic_pyo3_context(&root, target, None, Vec::new());
 
-        // Relative output directory inside project root (`dist` and `./dist`)
+        let build_override = |out: &Path, cwd: &Path| {
+            let mut builder = OverrideBuilder::new(&root);
+            if let Some(pattern) =
+                sdist_output_exclude_pattern(&root, out, cwd, "pyo3_abi3_and_abi3t")
+            {
+                builder.add(&pattern).unwrap();
+            }
+            builder.build().unwrap()
+        };
+
         let own_tarball = root.join("dist/pyo3_abi3_and_abi3t-0.1.0.tar.gz");
         let other_tarball = root.join("dist/other_pkg-0.1.0.tar.gz");
-        for out in [
-            PathBuf::from("dist"),
-            PathBuf::from("./dist"),
-            root.join("dist"),
+
+        // Relative `--out` resolves against CWD, matching SDistWriter::new:
+        // - from project root: `-o dist` and `-o ./dist` target `demo/dist`
+        // - from parent dir: `-o demo/dist` targets `demo/dist`, while `-o dist` is outside `demo`
+        for (out, cwd) in [
+            (Path::new("dist"), root.as_path()),
+            (Path::new("./dist"), root.as_path()),
+            (Path::new("demo/dist"), parent.as_path()),
+            (root.join("dist").as_path(), parent.as_path()),
         ] {
-            ctx.artifact.out = out;
-            let sdist_excludes = BuildOrchestrator::new(&ctx)
-                .excludes(Format::Sdist)
-                .unwrap();
-            assert!(sdist_excludes.matched(&own_tarball, false).is_whitelist());
+            let sdist_excludes = build_override(out, cwd);
+            assert!(
+                sdist_excludes.matched(&own_tarball, false).is_whitelist(),
+                "expected match for out={} cwd={}",
+                out.display(),
+                cwd.display()
+            );
             assert!(!sdist_excludes.matched(&other_tarball, false).is_whitelist());
         }
+        let sibling_out = build_override(Path::new("dist"), &parent);
+        assert!(!sibling_out.matched(&own_tarball, false).is_whitelist());
 
         // Output directory equal to project root anchors at root, not subdirs
-        ctx.artifact.out = PathBuf::from(".");
-        let root_excludes = BuildOrchestrator::new(&ctx)
-            .excludes(Format::Sdist)
-            .unwrap();
+        let root_excludes = build_override(Path::new("."), &root);
         assert!(
             root_excludes
                 .matched(root.join("pyo3_abi3_and_abi3t-0.1.0.tar.gz"), false)
@@ -1634,18 +1691,37 @@ pub(crate) mod tests {
         );
         assert!(!root_excludes.matched(&own_tarball, false).is_whitelist());
 
-        // In-tree path with glob metacharacters is escaped; out-of-tree path does not error
-        ctx.artifact.out = root.join("dist[1]");
-        let meta_excludes = BuildOrchestrator::new(&ctx)
+        // Globset metacharacters including brackets, braces, and unclosed braces are literal
+        for dir_name in ["dist[1]", "dist{a,b}", "dist{"] {
+            let meta_excludes = build_override(&root.join(dir_name), &parent);
+            assert!(
+                meta_excludes
+                    .matched(
+                        root.join(dir_name).join("pyo3_abi3_and_abi3t-0.1.0.tar.gz"),
+                        false
+                    )
+                    .is_whitelist(),
+                "expected literal match for `{dir_name}`"
+            );
+            assert!(
+                !meta_excludes
+                    .matched(root.join("dista/pyo3_abi3_and_abi3t-0.1.0.tar.gz"), false)
+                    .is_whitelist(),
+                "brace pattern must not expand for `{dir_name}`"
+            );
+        }
+
+        // Full `BuildOrchestrator::excludes` wiring for Format::Sdist vs Format::Wheel
+        let target = Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
+        let mut ctx = synthetic_pyo3_context(&root, target, None, Vec::new());
+        ctx.artifact.out = root.join("dist");
+        let sdist_excludes = BuildOrchestrator::new(&ctx)
             .excludes(Format::Sdist)
             .unwrap();
-        assert!(
-            meta_excludes
-                .matched(root.join("dist[1]/pyo3_abi3_and_abi3t-0.1.0.tar.gz"), false)
-                .is_whitelist()
-        );
+        assert!(sdist_excludes.matched(&own_tarball, false).is_whitelist());
+        assert!(!sdist_excludes.matched(&other_tarball, false).is_whitelist());
 
-        ctx.artifact.out = PathBuf::from("/outside/job[1]/dist");
+        ctx.artifact.out = PathBuf::from("/outside/job[1]/dist{");
         let outside_excludes = BuildOrchestrator::new(&ctx)
             .excludes(Format::Sdist)
             .unwrap();

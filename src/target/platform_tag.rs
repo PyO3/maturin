@@ -39,7 +39,27 @@ pub fn get_platform_tag(
     manifest_path: &Path,
     is_bin: bool,
 ) -> Result<BTreeSet<String>> {
-    if let Ok(host_platform) = env::var("_PYTHON_HOST_PLATFORM") {
+    get_platform_tag_with_env(
+        target,
+        platform_tags,
+        universal2,
+        macos_deployment_targets,
+        manifest_path,
+        is_bin,
+        |key| env::var(key).ok(),
+    )
+}
+
+fn get_platform_tag_with_env(
+    target: &Target,
+    platform_tags: &[PlatformTag],
+    universal2: bool,
+    macos_deployment_targets: MacosDeploymentTargets<'_>,
+    manifest_path: &Path,
+    is_bin: bool,
+    env_var: impl Fn(&str) -> Option<String>,
+) -> Result<BTreeSet<String>> {
+    if let Some(host_platform) = env_var("_PYTHON_HOST_PLATFORM") {
         let override_platform = host_platform.replace(['.', '-'], "_");
         eprintln!(
             "🚉 Overriding platform tag from _PYTHON_HOST_PLATFORM environment variable as {override_platform}."
@@ -62,7 +82,8 @@ pub fn get_platform_tag(
                 "x86_64" => "x86_64",
                 _ => bail!("Unsupported Android architecture: {}", arch),
             };
-            let api_level = find_android_api_level(target.target_triple(), manifest_path)?;
+            let api_level =
+                find_android_api_level_with_env(target.target_triple(), manifest_path, &env_var)?;
             format!("android_{}_{}", api_level, android_arch)
         }
         // Linux
@@ -84,7 +105,7 @@ pub fn get_platform_tag(
         }
         // macOS
         (Os::Macos, Arch::X86_64) | (Os::Macos, Arch::Aarch64) => {
-            let env_deploy = env::var("MACOSX_DEPLOYMENT_TARGET").ok();
+            let env_deploy = env_var("MACOSX_DEPLOYMENT_TARGET");
             let ((x86_64_major, x86_64_minor), (arm64_major, arm64_minor)) =
                 macosx_deployment_target(env_deploy.as_deref(), universal2)?;
             let x86_64_tag = if let Some(deployment_target) = macos_deployment_targets.x86_64 {
@@ -133,9 +154,8 @@ pub fn get_platform_tag(
             } else {
                 "iphoneos"
             };
-            let (min_sdk_major, min_sdk_minor) = iphoneos_deployment_target(
-                env::var("IPHONEOS_DEPLOYMENT_TARGET").ok().as_deref(),
-            )?;
+            let (min_sdk_major, min_sdk_minor) =
+                iphoneos_deployment_target(env_var("IPHONEOS_DEPLOYMENT_TARGET").as_deref())?;
             format!("ios_{min_sdk_major}_{min_sdk_minor}_{arch}_{abi}")
         }
         // FreeBSD
@@ -143,7 +163,9 @@ pub fn get_platform_tag(
             format!(
                 "{}_{}_{}",
                 target.target_os().to_string().to_ascii_lowercase(),
-                target.get_platform_release()?.to_ascii_lowercase(),
+                target
+                    .get_platform_release_with_env(&env_var)?
+                    .to_ascii_lowercase(),
                 target.target_arch().machine(),
             )
         }
@@ -151,7 +173,7 @@ pub fn get_platform_tag(
         (Os::NetBsd, _)
         // OpenBSD
         | (Os::OpenBsd, _) => {
-            let release = target.get_platform_release()?;
+            let release = target.get_platform_release_with_env(&env_var)?;
             format!(
                 "{}_{}_{}",
                 target.target_os().to_string().to_ascii_lowercase(),
@@ -163,7 +185,7 @@ pub fn get_platform_tag(
         (Os::Dragonfly, Arch::X86_64)
         // Haiku
         | (Os::Haiku, Arch::X86_64) => {
-            let release = target.get_platform_release()?;
+            let release = target.get_platform_release_with_env(&env_var)?;
             format!(
                 "{}_{}_{}",
                 target.target_os().to_string().to_ascii_lowercase(),
@@ -331,21 +353,44 @@ pub(crate) fn rustc_macosx_target_version(target: &str) -> (u16, u16) {
     }
 }
 
+fn rustc_deployment_target_command(
+    rustc_bin: &std::ffi::OsStr,
+    target: &str,
+) -> std::process::Command {
+    use std::process::{Command, Stdio};
+
+    let mut cmd = Command::new(rustc_bin);
+    cmd.stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .env_remove("MACOSX_DEPLOYMENT_TARGET")
+        .args(["--target", target])
+        .args(["--print", "deployment-target"]);
+    cmd
+}
+
+fn rustc_target_spec_command(rustc_bin: &std::ffi::OsStr, target: &str) -> std::process::Command {
+    use std::process::Command;
+
+    let mut cmd = Command::new(rustc_bin);
+    cmd.arg("-Z")
+        .arg("unstable-options")
+        .arg("--print")
+        .arg("target-spec-json")
+        .arg("--target")
+        .arg(target)
+        .env("RUSTC_BOOTSTRAP", "1")
+        .env_remove("MACOSX_DEPLOYMENT_TARGET");
+    cmd
+}
+
 fn probe_rustc_macosx_target_version(
     rustc_bin: &std::ffi::OsStr,
     target: &str,
 ) -> Option<(u16, u16)> {
-    use std::process::{Command, Stdio};
     use target_lexicon::OperatingSystem;
 
     // On rustc 1.71.0+ we can use `rustc --print deployment-target`
-    if let Ok(output) = Command::new(rustc_bin)
-        .stderr(Stdio::piped())
-        .stdout(Stdio::piped())
-        .env_remove("MACOSX_DEPLOYMENT_TARGET")
-        .args(["--target", target])
-        .args(["--print", "deployment-target"])
-        .output()
+    if let Ok(output) = rustc_deployment_target_command(rustc_bin, target).output()
         && output.status.success()
         && let Ok(stdout) = std::str::from_utf8(&output.stdout)
         && let Some((major, minor)) = stdout
@@ -357,17 +402,7 @@ fn probe_rustc_macosx_target_version(
         return Some((major, minor));
     }
 
-    let cmd = Command::new(rustc_bin)
-        .arg("-Z")
-        .arg("unstable-options")
-        .arg("--print")
-        .arg("target-spec-json")
-        .arg("--target")
-        .arg(target)
-        .env("RUSTC_BOOTSTRAP", "1")
-        .env_remove("MACOSX_DEPLOYMENT_TARGET")
-        .output()
-        .ok()?;
+    let cmd = rustc_target_spec_command(rustc_bin, target).output().ok()?;
     let stdout = String::from_utf8(cmd.stdout).ok()?;
     let spec: serde_json::Value = serde_json::from_str(&stdout).ok()?;
     let llvm_target = spec.as_object()?.get("llvm-target")?.as_str()?;
@@ -556,8 +591,12 @@ fn clang_target_triple() -> Result<String> {
     Ok(target_triple.trim().to_string())
 }
 
-fn find_android_api_level(target_triple: &str, manifest_path: &Path) -> Result<String> {
-    if let Ok(val) = env::var("ANDROID_API_LEVEL") {
+fn find_android_api_level_with_env(
+    target_triple: &str,
+    manifest_path: &Path,
+    env_var: impl Fn(&str) -> Option<String>,
+) -> Result<String> {
+    if let Some(val) = env_var("ANDROID_API_LEVEL") {
         return Ok(val);
     }
 
@@ -572,10 +611,10 @@ fn find_android_api_level(target_triple: &str, manifest_path: &Path) -> Result<S
     }
 
     // 2. CC env vars
-    if let Ok(cc) = env::var(format!("CC_{}", target_triple.replace('-', "_"))) {
+    if let Some(cc) = env_var(&format!("CC_{}", target_triple.replace('-', "_"))) {
         clues.push(cc);
     }
-    if let Ok(cc) = env::var("CC") {
+    if let Some(cc) = env_var("CC") {
         clues.push(cc);
     }
 
@@ -710,22 +749,6 @@ mod tests {
                 .map(|&name| (name, env::var_os(name)))
                 .collect();
             Self { vars }
-        }
-
-        fn remove(name: &'static str) -> Self {
-            let guard = Self::new(&[name]);
-            unsafe {
-                env::remove_var(name);
-            }
-            guard
-        }
-
-        fn set(name: &'static str, value: &str) -> Self {
-            let guard = Self::new(&[name]);
-            unsafe {
-                env::set_var(name, value);
-            }
-            guard
         }
     }
 
@@ -964,9 +987,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial]
     fn test_linux_platform_tag_skips_disallowed_legacy_manylinux_aliases() {
-        let _host_platform = EnvVarRestore::remove("_PYTHON_HOST_PLATFORM");
         let make_linux = |triple: &str| {
             let mut t = Target::from_resolved_target_triple(triple).unwrap();
             t.set_cross_compiling(true);
@@ -974,25 +995,27 @@ mod tests {
         };
 
         let riscv = make_linux("riscv64gc-unknown-linux-gnu");
-        let tags = get_platform_tag(
+        let tags = super::get_platform_tag_with_env(
             &riscv,
             &[PlatformTag::manylinux2014()],
             false,
             MacosDeploymentTargets::default(),
             Path::new("."),
             false,
+            |_| None,
         )
         .unwrap();
         assert_eq!(tags, BTreeSet::from(["manylinux_2_17_riscv64".to_string()]));
 
         let x86_64 = make_linux("x86_64-unknown-linux-gnu");
-        let tags = get_platform_tag(
+        let tags = super::get_platform_tag_with_env(
             &x86_64,
             &[PlatformTag::manylinux2014()],
             false,
             MacosDeploymentTargets::default(),
             Path::new("."),
             false,
+            |_| None,
         )
         .unwrap();
         assert_eq!(
@@ -1004,25 +1027,27 @@ mod tests {
         );
 
         let aarch64 = make_linux("aarch64-unknown-linux-gnu");
-        let tags = get_platform_tag(
+        let tags = super::get_platform_tag_with_env(
             &aarch64,
             &[PlatformTag::manylinux2010()],
             false,
             MacosDeploymentTargets::default(),
             Path::new("."),
             false,
+            |_| None,
         )
         .unwrap();
         assert_eq!(tags, BTreeSet::from(["manylinux_2_12_aarch64".to_string()]));
 
         let ppc64 = make_linux("powerpc64-unknown-linux-gnu");
-        let tags = get_platform_tag(
+        let tags = super::get_platform_tag_with_env(
             &ppc64,
             &[PlatformTag::manylinux2014()],
             false,
             MacosDeploymentTargets::default(),
             Path::new("."),
             false,
+            |_| None,
         )
         .unwrap();
         assert_eq!(
@@ -1034,13 +1059,14 @@ mod tests {
         );
 
         let ppc64le = make_linux("powerpc64le-unknown-linux-gnu");
-        let tags = get_platform_tag(
+        let tags = super::get_platform_tag_with_env(
             &ppc64le,
             &[PlatformTag::manylinux2014()],
             false,
             MacosDeploymentTargets::default(),
             Path::new("."),
             false,
+            |_| None,
         )
         .unwrap();
         assert_eq!(
@@ -1053,11 +1079,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial]
     fn test_macos_platform_tag_universal2_and_deployment_targets() {
-        let _host_platform = EnvVarRestore::remove("_PYTHON_HOST_PLATFORM");
-        let _deploy = EnvVarRestore::remove("MACOSX_DEPLOYMENT_TARGET");
-
         let deploy_targets = MacosDeploymentTargets {
             x86_64: Some("10.15"),
             arm64: Some("12.3"),
@@ -1065,8 +1087,16 @@ mod tests {
 
         for triple in ["x86_64-apple-darwin", "aarch64-apple-darwin"] {
             let target = Target::from_resolved_target_triple(triple).unwrap();
-            let tags = get_platform_tag(&target, &[], true, deploy_targets, Path::new("."), false)
-                .unwrap();
+            let tags = super::get_platform_tag_with_env(
+                &target,
+                &[],
+                true,
+                deploy_targets,
+                Path::new("."),
+                false,
+                |_| None,
+            )
+            .unwrap();
             assert_eq!(
                 tags,
                 BTreeSet::from([
@@ -1079,23 +1109,57 @@ mod tests {
 
         let x86 = Target::from_resolved_target_triple("x86_64-apple-darwin").unwrap();
         assert_eq!(
-            get_platform_tag(&x86, &[], false, deploy_targets, Path::new("."), false).unwrap(),
+            super::get_platform_tag_with_env(
+                &x86,
+                &[],
+                false,
+                deploy_targets,
+                Path::new("."),
+                false,
+                |_| None,
+            )
+            .unwrap(),
             BTreeSet::from(["macosx_10_15_x86_64".to_string()])
         );
         let arm = Target::from_resolved_target_triple("aarch64-apple-darwin").unwrap();
         assert_eq!(
-            get_platform_tag(&arm, &[], false, deploy_targets, Path::new("."), false).unwrap(),
+            super::get_platform_tag_with_env(
+                &arm,
+                &[],
+                false,
+                deploy_targets,
+                Path::new("."),
+                false,
+                |_| None,
+            )
+            .unwrap(),
             BTreeSet::from(["macosx_12_0_arm64".to_string()])
         );
     }
 
     #[test]
-    #[serial_test::serial]
-    fn test_probe_rustc_macosx_target_version_ignores_env_override() {
-        let _deploy = EnvVarRestore::set("MACOSX_DEPLOYMENT_TARGET", "15.0");
+    fn test_probe_rustc_macosx_target_version_removes_env_override() {
         let rustc = env::var_os("RUSTC")
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "rustc".into());
+
+        // Both rustc probe commands must explicitly strip MACOSX_DEPLOYMENT_TARGET
+        // so caller environment overrides never pollute the rustc baseline version.
+        for target in ["x86_64-apple-darwin", "aarch64-apple-darwin"] {
+            for cmd in [
+                super::rustc_deployment_target_command(&rustc, target),
+                super::rustc_target_spec_command(&rustc, target),
+            ] {
+                let removed = cmd
+                    .get_envs()
+                    .any(|(k, v)| k == "MACOSX_DEPLOYMENT_TARGET" && v.is_none());
+                assert!(
+                    removed,
+                    "expected MACOSX_DEPLOYMENT_TARGET to be removed on {cmd:?}"
+                );
+            }
+        }
+
         let x86 = probe_rustc_macosx_target_version(&rustc, "x86_64-apple-darwin").unwrap();
         let arm = probe_rustc_macosx_target_version(&rustc, "aarch64-apple-darwin").unwrap();
         assert!(x86 < (15, 0), "expected default < 15.0, got {x86:?}");
@@ -1103,12 +1167,14 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial]
     fn test_android_ios_and_freebsd_platform_tags() {
-        let _host_platform = EnvVarRestore::remove("_PYTHON_HOST_PLATFORM");
+        let env_map = |key: &str| match key {
+            "ANDROID_API_LEVEL" => Some("24".to_string()),
+            "MATURIN_FREEBSD_VERSION" => Some("13.5-STABLE".to_string()),
+            _ => None,
+        };
 
         // Android
-        let _api = EnvVarRestore::set("ANDROID_API_LEVEL", "24");
         for (triple, expected) in [
             ("aarch64-linux-android", "android_24_arm64_v8a"),
             ("armv7-linux-androideabi", "android_24_armeabi_v7a"),
@@ -1117,13 +1183,14 @@ mod tests {
         ] {
             let target = Target::from_resolved_target_triple(triple).unwrap();
             assert_eq!(
-                get_platform_tag(
+                super::get_platform_tag_with_env(
                     &target,
                     &[],
                     false,
                     MacosDeploymentTargets::default(),
                     Path::new("."),
                     false,
+                    env_map,
                 )
                 .unwrap(),
                 BTreeSet::from([expected.to_string()]),
@@ -1132,7 +1199,6 @@ mod tests {
         }
 
         // iOS (x86_64 is always simulator)
-        let _ios_deploy = EnvVarRestore::remove("IPHONEOS_DEPLOYMENT_TARGET");
         for (triple, expected) in [
             ("x86_64-apple-ios", "ios_13_0_x86_64_iphonesimulator"),
             ("aarch64-apple-ios-sim", "ios_13_0_arm64_iphonesimulator"),
@@ -1140,13 +1206,14 @@ mod tests {
         ] {
             let target = Target::from_resolved_target_triple(triple).unwrap();
             assert_eq!(
-                get_platform_tag(
+                super::get_platform_tag_with_env(
                     &target,
                     &[],
                     false,
                     MacosDeploymentTargets::default(),
                     Path::new("."),
                     false,
+                    env_map,
                 )
                 .unwrap(),
                 BTreeSet::from([expected.to_string()]),
@@ -1155,7 +1222,6 @@ mod tests {
         }
 
         // FreeBSD: lowercase release & PowerPC machine name
-        let _freebsd_ver = EnvVarRestore::set("MATURIN_FREEBSD_VERSION", "13.5-STABLE");
         for (triple, expected) in [
             ("x86_64-unknown-freebsd", "freebsd_13_5_stable_amd64"),
             ("aarch64-unknown-freebsd", "freebsd_13_5_stable_arm64"),
@@ -1165,13 +1231,14 @@ mod tests {
         ] {
             let target = Target::from_resolved_target_triple(triple).unwrap();
             assert_eq!(
-                get_platform_tag(
+                super::get_platform_tag_with_env(
                     &target,
                     &[],
                     false,
                     MacosDeploymentTargets::default(),
                     Path::new("."),
                     false,
+                    env_map,
                 )
                 .unwrap(),
                 BTreeSet::from([expected.to_string()]),

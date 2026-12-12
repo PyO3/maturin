@@ -753,21 +753,24 @@ impl ProjectLayout {
 
         // Check whether `<python_root>/<module_root>` is a runtime Python
         // package directory:
+        // - Always exclude Rust crate directories (`Cargo.toml` without
+        //   `__init__.py`), even if they contain Python utility scripts.
         // - For single-segment `module-name`, require at least one `.py` file
         //   somewhere under the directory so stub-only directories (even with
-        //   stray `.DS_Store` / swap files) and Rust crates (`Cargo.toml`) are
-        //   never mistaken for runtime Python packages.
+        //   stray `.DS_Store` / swap files) are never mistaken for runtime
+        //   Python packages.
         // - For dotted `module-name` (`a.b._ext`), allow empty PEP 420
-        //   namespace directories as long as they aren't a Rust crate without
-        //   `__init__.py`.
+        //   namespace directories.
         let module_pkg_path = python_root.join(module_root);
         let has_module_pkg = if !module_pkg_path.is_dir() {
             false
-        } else if parts.len() == 1 {
-            contains_python_source(&module_pkg_path)
+        } else if module_pkg_path.join("Cargo.toml").is_file()
+            && !module_pkg_path.join("__init__.py").is_file()
+        {
+            debug!("No __init__.py file found in {}", module_pkg_path.display());
+            false
         } else {
-            module_pkg_path.join("__init__.py").is_file()
-                || !module_pkg_path.join("Cargo.toml").is_file()
+            parts.len() > 1 || contains_python_source(&module_pkg_path)
         };
 
         // Normalize and validate all configured `python-packages` entries once.
@@ -1434,7 +1437,27 @@ module-name = "_native"
             "unexpected error: {typo_err}"
         );
 
-        // 5. Dotted module-name referring to a missing package is rejected
+        // 6. Same-named Rust crate directory containing a Python utility script
+        //    (Cargo.toml without __init__.py) is not mistaken for a Python package.
+        let crate_with_script = tempfile::tempdir().unwrap();
+        fs::create_dir_all(crate_with_script.path().join("my_crate/scripts")).unwrap();
+        fs::write(
+            crate_with_script.path().join("my_crate/Cargo.toml"),
+            "[package]\nname = \"my-crate\"\n",
+        )
+        .unwrap();
+        fs::write(
+            crate_with_script.path().join("my_crate/scripts/check.py"),
+            "print('ok')\n",
+        )
+        .unwrap();
+        let crate_layout =
+            ProjectLayout::resolve_from_pyproject(crate_with_script.path(), "my_crate", None)
+                .unwrap();
+        assert_eq!(crate_layout.placement, ExtensionPlacement::Wrapped);
+        assert!(crate_layout.python.is_none());
+
+        // 7. Dotted module-name referring to a missing package is rejected
         let dotted_err =
             ProjectLayout::resolve_from_pyproject(root, "missing_pkg._native", Some(&pyproject))
                 .unwrap_err();

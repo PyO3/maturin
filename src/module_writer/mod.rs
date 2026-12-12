@@ -194,9 +194,9 @@ pub fn write_python_part(
     pyproject_toml: Option<&PyProjectToml>,
     target_dir: &Path,
 ) -> Result<()> {
-    let Some(python_dir) = project_layout.python_dir() else {
-        return Ok(());
-    };
+    let python_dir = project_layout
+        .python_dir()
+        .unwrap_or(&project_layout.project_root);
     let python_packages = project_layout.python_package_dirs();
 
     // Walk each Python package directory directly rather than walking all of `project_root`.
@@ -1292,6 +1292,61 @@ include = [
                 & 0o777,
             0o755
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_write_python_part_includes_files_for_pure_rust_wheel() -> Result<()> {
+        use super::{ProjectLayout, write_python_part};
+        use normpath::PathExt as _;
+
+        let temp_dir = TempDir::new()?;
+        let project_root = temp_dir.path().normalize()?.into_path_buf();
+        fs::write(project_root.join("notice.txt"), "third-party notice\n")?;
+        let pyproject: crate::PyProjectToml = toml::from_str(
+            r#"
+[build-system]
+requires = ["maturin"]
+build-backend = "maturin"
+[tool.maturin]
+include = [{ path = "notice.txt", format = "wheel" }]
+"#,
+        )?;
+        let layout = ProjectLayout {
+            project_root: project_root.clone(),
+            extension_name: "pure_ext".to_string(),
+            placement: crate::ExtensionPlacement::Wrapped,
+            python: None,
+            data: None,
+        };
+        let metadata = Metadata24::new("pure-ext".to_string(), Version::new([0, 1, 0]));
+        let wheel_dir = temp_dir.path().join("dist");
+        fs::create_dir_all(&wheel_dir)?;
+        let wheel_writer = WheelWriter::new(
+            "py3-none-any",
+            &wheel_dir,
+            &metadata,
+            SimpleFileOptions::default(),
+        )?;
+        let mut writer = VirtualWriter::new(wheel_writer, Override::empty());
+        write_python_part(
+            &mut writer,
+            &layout,
+            Some(&pyproject),
+            &temp_dir.path().join("target"),
+        )?;
+        let wheel_path = writer.finish(
+            &metadata,
+            &project_root,
+            &[WheelTag::new(
+                ["py3".to_string()],
+                ["none".to_string()],
+                ["any".to_string()],
+            )],
+            None,
+        )?;
+        let mut wheel = ZipArchive::new(fs::File::open(&wheel_path)?)?;
+        assert!(wheel.by_name("notice.txt").is_ok());
         Ok(())
     }
 }

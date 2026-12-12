@@ -1070,4 +1070,88 @@ mod tests {
             .unwrap();
         assert_eq!(tag.to_string(), "cp312-cp312-linux_aarch64");
     }
+
+    #[test]
+    fn test_get_wheel_tag_pypy_graalpy_hurd_and_windows_freethreaded() {
+        let linux = target_with_cross("x86_64-unknown-linux-gnu", true);
+
+        // PyPy 3.11 & 3.12 with manylinux tag passthrough
+        for (minor, ext_suffix, expected) in [
+            (
+                11,
+                ".pypy311-pp73-x86_64-linux-gnu.so",
+                "pp311-pypy311_pp73-manylinux_2_17_x86_64",
+            ),
+            (
+                12,
+                ".pypy312-pp80-x86_64-linux-gnu.so",
+                "pp312-pypy312_pp80-manylinux_2_17_x86_64",
+            ),
+        ] {
+            let mut pypy = PythonInterpreter::placeholder(3, minor, &linux);
+            pypy.abi.interpreter_kind = InterpreterKind::PyPy;
+            pypy.implementation_name = "pypy".to_string();
+            pypy.abi.ext_suffix = ext_suffix.to_string();
+            let tag = pypy
+                .get_wheel_tag(&linux, &[PlatformTag::manylinux2014()], || {
+                    Ok(BTreeSet::from(["manylinux_2_17_x86_64".to_string()]))
+                })
+                .unwrap();
+            assert_eq!(tag.to_string(), expected);
+        }
+        let mut bad_pypy = PythonInterpreter::placeholder(3, 11, &linux);
+        bad_pypy.abi.interpreter_kind = InterpreterKind::PyPy;
+        bad_pypy.abi.ext_suffix = ".so".to_string();
+        assert!(
+            bad_pypy
+                .get_wheel_tag(&linux, &[], || Ok(BTreeSet::from([
+                    "linux_x86_64".to_string()
+                ])))
+                .is_err()
+        );
+
+        // GraalPy uses resolved platform tag
+        let mut graalpy = PythonInterpreter::placeholder(3, 10, &linux);
+        graalpy.abi.interpreter_kind = InterpreterKind::GraalPy;
+        graalpy.implementation_name = "graalpy".to_string();
+        graalpy.abi.ext_suffix = ".graalpy231-310-native-x86_64-linux.so".to_string();
+        let tag = graalpy
+            .get_wheel_tag(&linux, &[PlatformTag::manylinux2014()], || {
+                Ok(BTreeSet::from(["manylinux2014_x86_64".to_string()]))
+            })
+            .unwrap();
+        assert_eq!(
+            tag.to_string(),
+            "graalpy310-graalpy231_310_native-manylinux2014_x86_64"
+        );
+        graalpy.abi.ext_suffix = ".so".to_string();
+        assert!(
+            graalpy
+                .get_wheel_tag(&linux, &[], || Ok(BTreeSet::from([
+                    "linux_x86_64".to_string()
+                ])))
+                .is_err()
+        );
+
+        // GNU/Hurd uses resolve_platform (not probe.platform)
+        let hurd = target_with_cross("x86_64-unknown-hurd-gnu", false);
+        let mut hurd_interp = PythonInterpreter::placeholder(3, 12, &hurd);
+        hurd_interp.probe = Some(probe("/usr/bin/python3.12", Some("gnu_0_9_x86_64")));
+        let tag = hurd_interp
+            .get_wheel_tag(&hurd, &[], || {
+                Ok(BTreeSet::from(["gnu_x86_64".to_string()]))
+            })
+            .unwrap();
+        assert_eq!(tag.to_string(), "cp312-cp312-gnu_x86_64");
+
+        // Windows free-threaded CPython 3.14t preserves abiflags in wheel tag
+        let win = target_with_cross("x86_64-pc-windows-msvc", true);
+        let mut win_ft = PythonInterpreter::placeholder(3, 14, &win);
+        win_ft.abi.abiflags = "t".to_string();
+        win_ft.abi.gil_disabled = true;
+        let tag = win_ft
+            .get_wheel_tag(&win, &[], || Ok(BTreeSet::from(["win_amd64".to_string()])))
+            .unwrap();
+        assert_eq!(tag.to_string(), "cp314-cp314t-win_amd64");
+    }
 }

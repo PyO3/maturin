@@ -292,3 +292,25 @@ fn handle_cffi_call_result(python: &Path, ffi_py: &Path, output: &Output) -> Res
         Ok(ffi_py_content)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::cffi_header;
+    use fs_err as fs;
+    use tempfile::TempDir;
+
+    #[test]
+    fn cffi_header_finds_custom_header_in_workspace_target_dir() {
+        let workspace = TempDir::new().unwrap();
+        let crate_dir = workspace.path().join("crates/my-cffi");
+        let target_dir = workspace.path().join("target");
+        fs::create_dir_all(&crate_dir).unwrap();
+        fs::create_dir_all(&target_dir).unwrap();
+        let custom_header = target_dir.join("header.h");
+        fs::write(&custom_header, "int add(int a, int b);\n").unwrap();
+
+        let scratch = TempDir::new().unwrap();
+        let found = cffi_header(&crate_dir, &target_dir, &scratch).unwrap();
+        assert_eq!(found, custom_header);
+    }
+}

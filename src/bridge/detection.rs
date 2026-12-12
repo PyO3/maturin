@@ -118,16 +118,14 @@ pub fn find_bridge_with_deps(
         if !bridge.is_bin() && bridge.is_pyo3_crate(lib) {
             let lib_name = lib.as_str();
             let pyo3 = bridge.pyo3().expect("should be pyo3 bindings");
-            if !deps.features(lib_name).contains(&"extension-module") {
-                let version = &pyo3.version;
-                if (version.major, version.minor) < (0, 26) {
-                    // pyo3 0.26+ will use the `PYO3_BUILD_EXTENSION_MODULE` env var instead
-                    eprintln!(
-                        "⚠️  Warning: You're building a library without activating {lib}'s \
-                        `extension-module` feature. \
-                        See https://pyo3.rs/v{version}/building-and-distribution.html#the-extension-module-feature"
-                    );
-                }
+            let version = &pyo3.version;
+            if should_warn_missing_extension_module(version, &deps.features(lib_name)) {
+                // pyo3 0.26+ will use the `PYO3_BUILD_EXTENSION_MODULE` env var instead
+                eprintln!(
+                    "⚠️  Warning: You're building a library without activating {lib}'s \
+                    `extension-module` feature. \
+                    See https://pyo3.rs/v{version}/building-and-distribution.html#the-extension-module-feature"
+                );
             }
 
             enum NoInterpreter {}
@@ -669,8 +667,18 @@ fn scoped_dependency_features(
     // With multiple `--target` flags (universal2) cargo tree prints one graph
     // per target, so union the features per package across all of them, like
     // `cargo metadata` does with multiple `--filter-platform` flags.
+    parse_cargo_tree_output(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn should_warn_missing_extension_module(version: &semver::Version, features: &[&str]) -> bool {
+    !features.contains(&"extension-module") && (version.major, version.minor) < (0, 26)
+}
+
+fn parse_cargo_tree_output(
+    stdout: &str,
+) -> Result<HashMap<(String, semver::Version), Vec<String>>> {
     let mut scoped: HashMap<(String, semver::Version), Vec<String>> = HashMap::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
+    for line in stdout.lines() {
         // A line looks like `pyo3 v0.29.0|abi3,default,macros` (path/git
         // dependencies append their source in parentheses), with ` (*)`
         // appended to de-duplicated repeats of a subtree.
@@ -751,4 +759,257 @@ fn pyo3_features_from_conditional<I: InterpreterAbiInfo>(
         }
     }
     extra
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_metadata(
+        root_targets: serde_json::Value,
+        extra_packages: Vec<(&str, &str, Vec<&str>)>,
+    ) -> Metadata {
+        let root_id = "path+file:///demo#my-ext@0.1.0";
+        let mut packages = vec![serde_json::json!({
+            "name": "my-ext",
+            "version": "0.1.0",
+            "id": root_id,
+            "dependencies": [],
+            "targets": root_targets,
+            "features": {},
+            "manifest_path": "/demo/Cargo.toml",
+        })];
+        let mut dep_ids = Vec::new();
+        let mut root_deps = Vec::new();
+        let mut nodes = Vec::new();
+        for (idx, (name, ver, feats)) in extra_packages.iter().enumerate() {
+            let id = format!("registry+https://example.com#{name}@{ver}#{idx}");
+            dep_ids.push(id.clone());
+            root_deps.push(serde_json::json!({
+                "name": name.replace('-', "_"),
+                "pkg": id,
+                "dep_kinds": [{ "kind": null, "target": null }],
+            }));
+            packages.push(serde_json::json!({
+                "name": name,
+                "version": ver,
+                "id": id,
+                "dependencies": [],
+                "targets": [{
+                    "kind": ["lib"],
+                    "crate_types": ["lib"],
+                    "name": name,
+                    "src_path": "/src/lib.rs",
+                    "edition": "2021",
+                    "doc": false,
+                    "doctest": false,
+                    "test": false,
+                }],
+                "features": {},
+                "manifest_path": format!("/deps/{name}-{ver}/Cargo.toml"),
+            }));
+            nodes.push(serde_json::json!({
+                "id": id,
+                "dependencies": [],
+                "deps": [],
+                "features": feats,
+            }));
+        }
+        nodes.insert(
+            0,
+            serde_json::json!({
+                "id": root_id,
+                "dependencies": dep_ids,
+                "deps": root_deps,
+                "features": [],
+            }),
+        );
+        serde_json::from_value(serde_json::json!({
+            "packages": packages,
+            "workspace_members": [root_id],
+            "workspace_default_members": [root_id],
+            "resolve": {
+                "nodes": nodes,
+                "root": root_id,
+            },
+            "target_directory": "/demo/target",
+            "version": 1,
+            "workspace_root": "/demo",
+            "metadata": null,
+        }))
+        .unwrap()
+    }
+
+    fn cdylib_targets() -> serde_json::Value {
+        serde_json::json!([{
+            "kind": ["cdylib"],
+            "crate_types": ["cdylib"],
+            "name": "my_ext",
+            "src_path": "/demo/src/lib.rs",
+            "edition": "2021",
+            "doc": false,
+            "doctest": false,
+            "test": false,
+        }])
+    }
+
+    #[test]
+    fn multi_version_pyo3_guards_and_cargo_tree_parsing() {
+        let meta = synthetic_metadata(
+            cdylib_targets(),
+            vec![
+                ("pyo3", "0.25.0", vec!["macros"]),
+                (
+                    "pyo3",
+                    "0.29.0",
+                    vec!["abi3", "generate-import-lib", "macros"],
+                ),
+                ("pyo3-ffi", "0.29.0", vec!["abi3"]),
+            ],
+        );
+        let scoped = parse_cargo_tree_output(
+            "pyo3 v0.25.0|macros\npyo3 v0.29.0|abi3,macros (*)\npyo3-ffi v0.29.0|abi3\n",
+        )
+        .unwrap();
+        assert_eq!(scoped.len(), 3);
+        assert_eq!(
+            scoped[&("pyo3".to_string(), semver::Version::new(0, 25, 0))],
+            vec!["macros"]
+        );
+        assert_eq!(
+            scoped[&("pyo3".to_string(), semver::Version::new(0, 29, 0))],
+            vec!["abi3", "macros"]
+        );
+        assert!(parse_cargo_tree_output("pyo3 not-a-version|macros\n").is_err());
+
+        let deps = CrateDependencies {
+            nodes: current_crate_dependencies(&meta).unwrap(),
+            scoped_features: scoped,
+            cargo_metadata: &meta,
+        };
+        // Common scoped features across both pyo3 versions must NOT leak abi3 (#3266)
+        assert_eq!(deps.features("pyo3"), vec!["macros"]);
+        // Ambiguous pyo3 versions must NOT claim import-lib support or fall through to pyo3-ffi
+        assert!(!has_windows_import_lib_support(&meta, &deps).unwrap());
+        // Ambiguous pyo3 versions must error cleanly in find_bridge_with_deps
+        let err = find_bridge_with_deps(&meta, None, &deps).unwrap_err();
+        assert!(
+            err.to_string().contains("multiple versions of `pyo3`"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn windows_import_lib_support_and_old_pyo3_without_pyo3_ffi() {
+        // pyo3 >= 0.29.0 supports raw-dylib without generate-import-lib (#3145)
+        for (pkg, ver, feats, expected) in [
+            ("pyo3", "0.28.9", vec![], false),
+            ("pyo3", "0.28.9", vec!["generate-import-lib"], true),
+            ("pyo3", "0.28.9", vec!["generate-abi3-import-lib"], true),
+            ("pyo3", "0.29.0", vec![], true),
+            ("pyo3-ffi", "0.29.0", vec![], true),
+        ] {
+            let meta = synthetic_metadata(cdylib_targets(), vec![(pkg, ver, feats)]);
+            let deps = CrateDependencies {
+                nodes: current_crate_dependencies(&meta).unwrap(),
+                scoped_features: HashMap::new(),
+                cargo_metadata: &meta,
+            };
+            assert_eq!(
+                has_windows_import_lib_support(&meta, &deps).unwrap(),
+                expected,
+                "{pkg} {ver}"
+            );
+        }
+
+        // Old pyo3 (0.14.5) without pyo3-ffi dependency must not panic (#2640)
+        let old_meta = synthetic_metadata(cdylib_targets(), vec![("pyo3", "0.14.5", vec![])]);
+        let old_deps = CrateDependencies {
+            nodes: current_crate_dependencies(&old_meta).unwrap(),
+            scoped_features: HashMap::new(),
+            cargo_metadata: &old_meta,
+        };
+        let bridge = find_bridge_with_deps(&old_meta, None, &old_deps).unwrap();
+        match bridge {
+            BridgeModel::PyO3(pyo3) => {
+                assert_eq!(pyo3.crate_name, PyO3Crate::PyO3);
+                assert_eq!(pyo3.version, semver::Version::new(0, 14, 5));
+                assert!(pyo3.metadata.is_none());
+            }
+            other => panic!("expected PyO3, got {other:?}"),
+        }
+
+        // extension-module warning threshold (#2789)
+        assert!(should_warn_missing_extension_module(
+            &semver::Version::new(0, 25, 1),
+            &[]
+        ));
+        assert!(!should_warn_missing_extension_module(
+            &semver::Version::new(0, 25, 1),
+            &["extension-module"]
+        ));
+        assert!(!should_warn_missing_extension_module(
+            &semver::Version::new(0, 26, 0),
+            &[]
+        ));
+        assert!(!should_warn_missing_extension_module(
+            &semver::Version::new(0, 29, 0),
+            &[]
+        ));
+    }
+
+    #[test]
+    fn find_bridge_ignores_custom_build_example_and_test_bin_targets() {
+        // Crate with pyo3 + lib + build.rs/example/test targets must NOT be misdetected as Bin (#1149)
+        let targets = serde_json::json!([
+            {
+                "kind": ["lib"],
+                "crate_types": ["rlib"],
+                "name": "my_ext",
+                "src_path": "/demo/src/lib.rs",
+                "edition": "2021",
+                "doc": false,
+                "doctest": false,
+                "test": false,
+            },
+            {
+                "kind": ["custom-build"],
+                "crate_types": ["bin"],
+                "name": "build-script-build",
+                "src_path": "/demo/build.rs",
+                "edition": "2021",
+                "doc": false,
+                "doctest": false,
+                "test": false,
+            },
+            {
+                "kind": ["example"],
+                "crate_types": ["bin"],
+                "name": "ex1",
+                "src_path": "/demo/examples/ex1.rs",
+                "edition": "2021",
+                "doc": false,
+                "doctest": false,
+                "test": false,
+            },
+            {
+                "kind": ["test"],
+                "crate_types": ["bin"],
+                "name": "t1",
+                "src_path": "/demo/tests/t1.rs",
+                "edition": "2021",
+                "doc": false,
+                "doctest": false,
+                "test": false,
+            }
+        ]);
+        let meta = synthetic_metadata(targets, vec![("pyo3", "0.28.0", vec![])]);
+        let deps = CrateDependencies {
+            nodes: current_crate_dependencies(&meta).unwrap(),
+            scoped_features: HashMap::new(),
+            cargo_metadata: &meta,
+        };
+        let bridge = find_bridge_with_deps(&meta, None, &deps).unwrap();
+        assert!(matches!(bridge, BridgeModel::PyO3(_)), "got {bridge:?}");
+    }
 }

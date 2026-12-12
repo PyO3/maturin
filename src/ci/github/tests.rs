@@ -540,6 +540,10 @@ fn test_generate_emscripten_pytest_uses_hidden_emsdk_cache() {
 
     assert!(conf.contains("actions-cache-folder: .emsdk-cache\n"));
     assert!(!conf.contains("actions-cache-folder: emsdk-cache\n"));
+    assert!(conf.contains(
+        "pip install example --no-index --no-deps --find-links dist --force-reinstall\n"
+    ));
+    assert!(conf.contains("pip install example pytest\n"));
     assert!(conf.contains("python -m pytest\n"));
 }
 
@@ -602,4 +606,37 @@ fn test_generate_github_quotes_numeric_toolchain_and_escapes_musllinux_chdir() {
         conf.contains("args: --release --out dist --manifest-path my project/Cargo.toml -i python3.14t -- -C target-cpu=native"),
         "free-threaded -i flag must precede user extra_args with --:\n{conf}"
     );
+}
+
+#[test]
+fn test_workflow_header_rewrites_new_and_init_commands() {
+    use super::render::workflow_header_from_args;
+
+    let from_new = workflow_header_from_args(
+        ["/usr/local/bin/maturin", "new", "my-proj"]
+            .into_iter()
+            .map(String::from),
+    );
+    assert!(from_new.contains("#    maturin generate-ci github\n"));
+    assert!(!from_new.contains("maturin new"));
+
+    let from_init = workflow_header_from_args(
+        ["/usr/local/bin/maturin", "init", "--bindings", "pyo3"]
+            .into_iter()
+            .map(String::from),
+    );
+    assert!(from_init.contains("#    maturin generate-ci github\n"));
+    assert!(!from_init.contains("maturin init"));
+
+    let from_generate_ci = workflow_header_from_args(
+        [
+            "/usr/local/bin/maturin",
+            "generate-ci",
+            "github",
+            "--pytest",
+        ]
+        .into_iter()
+        .map(String::from),
+    );
+    assert!(from_generate_ci.contains("#    maturin generate-ci github --pytest\n"));
 }

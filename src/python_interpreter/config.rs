@@ -470,6 +470,22 @@ impl TargetPythonAbi {
         stable_abi: Option<StableAbi>,
         use_target_abi: bool,
     ) -> String {
+        let cross_lib_dir = std::env::var("PYO3_CROSS_LIB_DIR").ok();
+        self.pyo3_config_file_with_cross_lib_dir(
+            target,
+            stable_abi,
+            use_target_abi,
+            cross_lib_dir.as_deref(),
+        )
+    }
+
+    fn pyo3_config_file_with_cross_lib_dir(
+        &self,
+        target: &Target,
+        stable_abi: Option<StableAbi>,
+        use_target_abi: bool,
+        cross_lib_dir: Option<&str>,
+    ) -> String {
         let build_flags = if self.gil_disabled {
             "Py_GIL_DISABLED"
         } else {
@@ -549,7 +565,7 @@ suppress_build_script_link_lines=false"#,
         // The pointer width is a property of the target, never of whichever
         // interpreter maturin probed (see `TargetPythonAbi` docs).
         write!(content, "\npointer_width={}", target.pointer_width()).unwrap();
-        if let Ok(lib_dir) = std::env::var("PYO3_CROSS_LIB_DIR") {
+        if let Some(lib_dir) = cross_lib_dir {
             write!(content, "\nlib_dir={}", lib_dir).unwrap();
         }
         content
@@ -711,6 +727,36 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sysconfig.ext_suffix, ".cpython-310-arm-linux-gnueabihf.so");
+
+        let sysconfig = TargetPythonAbi::lookup_one(
+            &Target::from_resolved_target_triple("powerpc64-unknown-linux-gnu").unwrap(),
+            InterpreterKind::CPython,
+            (3, 10),
+            "",
+        )
+        .unwrap();
+        assert_eq!(sysconfig.ext_suffix, ".cpython-310-powerpc64-linux-gnu.so");
+
+        // Android PYO3_CROSS_LIB_DIR writes lib_dir= into pyo3_config_file (#2825)
+        let android = Target::from_resolved_target_triple("aarch64-linux-android").unwrap();
+        let android_cfg = TargetPythonAbi {
+            major: 3,
+            minor: 13,
+            interpreter_kind: InterpreterKind::CPython,
+            abiflags: String::new(),
+            ext_suffix: ".cpython-313-aarch64-linux-android.so".to_string(),
+            gil_disabled: false,
+        };
+        let without_dir =
+            android_cfg.pyo3_config_file_with_cross_lib_dir(&android, None, true, None);
+        assert!(!without_dir.contains("lib_dir="));
+        let with_dir = android_cfg.pyo3_config_file_with_cross_lib_dir(
+            &android,
+            None,
+            true,
+            Some("/ndk/python/lib"),
+        );
+        assert!(with_dir.contains("\nlib_dir=/ndk/python/lib"));
 
         let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("powerpc64le-unknown-linux-gnu").unwrap(),

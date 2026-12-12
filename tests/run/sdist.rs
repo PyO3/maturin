@@ -2523,3 +2523,560 @@ fn workspace_license_files() {
         Some((Path::new("hello_world-0.1.0/Cargo.toml"), cargo_toml)),
     )
 }
+
+#[cfg(unix)]
+#[test]
+fn sdist_symlinked_cargo_toml_outside_project_root() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let shared_dir = temp_dir.path().join("shared");
+    let project_dir = temp_dir.path().join("project");
+    fs_err::create_dir_all(&shared_dir).unwrap();
+    fs_err::create_dir_all(project_dir.join("src")).unwrap();
+
+    fs_err::write(
+        shared_dir.join("Cargo.toml"),
+        indoc!(
+            r#"
+            [package]
+            name = "sym-pkg"
+            version = "0.1.0"
+            edition = "2021"
+
+            [[bin]]
+            name = "sym-pkg"
+            path = "src/main.rs"
+            "#
+        ),
+    )
+    .unwrap();
+    fs_err::write(project_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs_err::write(
+        project_dir.join("pyproject.toml"),
+        indoc!(
+            r#"
+            [project]
+            name = "sym-pkg"
+            version = "0.1.0"
+
+            [build-system]
+            requires = ["maturin>=1.0,<2.0"]
+            build-backend = "maturin"
+
+            [tool.maturin]
+            bindings = "bin"
+            "#
+        ),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("../shared/Cargo.toml", project_dir.join("Cargo.toml")).unwrap();
+
+    let out_dir = temp_dir.path().join("dist");
+    let output = Command::new(env!("CARGO_BIN_EXE_maturin"))
+        .args(["sdist", "-o"])
+        .arg(&out_dir)
+        .current_dir(&project_dir)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "maturin sdist failed for symlinked Cargo.toml:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let sdist_path = out_dir.join("sym_pkg-0.1.0.tar.gz");
+    let tar_gz = fs_err::File::open(&sdist_path).unwrap();
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(tar_gz));
+    let files: BTreeSet<String> = archive
+        .entries()
+        .unwrap()
+        .map(|entry| entry.unwrap().path().unwrap().display().to_string())
+        .collect();
+    expect![[r#"
+        {
+            "sym_pkg-0.1.0/Cargo.lock",
+            "sym_pkg-0.1.0/Cargo.toml",
+            "sym_pkg-0.1.0/PKG-INFO",
+            "sym_pkg-0.1.0/pyproject.toml",
+            "sym_pkg-0.1.0/src/main.rs",
+        }
+    "#]]
+    .assert_debug_eq(&files);
+}
+
+#[test]
+fn sdist_workspace_member_with_in_crate_python_src_layout() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let workspace_dir = temp_dir.path();
+    fs_err::write(
+        workspace_dir.join("Cargo.toml"),
+        indoc!(
+            r#"
+            [workspace]
+            resolver = "2"
+            members = ["crates/py-pkg"]
+            "#
+        ),
+    )
+    .unwrap();
+
+    let member_dir = workspace_dir.join("crates/py-pkg");
+    fs_err::create_dir_all(member_dir.join("src/py_pkg")).unwrap();
+    fs_err::write(member_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs_err::write(member_dir.join("src/py_pkg/__init__.py"), "VALUE = 1\n").unwrap();
+    fs_err::write(
+        member_dir.join("Cargo.toml"),
+        indoc!(
+            r#"
+            [package]
+            name = "py-pkg"
+            version = "0.1.0"
+            edition = "2021"
+
+            [[bin]]
+            name = "py-pkg"
+            path = "src/main.rs"
+            "#
+        ),
+    )
+    .unwrap();
+    fs_err::write(
+        member_dir.join("pyproject.toml"),
+        indoc!(
+            r#"
+            [project]
+            name = "py-pkg"
+            version = "0.1.0"
+
+            [build-system]
+            requires = ["maturin>=1.0,<2.0"]
+            build-backend = "maturin"
+
+            [tool.maturin]
+            bindings = "bin"
+            module-name = "py_pkg"
+            python-source = "src"
+            "#
+        ),
+    )
+    .unwrap();
+
+    handle_result(other::test_source_distribution(
+        &member_dir,
+        SdistGenerator::Cargo,
+        expect![[r#"
+            {
+                "py_pkg-0.1.0/Cargo.lock",
+                "py_pkg-0.1.0/Cargo.toml",
+                "py_pkg-0.1.0/PKG-INFO",
+                "py_pkg-0.1.0/crates/py-pkg/Cargo.toml",
+                "py_pkg-0.1.0/crates/py-pkg/src/main.rs",
+                "py_pkg-0.1.0/pyproject.toml",
+                "py_pkg-0.1.0/src/py_pkg/__init__.py",
+            }
+        "#]],
+        Some((
+            Path::new("py_pkg-0.1.0/pyproject.toml"),
+            expect![[r#"
+                [project]
+                name = "py-pkg"
+                version = "0.1.0"
+
+                [build-system]
+                requires = ["maturin>=1.0,<2.0"]
+                build-backend = "maturin"
+
+                [tool.maturin]
+                bindings = "bin"
+                module-name = "py_pkg"
+                manifest-path = "crates/py-pkg/Cargo.toml"
+                python-source = "src"
+            "#]],
+        )),
+        "sdist-workspace-member-in-crate-python-src",
+    ));
+}
+
+#[test]
+fn with_data_sdist() {
+    run_sdist_case(
+        SdistCase {
+            id: "sdist-with-data",
+            package: "test-crates/with-data",
+            generator: SdistGenerator::Cargo,
+        },
+        expect![[r#"
+            {
+                "with_data-0.1.0/Cargo.lock",
+                "with_data-0.1.0/Cargo.toml",
+                "with_data-0.1.0/PKG-INFO",
+                "with_data-0.1.0/check_installed/check_installed.py",
+                "with_data-0.1.0/pyproject.toml",
+                "with_data-0.1.0/src/lib.rs",
+                "with_data-0.1.0/with_data.data/data/data_subdir/hello.txt",
+                "with_data-0.1.0/with_data.data/headers/empty.h",
+            }
+        "#]],
+        None,
+    );
+}
+
+#[test]
+fn sdist_path_dep_in_different_workspace_inside_sdist_root() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let repo = temp_dir.path();
+
+    let other_ws = repo.join("other_ws");
+    let dep_dir = other_ws.join("crates/dep");
+    fs_err::create_dir_all(dep_dir.join("src")).unwrap();
+    fs_err::write(
+        other_ws.join("Cargo.toml"),
+        indoc!(
+            r#"
+            [workspace]
+            resolver = "2"
+            members = ["crates/dep"]
+
+            [workspace.package]
+            edition = "2021"
+            "#
+        ),
+    )
+    .unwrap();
+    fs_err::write(
+        dep_dir.join("Cargo.toml"),
+        indoc!(
+            r#"
+            [package]
+            name = "dep"
+            version = "0.1.0"
+            edition.workspace = true
+            "#
+        ),
+    )
+    .unwrap();
+    fs_err::write(dep_dir.join("src/lib.rs"), "pub fn val() -> u8 { 1 }\n").unwrap();
+
+    let py_dir = repo.join("py");
+    fs_err::create_dir_all(py_dir.join("src")).unwrap();
+    fs_err::write(
+        py_dir.join("Cargo.toml"),
+        indoc!(
+            r#"
+            [package]
+            name = "py"
+            version = "0.1.0"
+            edition = "2021"
+
+            [dependencies]
+            dep = { path = "../other_ws/crates/dep" }
+
+            [workspace]
+            "#
+        ),
+    )
+    .unwrap();
+    fs_err::write(py_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs_err::write(
+        py_dir.join("pyproject.toml"),
+        indoc!(
+            r#"
+            [project]
+            name = "py"
+            version = "0.1.0"
+
+            [build-system]
+            requires = ["maturin>=1.0,<2.0"]
+            build-backend = "maturin"
+
+            [tool.maturin]
+            bindings = "bin"
+            "#
+        ),
+    )
+    .unwrap();
+
+    handle_result(other::test_source_distribution(
+        &py_dir,
+        SdistGenerator::Cargo,
+        expect![[r#"
+            {
+                "py-0.1.0/PKG-INFO",
+                "py-0.1.0/other_ws/Cargo.toml",
+                "py-0.1.0/other_ws/crates/dep/Cargo.toml",
+                "py-0.1.0/other_ws/crates/dep/src/lib.rs",
+                "py-0.1.0/py/Cargo.lock",
+                "py-0.1.0/py/Cargo.toml",
+                "py-0.1.0/py/src/main.rs",
+                "py-0.1.0/pyproject.toml",
+            }
+        "#]],
+        None,
+        "sdist-different-workspace-inside-root",
+    ));
+}
+
+#[test]
+fn sdist_ignores_compiled_python_artifacts_from_cargo_package_list() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let project_dir = temp_dir.path();
+    fs_err::create_dir_all(project_dir.join("src")).unwrap();
+    fs_err::write(project_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs_err::write(
+        project_dir.join("Cargo.toml"),
+        indoc!(
+            r#"
+            [package]
+            name = "compiled-artifacts"
+            version = "0.1.0"
+            edition = "2021"
+            "#
+        ),
+    )
+    .unwrap();
+    fs_err::write(
+        project_dir.join("pyproject.toml"),
+        indoc!(
+            r#"
+            [project]
+            name = "compiled-artifacts"
+            version = "0.1.0"
+
+            [build-system]
+            requires = ["maturin>=1.0,<2.0"]
+            build-backend = "maturin"
+
+            [tool.maturin]
+            bindings = "bin"
+            "#
+        ),
+    )
+    .unwrap();
+    for artifact in ["extra.so", "extra.pyc", "extra.pyo", "extra.pyd"] {
+        fs_err::write(project_dir.join(artifact), b"compiled").unwrap();
+    }
+
+    handle_result(other::test_source_distribution(
+        project_dir,
+        SdistGenerator::Cargo,
+        expect![[r#"
+            {
+                "compiled_artifacts-0.1.0/Cargo.lock",
+                "compiled_artifacts-0.1.0/Cargo.toml",
+                "compiled_artifacts-0.1.0/PKG-INFO",
+                "compiled_artifacts-0.1.0/pyproject.toml",
+                "compiled_artifacts-0.1.0/src/main.rs",
+            }
+        "#]],
+        None,
+        "sdist-ignores-compiled-artifacts",
+    ));
+}
+
+#[test]
+fn sdist_missing_pyproject_toml_errors_clearly() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let project_dir = temp_dir.path().join("no-pyproject");
+    let out_dir = temp_dir.path().join("dist");
+    fs_err::create_dir_all(project_dir.join("src")).unwrap();
+    fs_err::write(project_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs_err::write(
+        project_dir.join("Cargo.toml"),
+        indoc!(
+            r#"
+            [package]
+            name = "no-pyproject"
+            version = "0.1.0"
+            edition = "2021"
+            "#
+        ),
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_maturin"))
+        .args(["sdist", "-m"])
+        .arg(project_dir.join("Cargo.toml"))
+        .arg("-o")
+        .arg(&out_dir)
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "expected `maturin sdist` without pyproject.toml to fail"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Failed to build source distribution, pyproject.toml not found"),
+        "unexpected stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn sdist_warns_missing_maturin_version_once_with_manifest_path() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let project_dir = temp_dir.path().join("warn-once");
+    let sub_dir = project_dir.join("sub");
+    let out_dir = temp_dir.path().join("dist");
+    fs_err::create_dir_all(sub_dir.join("src")).unwrap();
+    fs_err::write(sub_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs_err::write(
+        sub_dir.join("Cargo.toml"),
+        indoc!(
+            r#"
+            [package]
+            name = "warn-once"
+            version = "0.1.0"
+            edition = "2021"
+            "#
+        ),
+    )
+    .unwrap();
+    fs_err::write(
+        project_dir.join("pyproject.toml"),
+        indoc!(
+            r#"
+            [project]
+            name = "warn-once"
+            version = "0.1.0"
+
+            [build-system]
+            requires = ["maturin"]
+            build-backend = "maturin"
+
+            [tool.maturin]
+            bindings = "bin"
+            manifest-path = "sub/Cargo.toml"
+            "#
+        ),
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_maturin"))
+        .args(["sdist", "-o"])
+        .arg(&out_dir)
+        .current_dir(&project_dir)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "maturin sdist failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let warning_count = stderr
+        .matches("Please use maturin in pyproject.toml with a version constraint")
+        .count();
+    assert_eq!(
+        warning_count, 1,
+        "expected missing maturin version warning exactly once, got {warning_count}:\n{stderr}"
+    );
+}
+
+#[test]
+fn sdist_excludes_previous_archive_for_cwd_relative_and_brace_out_dirs() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let parent_dir = temp_dir.path();
+    let project_dir = parent_dir.join("demo");
+    fs_err::create_dir_all(project_dir.join("src")).unwrap();
+    fs_err::write(project_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs_err::write(
+        project_dir.join("Cargo.toml"),
+        indoc!(
+            r#"
+            [package]
+            name = "demo"
+            version = "0.1.0"
+            edition = "2021"
+            "#
+        ),
+    )
+    .unwrap();
+    fs_err::write(
+        project_dir.join("pyproject.toml"),
+        indoc!(
+            r#"
+            [project]
+            name = "demo"
+            version = "0.1.0"
+
+            [build-system]
+            requires = ["maturin>=1.0,<2.0"]
+            build-backend = "maturin"
+
+            [tool.maturin]
+            bindings = "bin"
+            "#
+        ),
+    )
+    .unwrap();
+
+    // Run twice from parent directory with relative `-m demo/Cargo.toml -o <out>`
+    // including literal brace characters (`dist{a,b}` and `dist{`).
+    for out_rel in ["demo/dist", "demo/dist{a,b}", "demo/dist{"] {
+        for _ in 0..2 {
+            let output = Command::new(env!("CARGO_BIN_EXE_maturin"))
+                .args(["sdist", "-m", "demo/Cargo.toml", "-o", out_rel])
+                .current_dir(parent_dir)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "maturin sdist failed for `-o {out_rel}`:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let sdist_path = parent_dir.join(out_rel).join("demo-0.1.0.tar.gz");
+        let tar_gz = fs_err::File::open(&sdist_path).unwrap();
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(tar_gz));
+        let files: BTreeSet<String> = archive
+            .entries()
+            .unwrap()
+            .map(|entry| entry.unwrap().path().unwrap().display().to_string())
+            .collect();
+        assert!(
+            !files.iter().any(|f| f.ends_with(".tar.gz")),
+            "sdist for `-o {out_rel}` must not include previous archive: {files:#?}"
+        );
+        // Clean up the previous out dir before testing the next one so the next
+        // iteration doesn't package an unrelated directory from an earlier loop.
+        fs_err::remove_dir_all(parent_dir.join(out_rel)).unwrap();
+    }
+
+    // Symlinked `--out alias/..` where `alias` points to `demo/distlink/sub`
+    // must resolve the symlink before `..` so `demo/distlink/demo-0.1.0.tar.gz`
+    // is excluded on the second run.
+    #[cfg(unix)]
+    {
+        let distlink = project_dir.join("distlink");
+        let sub = distlink.join("sub");
+        fs_err::create_dir_all(&sub).unwrap();
+        std::os::unix::fs::symlink(&sub, parent_dir.join("alias")).unwrap();
+
+        for _ in 0..2 {
+            let output = Command::new(env!("CARGO_BIN_EXE_maturin"))
+                .args(["sdist", "-m", "demo/Cargo.toml", "-o", "alias/.."])
+                .current_dir(parent_dir)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "maturin sdist failed for `-o alias/..`:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let sdist_path = distlink.join("demo-0.1.0.tar.gz");
+        let tar_gz = fs_err::File::open(&sdist_path).unwrap();
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(tar_gz));
+        let files: BTreeSet<String> = archive
+            .entries()
+            .unwrap()
+            .map(|entry| entry.unwrap().path().unwrap().display().to_string())
+            .collect();
+        assert!(
+            !files.iter().any(|f| f.ends_with(".tar.gz")),
+            "sdist for `-o alias/..` must not include previous archive: {files:#?}"
+        );
+    }
+}

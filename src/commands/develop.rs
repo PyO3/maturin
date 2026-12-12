@@ -43,6 +43,21 @@ fn normalize_env_venv_path(path: PathBuf) -> PathBuf {
     path
 }
 
+fn detect_venv_from_env(
+    virtual_env: Option<PathBuf>,
+    conda_prefix: Option<PathBuf>,
+) -> Result<Option<PathBuf>> {
+    match (virtual_env, conda_prefix) {
+        (Some(dir), None) => Ok(Some(dir)),
+        (None, Some(dir)) => Ok(Some(dir)),
+        (Some(venv), Some(conda)) if venv == conda => Ok(Some(venv)),
+        (Some(_), Some(_)) => {
+            bail!("Both VIRTUAL_ENV and CONDA_PREFIX are set. Please unset one of them")
+        }
+        (None, None) => Ok(None),
+    }
+}
+
 fn detect_venv(target: &Target) -> Result<PathBuf> {
     let virtual_env = env::var_os("VIRTUAL_ENV")
         .map(PathBuf::from)
@@ -51,17 +66,9 @@ fn detect_venv(target: &Target) -> Result<PathBuf> {
         .map(PathBuf::from)
         .map(normalize_env_venv_path);
 
-    match (virtual_env, conda_prefix) {
-        (Some(dir), None) => return Ok(dir),
-        (None, Some(dir)) => return Ok(dir),
-        (Some(venv), Some(conda)) if venv == conda => return Ok(venv),
-        (Some(_), Some(_)) => {
-            bail!("Both VIRTUAL_ENV and CONDA_PREFIX are set. Please unset one of them")
-        }
-        (None, None) => {
-            // No env var, try finding .venv
-        }
-    };
+    if let Some(dir) = detect_venv_from_env(virtual_env, conda_prefix)? {
+        return Ok(dir);
+    }
 
     let current_dir = env::current_dir().context("Failed to detect current directory ಠ_ಠ")?;
     // .venv in the current or any parent directory
@@ -122,5 +129,31 @@ mod tests {
         );
         assert_eq!(git_bash_path_to_windows(Path::new("/usr/local/venv")), None);
         assert_eq!(git_bash_path_to_windows(Path::new("relative/.venv")), None);
+    }
+
+    #[test]
+    fn test_detect_venv_from_env_allows_identical_virtual_env_and_conda_prefix() {
+        use super::detect_venv_from_env;
+
+        assert_eq!(
+            detect_venv_from_env(Some(PathBuf::from("/env")), Some(PathBuf::from("/env"))).unwrap(),
+            Some(PathBuf::from("/env"))
+        );
+        let err = detect_venv_from_env(Some(PathBuf::from("/venv")), Some(PathBuf::from("/conda")))
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Both VIRTUAL_ENV and CONDA_PREFIX are set"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(
+            detect_venv_from_env(Some(PathBuf::from("/venv")), None).unwrap(),
+            Some(PathBuf::from("/venv"))
+        );
+        assert_eq!(
+            detect_venv_from_env(None, Some(PathBuf::from("/conda"))).unwrap(),
+            Some(PathBuf::from("/conda"))
+        );
+        assert_eq!(detect_venv_from_env(None, None).unwrap(), None);
     }
 }

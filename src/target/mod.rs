@@ -440,17 +440,7 @@ impl Target {
         }
         let machine = PlatformInfo::new().map(|info| info.machine().to_string_lossy().into_owned());
         let arch = match machine {
-            Ok(machine) => {
-                let linux32 = (machine == "x86_64" && self.arch != Arch::X86_64)
-                    || (machine == "aarch64" && self.arch != Arch::Aarch64);
-                if linux32 {
-                    // When running in Docker sometimes uname returns 64-bit architecture while the container is actually 32-bit,
-                    // In this case we trust the architecture of rustc target
-                    self.arch.to_string()
-                } else {
-                    machine
-                }
-            }
+            Ok(machine) => resolve_platform_arch(self.arch, &machine),
             Err(err) => {
                 error!("Failed to get machine architecture: {}", err);
                 self.arch.to_string()
@@ -461,11 +451,18 @@ impl Target {
 
     /// Returns the platform release
     pub fn get_platform_release(&self) -> Result<String> {
+        self.get_platform_release_with_env(|key| env::var(key).ok())
+    }
+
+    pub(crate) fn get_platform_release_with_env(
+        &self,
+        env_var: impl Fn(&str) -> Option<String>,
+    ) -> Result<String> {
         let os = self.os.to_string();
-        let os_version = env::var(format!("MATURIN_{}_VERSION", os.to_ascii_uppercase()));
+        let os_version = env_var(&format!("MATURIN_{}_VERSION", os.to_ascii_uppercase()));
         let release = match os_version {
-            Ok(os_ver) => os_ver,
-            Err(_) => {
+            Some(os_ver) => os_ver,
+            None => {
                 let info = PlatformInfo::new()
                     .map_err(|e| anyhow!("Failed to fetch platform information: {e}"))?;
                 info.release().to_string_lossy().into_owned()
@@ -804,20 +801,32 @@ impl Target {
 
 fn venv_bin_dir(venv: &Path, windows: bool) -> PathBuf {
     if windows {
-        let bin_dir = venv.join("Scripts");
-        if bin_dir.join("python.exe").exists() {
-            return bin_dir;
+        // Check for Scripts/python.exe (standard venv) or bin/python.exe (MSYS2),
+        // falling back to venv root for conda environments where Scripts/ exists
+        // without python.exe.
+        let scripts = venv.join("Scripts");
+        if scripts.join("python.exe").exists() {
+            return scripts;
         }
-        // Python installed via msys2 on Windows might produce a POSIX-like venv
-        // See https://github.com/PyO3/maturin/issues/1108
-        let bin_dir = venv.join("bin");
-        if bin_dir.join("python.exe").exists() {
-            return bin_dir;
+        let bin = venv.join("bin");
+        if bin.join("python.exe").exists() {
+            return bin;
         }
-        // for conda environment
         venv.to_path_buf()
     } else {
         venv.join("bin")
+    }
+}
+
+fn resolve_platform_arch(target_arch: Arch, machine: &str) -> String {
+    let linux32 = (machine == "x86_64" && target_arch != Arch::X86_64)
+        || (machine == "aarch64" && target_arch != Arch::Aarch64);
+    if linux32 {
+        // When running in Docker sometimes uname returns 64-bit architecture while the container is actually 32-bit,
+        // In this case we trust the architecture of rustc target
+        target_arch.to_string()
+    } else {
+        machine.to_string()
     }
 }
 
@@ -933,11 +942,111 @@ mod tests {
             ("x86_64-pc-windows-gnu", "aarch64-pc-windows-gnullvm"),
             ("x86_64-unknown-linux-gnu", "x86_64-pc-windows-gnullvm"),
             ("x86_64-pc-windows-gnu", "x86_64-pc-windows-msvc"),
+            ("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"),
+            ("i686-pc-windows-msvc", "x86_64-pc-windows-msvc"),
         ] {
             assert!(
                 make_target(host, target_triple).cross_compiling(),
                 "{host} -> {target_triple} should be cross-compiling"
             );
         }
+
+        // Windows 64-bit -> 32-bit and ARM64 -> x86_64 run natively
+        for (host, target_triple) in [
+            ("x86_64-pc-windows-msvc", "i686-pc-windows-msvc"),
+            ("x86_64-pc-windows-gnu", "i686-pc-windows-gnu"),
+            ("aarch64-pc-windows-msvc", "x86_64-pc-windows-msvc"),
+            ("aarch64-pc-windows-gnullvm", "x86_64-pc-windows-gnullvm"),
+        ] {
+            assert!(
+                !make_target(host, target_triple).cross_compiling(),
+                "{host} -> {target_triple} should not be cross-compiling"
+            );
+        }
+    }
+
+    #[test]
+    fn test_resolve_platform_arch_handles_32bit_docker_on_64bit_host() {
+        assert_eq!(resolve_platform_arch(Arch::X86, "x86_64"), "i686");
+        assert_eq!(resolve_platform_arch(Arch::Armv7L, "aarch64"), "armv7l");
+        assert_eq!(resolve_platform_arch(Arch::Armv6L, "aarch64"), "armv6l");
+        assert_eq!(resolve_platform_arch(Arch::X86_64, "x86_64"), "x86_64");
+        assert_eq!(resolve_platform_arch(Arch::Aarch64, "aarch64"), "aarch64");
+        assert_eq!(resolve_platform_arch(Arch::X86, "i686"), "i686");
+        assert_eq!(resolve_platform_arch(Arch::Armv7L, "armv7l"), "armv7l");
+    }
+
+    #[test]
+    fn test_venv_bin_dir_and_python_for_windows_conda_msys2_and_unix() {
+        let win = Target::from_resolved_target_triple("x86_64-pc-windows-msvc").unwrap();
+        let unix = Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
+
+        // Bare conda layout: <venv>/python.exe with no Scripts/
+        let conda_bare = tempfile::tempdir().unwrap();
+        fs_err::write(conda_bare.path().join("python.exe"), "").unwrap();
+        assert_eq!(win.get_venv_bin_dir(conda_bare.path()), conda_bare.path());
+        assert_eq!(
+            win.get_venv_python(conda_bare.path()),
+            conda_bare.path().join("python.exe")
+        );
+
+        // Conda layout with Scripts/ and bin/ directories that do not contain python.exe
+        fs_err::create_dir_all(conda_bare.path().join("Scripts")).unwrap();
+        fs_err::create_dir_all(conda_bare.path().join("bin")).unwrap();
+        assert_eq!(win.get_venv_bin_dir(conda_bare.path()), conda_bare.path());
+        assert_eq!(
+            win.get_venv_python(conda_bare.path()),
+            conda_bare.path().join("python.exe")
+        );
+
+        // MSYS2 POSIX-style venv on Windows: bin/python.exe
+        fs_err::write(conda_bare.path().join("bin").join("python.exe"), "").unwrap();
+        assert_eq!(
+            win.get_venv_bin_dir(conda_bare.path()),
+            conda_bare.path().join("bin")
+        );
+        assert_eq!(
+            win.get_venv_python(conda_bare.path()),
+            conda_bare.path().join("bin").join("python.exe")
+        );
+
+        // Standard Windows venv: Scripts/python.exe takes precedence
+        fs_err::write(conda_bare.path().join("Scripts").join("python.exe"), "").unwrap();
+        assert_eq!(
+            win.get_venv_bin_dir(conda_bare.path()),
+            conda_bare.path().join("Scripts")
+        );
+        assert_eq!(
+            win.get_venv_python(conda_bare.path()),
+            conda_bare.path().join("Scripts").join("python.exe")
+        );
+
+        // Unix venv always uses bin/python
+        assert_eq!(
+            unix.get_venv_bin_dir(conda_bare.path()),
+            conda_bare.path().join("bin")
+        );
+        assert_eq!(
+            unix.get_venv_python(conda_bare.path()),
+            conda_bare.path().join("bin").join("python")
+        );
+    }
+
+    #[test]
+    fn test_ppc64_be_vs_le_and_hurd_python_os() {
+        let be = Target::from_resolved_target_triple("powerpc64-unknown-linux-gnu").unwrap();
+        assert_eq!(be.target_arch(), Arch::Powerpc64);
+        assert_eq!(be.target_arch().as_str(), "ppc64");
+        assert_eq!(be.get_python_arch(), "powerpc64");
+        assert_eq!(be.pointer_width(), 64);
+
+        let le = Target::from_resolved_target_triple("powerpc64le-unknown-linux-gnu").unwrap();
+        assert_eq!(le.target_arch(), Arch::Powerpc64Le);
+        assert_eq!(le.target_arch().as_str(), "ppc64le");
+        assert_eq!(le.get_python_arch(), "powerpc64le");
+        assert_eq!(le.pointer_width(), 64);
+
+        let hurd = Target::from_resolved_target_triple("x86_64-unknown-hurd-gnu").unwrap();
+        assert_eq!(hurd.get_python_os(), "gnu");
     }
 }

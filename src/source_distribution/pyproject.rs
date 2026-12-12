@@ -816,4 +816,101 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn test_add_python_sources_skips_compiled_artifacts() -> Result<()> {
+        use normpath::PathExt as _;
+
+        let temp_dir = TempDir::new()?;
+        let project_root = temp_dir.path().normalize()?.into_path_buf().join("pkg");
+        let pkg_dir = project_root.join("my_pkg");
+        fs::create_dir_all(&pkg_dir)?;
+        fs::write(pkg_dir.join("__init__.py"), "")?;
+        for artifact in ["mod.pyc", "mod.pyo", "ext.pyd", "ext.so", "UPPER.PYC"] {
+            fs::write(pkg_dir.join(artifact), b"compiled")?;
+        }
+
+        let layout = ProjectLayout {
+            project_root: project_root.clone(),
+            python_dir: project_root.clone(),
+            python_module: Some(pkg_dir),
+            python_packages: Vec::new(),
+            rust_module: project_root.join("my_pkg"),
+            extension_name: "my_pkg".to_string(),
+            data: None,
+        };
+        let metadata = Metadata24::new("my-pkg".to_string(), Version::new([0, 1, 0]));
+        let out_dir = temp_dir.path().join("dist");
+        let sdist = SDistWriter::new(&out_dir, &metadata, None)?;
+        let mut writer = VirtualWriter::new(sdist, Override::empty());
+        let root_dir = PathBuf::from("my_pkg-0.1.0");
+        let target_dir = project_root.join("target");
+        add_python_sources_from_layout(
+            &mut writer,
+            &layout,
+            &target_dir,
+            &project_root,
+            &project_root,
+            &root_dir,
+        )?;
+        let pkg_info = root_dir.join("PKG-INFO");
+        writer.add_bytes(&pkg_info, None, b"Metadata-Version: 2.4\n", false)?;
+        let sdist_path = writer.finish(&pkg_info)?;
+
+        let mut archive = Archive::new(GzDecoder::new(fs::File::open(&sdist_path)?));
+        let mut package_files = Vec::new();
+        for entry in archive.entries()? {
+            let path = entry?.path()?.to_string_lossy().into_owned();
+            if path.starts_with("my_pkg-0.1.0/my_pkg/") {
+                package_files.push(path);
+            }
+        }
+        assert_eq!(package_files, ["my_pkg-0.1.0/my_pkg/__init__.py"]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_rewrite_pyproject_toml_updates_manifest_python_source_and_metadata() -> Result<()> {
+        let doc: toml_edit::DocumentMut = indoc::indoc!(
+            r#"
+            [project]
+            name = "my-pkg"
+            version = "0.1.0"
+            readme = "../README.md"
+
+            [project.license]
+            file = "../LICENSE"
+
+            [tool.maturin]
+            bindings = "bin"
+            "#
+        )
+        .parse()?;
+
+        let rewritten = rewrite_pyproject_toml(
+            doc,
+            Path::new("crates/my-pkg/pyproject.toml"),
+            Path::new("crates/my-pkg/Cargo.toml"),
+            Some(Path::new("src")),
+            &[
+                ("readme", "README.md".to_string()),
+                ("license", "LICENSE".to_string()),
+            ],
+        )?;
+        let parsed: toml::Value = toml::from_str(&rewritten)?;
+        assert_eq!(
+            parsed["tool"]["maturin"]["manifest-path"].as_str(),
+            Some("crates/my-pkg/Cargo.toml")
+        );
+        assert_eq!(
+            parsed["tool"]["maturin"]["python-source"].as_str(),
+            Some("src")
+        );
+        assert_eq!(parsed["project"]["readme"].as_str(), Some("README.md"));
+        assert_eq!(
+            parsed["project"]["license"]["file"].as_str(),
+            Some("LICENSE")
+        );
+        Ok(())
+    }
 }

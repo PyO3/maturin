@@ -1071,3 +1071,241 @@ fn test_fold_header_neutralizes_bare_cr() {
     );
     assert!(folded.contains("\n\tRequires-Dist: evil-pkg"));
 }
+
+#[test]
+fn test_merge_version_invalid_info_non_fatal_on_1x() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let major: usize = env!("CARGO_PKG_VERSION_MAJOR").parse().unwrap();
+
+    let missing_version: PyProjectToml = toml::from_str(
+        r#"
+        [build-system]
+        requires = ["maturin"]
+        build-backend = "maturin"
+
+        [project]
+        name = "demo"
+        "#,
+    )
+    .unwrap();
+    let mut meta_missing = Metadata24::new("demo".into(), Version::from_str("1.0.0").unwrap());
+    let res_missing = meta_missing.merge_pyproject_toml(temp_dir.path(), &missing_version);
+    if major <= 1 {
+        res_missing.unwrap();
+        assert_eq!(meta_missing.version, Version::from_str("1.0.0").unwrap());
+    } else {
+        assert!(res_missing.is_err());
+    }
+
+    let conflicting_version: PyProjectToml = toml::from_str(
+        r#"
+        [build-system]
+        requires = ["maturin"]
+        build-backend = "maturin"
+
+        [project]
+        name = "demo"
+        version = "2.0.0"
+        dynamic = ["version"]
+        "#,
+    )
+    .unwrap();
+    let mut meta_conflict = Metadata24::new("demo".into(), Version::from_str("1.0.0").unwrap());
+    let res_conflict = meta_conflict.merge_pyproject_toml(temp_dir.path(), &conflicting_version);
+    if major <= 1 {
+        res_conflict.unwrap();
+        assert_eq!(meta_conflict.version, Version::from_str("2.0.0").unwrap());
+    } else {
+        assert!(res_conflict.is_err());
+    }
+}
+
+#[test]
+fn test_merge_license_skips_directories() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let root = temp_dir.path();
+    fs::create_dir_all(root.join("LICENSES/nested")).unwrap();
+    fs::write(root.join("LICENSES/MIT.txt"), "MIT").unwrap();
+    fs::write(root.join("LICENSE"), "Apache-2.0").unwrap();
+
+    let auto_pyproject: PyProjectToml = toml::from_str(
+        r#"
+        [build-system]
+        requires = ["maturin"]
+        build-backend = "maturin"
+
+        [project]
+        name = "demo"
+        version = "1.0.0"
+        "#,
+    )
+    .unwrap();
+    let mut auto_meta = Metadata24::new("demo".into(), Version::from_str("1.0.0").unwrap());
+    auto_meta
+        .merge_pyproject_toml(root, &auto_pyproject)
+        .unwrap();
+    assert_eq!(auto_meta.license_files, vec![PathBuf::from("LICENSE")]);
+
+    let explicit_pyproject: PyProjectToml = toml::from_str(
+        r#"
+        [build-system]
+        requires = ["maturin"]
+        build-backend = "maturin"
+
+        [project]
+        name = "demo"
+        version = "1.0.0"
+        license-files = ["LICENSES/*"]
+        "#,
+    )
+    .unwrap();
+    let mut explicit_meta = Metadata24::new("demo".into(), Version::from_str("1.0.0").unwrap());
+    explicit_meta
+        .merge_pyproject_toml(root, &explicit_pyproject)
+        .unwrap();
+    assert_eq!(
+        explicit_meta.license_files,
+        vec![PathBuf::from("LICENSES/MIT.txt")]
+    );
+}
+
+#[test]
+fn test_merge_license_escapes_glob_metacharacters_in_project_dir() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let project_dir = temp_dir.path().join("project[1]");
+    fs::create_dir_all(&project_dir).unwrap();
+    fs::write(project_dir.join("LICENSE"), "MIT").unwrap();
+
+    let auto_pyproject: PyProjectToml = toml::from_str(
+        r#"
+        [build-system]
+        requires = ["maturin"]
+        build-backend = "maturin"
+
+        [project]
+        name = "demo"
+        version = "1.0.0"
+        "#,
+    )
+    .unwrap();
+    let mut auto_meta = Metadata24::new("demo".into(), Version::from_str("1.0.0").unwrap());
+    auto_meta
+        .merge_pyproject_toml(&project_dir, &auto_pyproject)
+        .unwrap();
+    assert_eq!(auto_meta.license_files, vec![PathBuf::from("LICENSE")]);
+
+    let explicit_pyproject: PyProjectToml = toml::from_str(
+        r#"
+        [build-system]
+        requires = ["maturin"]
+        build-backend = "maturin"
+
+        [project]
+        name = "demo"
+        version = "1.0.0"
+        license-files = ["LICENSE*"]
+        "#,
+    )
+    .unwrap();
+    let mut explicit_meta = Metadata24::new("demo".into(), Version::from_str("1.0.0").unwrap());
+    explicit_meta
+        .merge_pyproject_toml(&project_dir, &explicit_pyproject)
+        .unwrap();
+    assert_eq!(explicit_meta.license_files, vec![PathBuf::from("LICENSE")]);
+}
+
+#[test]
+fn test_fold_header_crlf_trailing_spaces_and_blank_lines() {
+    let raw = "Copyright (c) 2024   \r\n\r\nPermission is hereby granted.  \r\n   \r\nAll rights reserved.";
+    let folded = super::serialize::fold_header(raw);
+    assert!(!folded.contains('\r'));
+    assert_eq!(
+        folded,
+        "Copyright (c) 2024\n\t\n\tPermission is hereby granted.\n\t\n\tAll rights reserved."
+    );
+
+    let mut meta = Metadata24::new("demo".into(), Version::from_str("1.0.0").unwrap());
+    meta.license = Some(raw.to_string());
+    let contents = meta.to_file_contents().unwrap();
+    contents
+        .parse::<python_pkginfo::Metadata>()
+        .expect("METADATA with folded CRLF license should parse cleanly");
+}
+
+#[test]
+fn test_metadata_header_casing_and_non_duplicate_supported_platform() {
+    let mut meta = Metadata24::new("demo".into(), Version::from_str("1.0.0").unwrap());
+    meta.supported_platform = vec!["Linux".to_string()];
+    meta.download_url = Some("https://example.org/demo-1.0.0.tar.gz".to_string());
+    meta.author_email = Some("Author <a@example.org>".to_string());
+    meta.maintainer_email = Some("Maintainer <m@example.org>".to_string());
+
+    let contents = meta.to_file_contents().unwrap();
+    let lines: Vec<&str> = contents.lines().collect();
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| **l == "Supported-Platform: Linux")
+            .count(),
+        1
+    );
+    assert!(lines.contains(&"Download-URL: https://example.org/demo-1.0.0.tar.gz"));
+    assert!(lines.contains(&"Author-email: Author <a@example.org>"));
+    assert!(lines.contains(&"Maintainer-email: Maintainer <m@example.org>"));
+}
+
+#[test]
+fn test_metadata_classifier_singular_and_pkginfo_roundtrip() {
+    let mut meta = Metadata24::new("demo".into(), Version::from_str("1.0.0").unwrap());
+    meta.classifiers = vec![
+        "Programming Language :: Rust".to_string(),
+        "Programming Language :: Python".to_string(),
+    ];
+
+    let contents = meta.to_file_contents().unwrap();
+    assert!(contents.contains("Classifier: Programming Language :: Rust\n"));
+    assert!(contents.contains("Classifier: Programming Language :: Python\n"));
+    assert!(!contents.contains("Classifiers:"));
+
+    let parsed = contents.parse::<python_pkginfo::Metadata>().unwrap();
+    assert_eq!(parsed.classifiers, meta.classifiers);
+}
+
+#[test]
+fn test_merge_pyproject_keywords_comma_joined() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let pyproject: PyProjectToml = toml::from_str(
+        r#"
+        [build-system]
+        requires = ["maturin"]
+        build-backend = "maturin"
+
+        [project]
+        name = "demo"
+        version = "1.0.0"
+        keywords = ["rust", "python", "ffi"]
+        "#,
+    )
+    .unwrap();
+    let mut meta = Metadata24::new("demo".into(), Version::from_str("1.0.0").unwrap());
+    meta.merge_pyproject_toml(temp_dir.path(), &pyproject)
+        .unwrap();
+    assert_eq!(meta.keywords.as_deref(), Some("rust,python,ffi"));
+    assert!(
+        meta.to_file_contents()
+            .unwrap()
+            .contains("Keywords: rust,python,ffi\n")
+    );
+}
+
+#[test]
+fn test_get_distribution_escaped_pypa_normalization() {
+    let dotted = Metadata24::new("asimov.py".into(), Version::from_str("1.0.0").unwrap());
+    assert_eq!(dotted.get_distribution_escaped(), "asimov_py");
+
+    let mixed = Metadata24::new(
+        "My.Pkg--Name__Foo".into(),
+        Version::from_str("1.0.0").unwrap(),
+    );
+    assert_eq!(mixed.get_distribution_escaped(), "my_pkg_name_foo");
+}

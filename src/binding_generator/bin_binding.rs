@@ -248,3 +248,96 @@ fn update_entry_points(metadata24: &mut Metadata24, bin_name: &str) -> Result<()
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::artifact::CargoOutputState;
+    use std::path::PathBuf;
+
+    #[test]
+    fn bin_binding_generator_shim_mode_strips_exe_and_uses_scripts_platlib_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let make_ctx = |triple: &str| {
+            let target = crate::Target::from_resolved_target_triple(triple).unwrap();
+            let mut ctx = crate::build_orchestrator::tests::synthetic_pyo3_context(
+                tmp.path(),
+                target,
+                None,
+                Vec::new(),
+            );
+            ctx.project.metadata24 =
+                Metadata24::new("my-tool".to_string(), pep440_rs::Version::new([1, 0]));
+            ctx.project.bridge = crate::BridgeModel::Bin(None);
+            ctx
+        };
+        let make_artifact = |name: &str| BuildArtifact {
+            path: tmp.path().join(name),
+            import_lib_path: None,
+            debuginfo_path: None,
+            linked_paths: Vec::new(),
+            thin_artifacts: Vec::new(),
+            staging: CargoOutputState::NotStaged,
+        };
+
+        let meta = Metadata24::new("my-tool".to_string(), pep440_rs::Version::new([1, 0]));
+
+        // 1. Shim mode on Unix
+        let linux_ctx = make_ctx("x86_64-unknown-linux-gnu");
+        let mut generator = BinBindingGenerator::new(&meta, true);
+        let out = generator
+            .generate_bindings(&linux_ctx, &make_artifact("my-tool"), Path::new("my_tool"))
+            .unwrap();
+        assert!(
+            matches!(&out.artifact_target, ArtifactTarget::Binary(p) if p == Path::new("my_tool.scripts/my-tool"))
+        );
+        let shim_src = out
+            .additional_files
+            .get(&PathBuf::from("my_tool-1.0.data/scripts/my-tool"))
+            .expect("expected shim in .data/scripts");
+        match shim_src {
+            ArchiveSource::Generated(gen_data) => {
+                assert!(gen_data.executable);
+                let body = std::str::from_utf8(&gen_data.data).unwrap();
+                assert!(body.starts_with("#!python\n"));
+                assert!(body.contains("my_tool.scripts/my-tool"));
+                assert!(body.contains("my_tool.libs"));
+            }
+            other => panic!("expected generated shim, got {other:?}"),
+        }
+
+        // 2. Shim mode on Windows strips `.exe` from the shim entry name (#3147)
+        let win_ctx = make_ctx("x86_64-pc-windows-msvc");
+        let mut gen_win = BinBindingGenerator::new(&meta, true);
+        let out_win = gen_win
+            .generate_bindings(
+                &win_ctx,
+                &make_artifact("my-tool.exe"),
+                Path::new("my_tool"),
+            )
+            .unwrap();
+        assert!(
+            matches!(&out_win.artifact_target, ArtifactTarget::Binary(p) if p == Path::new("my_tool.scripts/my-tool.exe"))
+        );
+        assert!(
+            out_win
+                .additional_files
+                .contains_key(&PathBuf::from("my_tool-1.0.data/scripts/my-tool"))
+        );
+        assert!(
+            !out_win
+                .additional_files
+                .contains_key(&PathBuf::from("my_tool-1.0.data/scripts/my-tool.exe"))
+        );
+
+        // 3. Non-shim mode places binary directly in .data/scripts with no extra files
+        let mut gen_plain = BinBindingGenerator::new(&meta, false);
+        let out_plain = gen_plain
+            .generate_bindings(&linux_ctx, &make_artifact("my-tool"), Path::new("my_tool"))
+            .unwrap();
+        assert!(
+            matches!(&out_plain.artifact_target, ArtifactTarget::Binary(p) if p == Path::new("my_tool-1.0.data/scripts/my-tool"))
+        );
+        assert!(out_plain.additional_files.is_empty());
+    }
+}

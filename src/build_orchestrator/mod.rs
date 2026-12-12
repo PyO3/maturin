@@ -328,13 +328,13 @@ impl<'a> BuildOrchestrator<'a> {
             }
         }
         // Ignore sdist output files so that we don't include them in the sdist
-        if matches!(format, Format::Sdist) {
-            let glob_pattern = format!(
-                "{}{}{}-*.tar.gz",
-                self.context.artifact.out.display(),
-                std::path::MAIN_SEPARATOR,
-                self.context.project.metadata24.get_distribution_escaped(),
-            );
+        if matches!(format, Format::Sdist)
+            && let Some(glob_pattern) = sdist_output_exclude_pattern(
+                project_root,
+                &self.context.artifact.out,
+                &self.context.project.metadata24.get_distribution_escaped(),
+            )
+        {
             excludes.add(&glob_pattern)?;
         }
         Ok(excludes.build()?)
@@ -714,15 +714,7 @@ impl<'a> BuildOrchestrator<'a> {
             self.pgo_phase.as_ref(),
         )
         .context("Failed to build a native library through cargo")?;
-        let artifacts = result
-            .artifacts
-            .first()
-            .with_context(|| missing_cdylib_message(None))?;
-
-        let mut artifact = artifacts
-            .get(&CrateType::CDyLib)
-            .cloned()
-            .ok_or_else(|| missing_cdylib_error(None))?;
+        let mut artifact = extract_cdylib_artifact(&result.artifacts)?;
 
         self.stage_artifact(&mut artifact)?;
 
@@ -905,18 +897,10 @@ impl<'a> BuildOrchestrator<'a> {
             self.pgo_phase.as_ref(),
         )
         .context("Failed to build a binary through cargo")?;
-        if result.artifacts.is_empty() {
-            bail!("Cargo didn't build a binary")
-        }
-
-        let mut policies = Vec::with_capacity(result.artifacts.len());
+        let bin_artifacts = extract_bin_artifacts(result.artifacts)?;
+        let mut policies = Vec::with_capacity(bin_artifacts.len());
         let mut audited_artifacts = Vec::new();
-        for artifact in result.artifacts {
-            let mut artifact = artifact
-                .get(&CrateType::Bin)
-                .cloned()
-                .ok_or_else(|| anyhow!("Cargo didn't build a binary"))?;
-
+        for mut artifact in bin_artifacts {
             self.stage_artifact(&mut artifact)?;
             let audit_result = self.auditwheel(
                 &artifact,
@@ -999,17 +983,92 @@ struct StableAbiWheelPlan<'a> {
     version_specific: Vec<&'a PythonInterpreter>,
 }
 
+/// Escape characters that `globset` (used by `ignore::overrides::OverrideBuilder`)
+/// interprets as glob syntax so a path segment is matched literally.
+fn escape_globset_literal(segment: &str) -> String {
+    let mut escaped = String::with_capacity(segment.len());
+    for ch in segment.chars() {
+        if matches!(ch, '*' | '?' | '[' | ']' | '{' | '}' | '\\') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
+/// Build an anchored `globset` exclude pattern matching `{dist}-*.tar.gz`
+/// inside `out_dir` when `out_dir` resolves inside `project_root`.
+///
+/// Uses `out_dir.normalize()` directly (matching `SDistWriter::new`, which
+/// runs after `build_source_distribution` creates `out_dir`) so relative paths
+/// and symlinks (such as `alias/..`) resolve identically to the written archive.
+fn sdist_output_exclude_pattern(
+    project_root: &std::path::Path,
+    out_dir: &std::path::Path,
+    dist_escaped: &str,
+) -> Option<String> {
+    let abs_out = out_dir.normalize().ok()?.into_path_buf();
+    let rel_out = abs_out.strip_prefix(project_root).ok()?;
+    let mut parts = Vec::new();
+    for component in rel_out.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(seg) => {
+                parts.push(escape_globset_literal(&seg.to_string_lossy()));
+            }
+            _ => return None,
+        }
+    }
+    if parts.is_empty() {
+        Some(format!("/{dist_escaped}-*.tar.gz"))
+    } else {
+        Some(format!("/{}/{dist_escaped}-*.tar.gz", parts.join("/")))
+    }
+}
+
 fn should_use_bin_shim(auditwheel: AuditWheelMode, is_wasi: bool, has_external_libs: bool) -> bool {
     matches!(auditwheel, AuditWheelMode::Repair) && !is_wasi && has_external_libs
 }
 
+fn extract_cdylib_artifact(
+    artifacts: &[HashMap<CrateType, BuildArtifact>],
+) -> Result<BuildArtifact> {
+    let first = artifacts
+        .first()
+        .with_context(|| missing_cdylib_message(None))?;
+    first
+        .get(&CrateType::CDyLib)
+        .cloned()
+        .ok_or_else(|| missing_cdylib_error(None))
+}
+
+fn extract_bin_artifacts(
+    artifacts: Vec<HashMap<CrateType, BuildArtifact>>,
+) -> Result<Vec<BuildArtifact>> {
+    if artifacts.is_empty() {
+        bail!("Cargo didn't build a binary")
+    }
+    artifacts
+        .into_iter()
+        .map(|artifact| {
+            artifact
+                .get(&CrateType::Bin)
+                .cloned()
+                .ok_or_else(|| anyhow!("Cargo didn't build a binary"))
+        })
+        .collect()
+}
+
 #[cfg(test)]
-mod tests {
-    use super::{BuildOrchestrator, should_use_bin_shim};
+pub(crate) mod tests {
+    use super::{
+        BuildOrchestrator, extract_bin_artifacts, extract_cdylib_artifact, should_use_bin_shim,
+    };
     use crate::artifact::CargoOutputState;
     use crate::auditwheel::AuditedArtifact;
     use crate::binding_generator::Pyo3BindingGenerator;
     use crate::bridge::{PyO3, PyO3Crate, StableAbi, StableAbiKind, StableAbiVersion};
+    use crate::pyproject_toml::Format;
     use crate::python_interpreter::{InterpreterKind, TargetPythonAbi};
     use crate::target::PlatformTag;
     use crate::{
@@ -1017,9 +1076,10 @@ mod tests {
         CompressionOptions, Metadata24, PlatformContext, ProjectContext, ProjectLayout,
         PythonContext, PythonInterpreter, Target,
     };
+    use cargo_metadata::CrateType;
     use pep440_rs::Version;
     use std::collections::HashMap;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
     fn empty_cargo_metadata(root: &Path) -> Arc<cargo_metadata::Metadata> {
@@ -1036,7 +1096,7 @@ mod tests {
         Arc::new(serde_json::from_value(json).unwrap())
     }
 
-    pub(super) fn synthetic_pyo3_context(
+    pub(crate) fn synthetic_pyo3_context(
         root: &Path,
         target: Target,
         stable_abi: Option<StableAbi>,
@@ -1504,5 +1564,174 @@ mod tests {
                 expected_non_ext.iter().copied().map(String::from).collect();
             assert_eq!(actual, expected, "mismatch for {rel_pkg}");
         }
+    }
+
+    #[test]
+    fn build_stable_abi_wheels_bails_on_empty_interpreters() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
+
+        let abi3_fixed = StableAbi::from_abi3_version(3, 9);
+        let ctx = synthetic_pyo3_context(tmp.path(), target.clone(), Some(abi3_fixed), Vec::new());
+        let err = BuildOrchestrator::new(&ctx)
+            .build_stable_abi_wheels(&abi3_fixed, &None)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("No Python interpreters found for abi3 build (minimum version >= 3.9)"),
+            "unexpected error: {err:#}"
+        );
+
+        let abi3_current = StableAbi {
+            kind: StableAbiKind::Abi3,
+            version: StableAbiVersion::CurrentPython,
+        };
+        let ctx = synthetic_pyo3_context(tmp.path(), target, Some(abi3_current), Vec::new());
+        let err = BuildOrchestrator::new(&ctx)
+            .build_stable_abi_wheels(&abi3_current, &None)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("No Python interpreters found for abi3 build."),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn excludes_sdist_filters_own_tarball_only() {
+        use normpath::PathExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().normalize().unwrap().into_path_buf();
+        let root = parent.join("demo");
+        let dist_dir = root.join("dist");
+        fs_err::create_dir_all(&dist_dir).unwrap();
+        fs_err::write(root.join("Cargo.toml"), "").unwrap();
+
+        let target = Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
+        let mut ctx = synthetic_pyo3_context(&root, target, None, Vec::new());
+
+        let own_tarball = dist_dir.join("pyo3_abi3_and_abi3t-0.1.0.tar.gz");
+        let other_tarball = dist_dir.join("other_pkg-0.1.0.tar.gz");
+
+        ctx.artifact.out = dist_dir.clone();
+        let sdist_excludes = BuildOrchestrator::new(&ctx)
+            .excludes(Format::Sdist)
+            .unwrap();
+        assert!(sdist_excludes.matched(&own_tarball, false).is_whitelist());
+        assert!(!sdist_excludes.matched(&other_tarball, false).is_whitelist());
+
+        // Output directory equal to project root anchors at root, not subdirs
+        ctx.artifact.out = root.clone();
+        let root_excludes = BuildOrchestrator::new(&ctx)
+            .excludes(Format::Sdist)
+            .unwrap();
+        assert!(
+            root_excludes
+                .matched(root.join("pyo3_abi3_and_abi3t-0.1.0.tar.gz"), false)
+                .is_whitelist()
+        );
+        assert!(!root_excludes.matched(&own_tarball, false).is_whitelist());
+
+        // Globset metacharacters including brackets, braces, and unclosed braces are literal
+        for dir_name in ["dist[1]", "dist{a,b}", "dist{"] {
+            let meta_dir = root.join(dir_name);
+            fs_err::create_dir_all(&meta_dir).unwrap();
+            ctx.artifact.out = meta_dir.clone();
+            let meta_excludes = BuildOrchestrator::new(&ctx)
+                .excludes(Format::Sdist)
+                .unwrap();
+            assert!(
+                meta_excludes
+                    .matched(meta_dir.join("pyo3_abi3_and_abi3t-0.1.0.tar.gz"), false)
+                    .is_whitelist(),
+                "expected literal match for `{dir_name}`"
+            );
+            assert!(
+                !meta_excludes
+                    .matched(
+                        root.join("dista").join("pyo3_abi3_and_abi3t-0.1.0.tar.gz"),
+                        false
+                    )
+                    .is_whitelist(),
+                "brace pattern must not expand for `{dir_name}`"
+            );
+        }
+
+        // Symlinked out_dir with `..` resolves the symlink before `..` (e.g. `alias/..`)
+        #[cfg(unix)]
+        {
+            let target_sub = root.join("distlink").join("sub");
+            fs_err::create_dir_all(&target_sub).unwrap();
+            let alias = parent.join("alias");
+            std::os::unix::fs::symlink(&target_sub, &alias).unwrap();
+            ctx.artifact.out = alias.join("..");
+            let symlink_excludes = BuildOrchestrator::new(&ctx)
+                .excludes(Format::Sdist)
+                .unwrap();
+            assert!(
+                symlink_excludes
+                    .matched(
+                        root.join("distlink")
+                            .join("pyo3_abi3_and_abi3t-0.1.0.tar.gz"),
+                        false
+                    )
+                    .is_whitelist()
+            );
+        }
+
+        // Out-of-tree output directory (even with glob metacharacters) does not error
+        let outside_tmp = tempfile::tempdir().unwrap();
+        let outside_dir = outside_tmp.path().join("job[1]").join("dist{");
+        fs_err::create_dir_all(&outside_dir).unwrap();
+        ctx.artifact.out = outside_dir;
+        let outside_excludes = BuildOrchestrator::new(&ctx)
+            .excludes(Format::Sdist)
+            .unwrap();
+        assert!(!outside_excludes.matched(&own_tarball, false).is_whitelist());
+
+        ctx.artifact.out = dist_dir;
+        let wheel_excludes = BuildOrchestrator::new(&ctx)
+            .excludes(Format::Wheel)
+            .unwrap();
+        assert!(!wheel_excludes.matched(&own_tarball, false).is_whitelist());
+    }
+
+    #[test]
+    fn extract_cdylib_and_bin_artifacts_error_on_empty_or_wrong_crate_type() {
+        let dummy = BuildArtifact {
+            path: PathBuf::from("/tmp/dummy"),
+            import_lib_path: None,
+            debuginfo_path: None,
+            linked_paths: Vec::new(),
+            thin_artifacts: Vec::new(),
+            staging: CargoOutputState::NotStaged,
+        };
+
+        let err = extract_cdylib_artifact(&[]).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Cargo didn't build a cdylib. Did you miss crate-type = [\"cdylib\"]"),
+            "unexpected error: {err:#}"
+        );
+        let only_bin = [HashMap::from([(CrateType::Bin, dummy.clone())])];
+        let err = extract_cdylib_artifact(&only_bin).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Cargo didn't build a cdylib. Did you miss crate-type = [\"cdylib\"]"),
+            "unexpected error: {err:#}"
+        );
+
+        let err = extract_bin_artifacts(Vec::new()).unwrap_err();
+        assert!(
+            err.to_string().contains("Cargo didn't build a binary"),
+            "unexpected error: {err:#}"
+        );
+        let only_cdylib = vec![HashMap::from([(CrateType::CDyLib, dummy)])];
+        let err = extract_bin_artifacts(only_cdylib).unwrap_err();
+        assert!(
+            err.to_string().contains("Cargo didn't build a binary"),
+            "unexpected error: {err:#}"
+        );
     }
 }

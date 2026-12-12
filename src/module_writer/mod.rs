@@ -1089,4 +1089,220 @@ Tag: cp315-abi3t-manylinux_2_17_x86_64
         assert_eq!(package_files, expected);
         Ok(())
     }
+
+    #[test]
+    fn test_write_python_part_develop_artifacts_nested_module_and_format_includes() -> Result<()> {
+        use super::{ProjectLayout, is_develop_build_artifact, write_python_part};
+        use normpath::PathExt as _;
+        use std::path::Path;
+
+        // Direct unit coverage for is_develop_build_artifact (#3025, #3026)
+        for skipped in [
+            "pkg/my_ext.cpython-312-x86_64-linux-gnu.so",
+            "pkg/my_ext.abi3.so",
+            "pkg/my_ext.pyd",
+            "pkg/my_ext_d.pyd",
+            "pkg/my_ext.dll",
+            "pkg/libmy_ext.so",
+            "pkg/libmy_ext.dylib",
+            "pkg/my_ext.pdb",
+            "pkg/libmy_ext.dylib.dSYM/Contents/Info.plist",
+        ] {
+            assert!(
+                is_develop_build_artifact(Path::new(skipped), "my_ext"),
+                "expected {skipped} to be ignored"
+            );
+        }
+        for kept in [
+            "pkg/vendor.so",
+            "pkg/third_party.dll",
+            "pkg/my_ext_helper.so",
+            "pkg/my_ext.py",
+        ] {
+            assert!(
+                !is_develop_build_artifact(Path::new(kept), "my_ext"),
+                "expected {kept} to be kept"
+            );
+        }
+
+        let temp_dir = TempDir::new()?;
+        let project_root = temp_dir.path().normalize()?.into_path_buf();
+        let pkg_dir = project_root.join("my_ext");
+        fs::create_dir_all(pkg_dir.join("my_ext"))?;
+        fs::write(pkg_dir.join("__init__.py"), "")?;
+        // Nested dir sharing the module's own name must be retained (#771)
+        fs::write(pkg_dir.join("my_ext").join("__init__.pyi"), "x: int\n")?;
+        // Develop artifacts vs unrelated bundled shared libraries (#3025, #3026)
+        fs::write(pkg_dir.join("my_ext.pyd"), b"dev")?;
+        fs::write(pkg_dir.join("libmy_ext.so"), b"dev")?;
+        fs::write(pkg_dir.join("libmy_ext.dylib"), b"dev")?;
+        fs::write(pkg_dir.join("my_ext.dll"), b"dev")?;
+        fs::write(pkg_dir.join("third_party.so"), b"keep")?;
+
+        // Format-scoped includes (#bcb208f5bd)
+        fs::write(project_root.join("wheel_only.txt"), "w")?;
+        fs::write(project_root.join("sdist_only.txt"), "s")?;
+        fs::write(project_root.join("both.txt"), "b")?;
+        let pyproject: crate::PyProjectToml = toml::from_str(
+            r#"
+[build-system]
+requires = ["maturin"]
+build-backend = "maturin"
+
+[tool.maturin]
+include = [
+    { path = "wheel_only.txt", format = "wheel" },
+    { path = "sdist_only.txt", format = "sdist" },
+    "both.txt",
+]
+"#,
+        )?;
+
+        let layout = ProjectLayout {
+            project_root: project_root.clone(),
+            python_dir: project_root.clone(),
+            python_module: Some(pkg_dir),
+            python_packages: Vec::new(),
+            rust_module: project_root.join("my_ext"),
+            extension_name: "my_ext".to_string(),
+            data: None,
+        };
+        let metadata = Metadata24::new("my-ext".to_string(), Version::new([0, 1, 0]));
+        let wheel_dir = temp_dir.path().join("dist");
+        fs::create_dir_all(&wheel_dir)?;
+        let wheel_writer = WheelWriter::new(
+            "py3-none-any",
+            &wheel_dir,
+            &metadata,
+            SimpleFileOptions::default(),
+        )?;
+        let mut writer = VirtualWriter::new(wheel_writer, Override::empty());
+        write_python_part(
+            &mut writer,
+            &layout,
+            Some(&pyproject),
+            &temp_dir.path().join("target"),
+        )?;
+        let wheel_path = writer.finish(
+            &metadata,
+            &project_root,
+            &[WheelTag::new(
+                ["py3".to_string()],
+                ["none".to_string()],
+                ["any".to_string()],
+            )],
+            None,
+        )?;
+
+        let mut wheel = ZipArchive::new(fs::File::open(&wheel_path)?)?;
+        assert!(wheel.by_name("my_ext/__init__.py").is_ok());
+        assert!(wheel.by_name("my_ext/my_ext/__init__.pyi").is_ok());
+        assert!(wheel.by_name("my_ext/third_party.so").is_ok());
+        assert!(wheel.by_name("my_ext/my_ext.pyd").is_err());
+        assert!(wheel.by_name("my_ext/libmy_ext.so").is_err());
+        assert!(wheel.by_name("my_ext/libmy_ext.dylib").is_err());
+        assert!(wheel.by_name("my_ext/my_ext.dll").is_err());
+        assert!(wheel.by_name("wheel_only.txt").is_ok());
+        assert!(wheel.by_name("both.txt").is_ok());
+        assert!(wheel.by_name("sdist_only.txt").is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_write_python_part_and_add_data_preserve_executable_permissions() -> Result<()> {
+        use super::{ProjectLayout, add_data, write_python_part};
+        use normpath::PathExt as _;
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = TempDir::new()?;
+        let project_root = temp_dir.path().normalize()?.into_path_buf();
+        let pkg_dir = project_root.join("my_pkg");
+        let extra_dir = project_root.join("extra");
+        let data_scripts = project_root.join("my-pkg.data").join("scripts");
+        fs::create_dir_all(&pkg_dir)?;
+        fs::create_dir_all(&extra_dir)?;
+        fs::create_dir_all(&data_scripts)?;
+
+        fs::write(pkg_dir.join("__init__.py"), "")?;
+        fs::set_permissions(
+            pkg_dir.join("__init__.py"),
+            std::fs::Permissions::from_mode(0o644),
+        )?;
+
+        let pkg_script = pkg_dir.join("run.sh");
+        fs::write(&pkg_script, "#!/bin/sh\n")?;
+        fs::set_permissions(&pkg_script, std::fs::Permissions::from_mode(0o755))?;
+
+        let inc_script = extra_dir.join("tool.sh");
+        fs::write(&inc_script, "#!/bin/sh\n")?;
+        fs::set_permissions(&inc_script, std::fs::Permissions::from_mode(0o755))?;
+
+        let data_cli = data_scripts.join("cli");
+        fs::write(&data_cli, "#!/bin/sh\n")?;
+        fs::set_permissions(&data_cli, std::fs::Permissions::from_mode(0o755))?;
+
+        let pyproject: crate::PyProjectToml = toml::from_str(
+            "[build-system]\nrequires = [\"maturin\"]\nbuild-backend = \"maturin\"\n[tool.maturin]\ninclude = [\"extra/tool.sh\"]\n",
+        )?;
+        let layout = ProjectLayout {
+            project_root: project_root.clone(),
+            python_dir: project_root.clone(),
+            python_module: Some(pkg_dir),
+            python_packages: Vec::new(),
+            rust_module: project_root.join("my_pkg"),
+            extension_name: "my_pkg".to_string(),
+            data: Some(project_root.join("my-pkg.data")),
+        };
+        let metadata = Metadata24::new("my-pkg".to_string(), Version::new([1, 0, 0]));
+        let wheel_dir = temp_dir.path().join("dist");
+        fs::create_dir_all(&wheel_dir)?;
+        let wheel_writer = WheelWriter::new(
+            "py3-none-any",
+            &wheel_dir,
+            &metadata,
+            SimpleFileOptions::default(),
+        )?;
+        let mut writer = VirtualWriter::new(wheel_writer, Override::empty());
+        write_python_part(
+            &mut writer,
+            &layout,
+            Some(&pyproject),
+            &temp_dir.path().join("target"),
+        )?;
+        add_data(&mut writer, &metadata, layout.data.as_deref())?;
+        let wheel_path = writer.finish(
+            &metadata,
+            &project_root,
+            &[WheelTag::new(
+                ["py3".to_string()],
+                ["none".to_string()],
+                ["any".to_string()],
+            )],
+            None,
+        )?;
+
+        let mut wheel = ZipArchive::new(fs::File::open(&wheel_path)?)?;
+        assert_eq!(
+            wheel.by_name("my_pkg/__init__.py")?.unix_mode().unwrap() & 0o777,
+            0o644
+        );
+        assert_eq!(
+            wheel.by_name("my_pkg/run.sh")?.unix_mode().unwrap() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            wheel.by_name("extra/tool.sh")?.unix_mode().unwrap() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            wheel
+                .by_name("my_pkg-1.0.0.data/scripts/cli")?
+                .unix_mode()
+                .unwrap()
+                & 0o777,
+            0o755
+        );
+        Ok(())
+    }
 }

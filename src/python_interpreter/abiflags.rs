@@ -201,4 +201,136 @@ mod tests {
             assert_eq!(calculate_abi_tag(ext_suffix).as_deref(), expected);
         }
     }
+
+    fn make_metadata_message(
+        major: usize,
+        minor: usize,
+        system: &str,
+        abiflags: Option<&str>,
+        gil_disabled: bool,
+    ) -> InterpreterMetadataMessage {
+        InterpreterMetadataMessage {
+            implementation_name: "cpython".to_string(),
+            executable: None,
+            major,
+            minor,
+            abiflags: abiflags.map(ToString::to_string),
+            interpreter: "cpython".to_string(),
+            ext_suffix: None,
+            soabi: None,
+            soabi_platform: None,
+            platform: String::new(),
+            system: system.to_string(),
+            pointer_width: Some(64),
+            gil_disabled,
+            debug: false,
+            libdir: None,
+        }
+    }
+
+    #[test]
+    fn test_fun_with_abiflags_android_compat_windows_system_and_cffi_os_exemption() {
+        let pyo3 = BridgeModel::PyO3(crate::PyO3 {
+            crate_name: crate::PyO3Crate::PyO3,
+            version: semver::Version::new(0, 25, 0),
+            stable_abi: None,
+            metadata: None,
+        });
+
+        // 1. Android 3.13+ reports system == "android"; <= 3.12 Termux reports "linux" (#2992)
+        let mut android_native =
+            Target::from_resolved_target_triple("aarch64-linux-android").unwrap();
+        android_native.set_cross_compiling(false);
+        assert_eq!(
+            fun_with_abiflags(
+                &make_metadata_message(3, 13, "android", Some(""), false),
+                &android_native,
+                &pyo3,
+            )
+            .unwrap(),
+            ""
+        );
+        assert_eq!(
+            fun_with_abiflags(
+                &make_metadata_message(3, 12, "linux", Some(""), false),
+                &android_native,
+                &pyo3,
+            )
+            .unwrap(),
+            ""
+        );
+        assert!(
+            fun_with_abiflags(
+                &make_metadata_message(3, 13, "linux", Some(""), false),
+                &android_native,
+                &pyo3,
+            )
+            .is_err()
+        );
+        let mut linux_native =
+            Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
+        linux_native.set_cross_compiling(false);
+        assert!(
+            fun_with_abiflags(
+                &make_metadata_message(3, 13, "android", Some(""), false),
+                &linux_native,
+                &pyo3,
+            )
+            .is_err()
+        );
+
+        // 2. Check message.system == "windows" (not target.is_windows()) when cross-compiling (#200)
+        let mut linux_cross =
+            Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
+        linux_cross.set_cross_compiling(true);
+        assert_eq!(
+            fun_with_abiflags(
+                &make_metadata_message(3, 13, "windows", None, false),
+                &linux_cross,
+                &pyo3,
+            )
+            .unwrap(),
+            ""
+        );
+        assert_eq!(
+            fun_with_abiflags(
+                &make_metadata_message(3, 13, "windows", None, true),
+                &linux_cross,
+                &pyo3,
+            )
+            .unwrap(),
+            "t"
+        );
+        let mut win_cross = Target::from_resolved_target_triple("x86_64-pc-windows-msvc").unwrap();
+        win_cross.set_cross_compiling(true);
+        assert!(
+            fun_with_abiflags(
+                &make_metadata_message(3, 13, "linux", None, false),
+                &win_cross,
+                &pyo3,
+            )
+            .is_err()
+        );
+        assert_eq!(
+            fun_with_abiflags(
+                &make_metadata_message(3, 13, "linux", Some(""), false),
+                &win_cross,
+                &pyo3,
+            )
+            .unwrap(),
+            ""
+        );
+
+        // 3. CFFI exempts OS mismatch even when not marked cross_compiling (#200)
+        let darwin_msg = make_metadata_message(3, 12, "darwin", Some(""), false);
+        assert_eq!(
+            fun_with_abiflags(&darwin_msg, &linux_native, &BridgeModel::Cffi).unwrap(),
+            ""
+        );
+        assert!(fun_with_abiflags(&darwin_msg, &linux_native, &pyo3).is_err());
+        assert_eq!(
+            fun_with_abiflags(&darwin_msg, &linux_cross, &pyo3).unwrap(),
+            ""
+        );
+    }
 }

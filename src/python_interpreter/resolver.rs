@@ -330,9 +330,18 @@ impl<'a> InterpreterResolver<'a> {
     /// 2. Cross-compile without lib dir: bundled sysconfig (non-abi3)
     /// 3. Native build / abi3 cross without lib dir: real host interpreters
     fn discover_candidates(&self, fixed_abi3: Option<(u8, u8)>) -> Result<DiscoveryResult> {
+        let cross_lib_dir = env::var_os("PYO3_CROSS_LIB_DIR").map(PathBuf::from);
+        self.discover_candidates_with_cross_lib_dir(fixed_abi3, cross_lib_dir.as_deref())
+    }
+
+    fn discover_candidates_with_cross_lib_dir(
+        &self,
+        fixed_abi3: Option<(u8, u8)>,
+        cross_lib_dir: Option<&Path>,
+    ) -> Result<DiscoveryResult> {
         // Cross-compilation with PYO3_CROSS_LIB_DIR
         if self.target.cross_compiling()
-            && let Some(cross_lib_dir) = env::var_os("PYO3_CROSS_LIB_DIR")
+            && let Some(cross_lib_dir) = cross_lib_dir
         {
             // Abi3 Windows cross with PYO3_CROSS_LIB_DIR: use a placeholder
             if let Some((major, minor)) = fixed_abi3
@@ -350,7 +359,7 @@ impl<'a> InterpreterResolver<'a> {
                     None,
                 ));
             }
-            return self.discover_from_cross_lib_dir(cross_lib_dir.as_ref());
+            return self.discover_from_cross_lib_dir(cross_lib_dir);
         }
 
         // Cross-compile without lib dir, non-abi3: use bundled sysconfig
@@ -532,6 +541,15 @@ impl<'a> InterpreterResolver<'a> {
     /// Check user-specified (or default) interpreters, with per-interpreter
     /// sysconfig fallback for any that aren't found on disk.
     fn find_specified_interpreters(&self) -> Result<Vec<PythonInterpreter>> {
+        self.find_specified_interpreters_with(|interp| {
+            super::discovery::check_executable(interp, self.target, self.bridge)
+        })
+    }
+
+    fn find_specified_interpreters_with(
+        &self,
+        probe: impl Fn(&Path) -> Result<Option<PythonInterpreter>>,
+    ) -> Result<Vec<PythonInterpreter>> {
         let default_python;
         let to_check: &[PathBuf] = if !self.user_interpreters.is_empty() {
             self.user_interpreters
@@ -543,9 +561,19 @@ impl<'a> InterpreterResolver<'a> {
         let mut found = Vec::new();
         let mut missing = Vec::new();
         for interp in to_check {
-            match super::discovery::check_executable(interp.clone(), self.target, self.bridge)? {
+            match probe(interp)? {
                 Some(interp) => found.push(interp),
-                None => missing.push(interp.clone()),
+                None => {
+                    // Explicit file paths (e.g. -i /nonexistent/python3.12) must not
+                    // be stripped to their basename and matched against bundled sysconfig (PR #988).
+                    if interp.components().count() > 1 {
+                        if !self.user_interpreters.is_empty() {
+                            bail!("{} is not a valid python interpreter", interp.display());
+                        }
+                    } else {
+                        missing.push(interp.clone());
+                    }
+                }
             }
         }
 
@@ -1618,5 +1646,261 @@ mod tests {
             assert_eq!((resolved[0].major, resolved[0].minor), (3, 15));
             assert_eq!(resolved[0].gil_disabled, gil_disabled);
         }
+    }
+
+    #[test]
+    fn test_finalize_abi3_fallback_placeholder_and_explicit_user_override() {
+        let mut linux = Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
+        linux.set_cross_compiling(false);
+        let bridge = pyo3_bridge(Some(crate::StableAbi::from_abi3_version(3, 12)));
+
+        // Auto-discovered interpreter below abi3 minimum -> falls back to placeholder (3, 12) (#3061, #3126)
+        let old_candidate = vec![probed_candidate(
+            InterpreterKind::CPython,
+            3,
+            10,
+            "",
+            ".cpython-310-x86_64-linux-gnu.so",
+            "/usr/bin/python3.10",
+        )];
+        let resolver = InterpreterResolver::new(&linux, &bridge, None, &[], false, true);
+        let resolved = resolver
+            .finalize_abi3(old_candidate.clone(), 3, 12, &|_| Ok(bridge.clone()))
+            .unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!((resolved[0].major, resolved[0].minor), (3, 12));
+        assert!(!resolved[0].runnable());
+
+        // Empty candidates with no user -i -> placeholder (3, 12) (400d67a712)
+        let resolved_empty = resolver
+            .finalize_abi3(Vec::new(), 3, 12, &|_| Ok(bridge.clone()))
+            .unwrap();
+        assert_eq!(resolved_empty.len(), 1);
+        assert_eq!((resolved_empty[0].major, resolved_empty[0].minor), (3, 12));
+        assert!(!resolved_empty[0].runnable());
+
+        // Explicit user -i preserves requested 3.10 interpreter, and empty candidates errors
+        let explicit = [PathBuf::from("python3.10")];
+        let explicit_resolver =
+            InterpreterResolver::new(&linux, &bridge, None, &explicit, false, true);
+        let resolved_explicit = explicit_resolver
+            .finalize_abi3(old_candidate, 3, 12, &|_| Ok(bridge.clone()))
+            .unwrap();
+        assert_eq!(resolved_explicit.len(), 1);
+        assert_eq!(
+            (resolved_explicit[0].major, resolved_explicit[0].minor),
+            (3, 10)
+        );
+        assert!(
+            explicit_resolver
+                .finalize_abi3(Vec::new(), 3, 12, &|_| Ok(bridge.clone()))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_windows_abi3_discovery_import_lib_and_cross_lib_dir() {
+        let mut win = Target::from_resolved_target_triple("x86_64-pc-windows-msvc").unwrap();
+        win.set_cross_compiling(false);
+        let bridge = pyo3_bridge(Some(crate::StableAbi::from_abi3_version(3, 9)));
+
+        // Keeps discovered candidates when generate-import-lib is enabled (#2333)
+        let candidates = vec![
+            probed_candidate(
+                InterpreterKind::CPython,
+                3,
+                12,
+                "",
+                ".cp312-win_amd64.pyd",
+                "C:\\Python312\\python.exe",
+            ),
+            probed_candidate(
+                InterpreterKind::PyPy,
+                3,
+                11,
+                "",
+                ".pypy311-pp73-win_amd64.pyd",
+                "C:\\PyPy311\\python.exe",
+            ),
+        ];
+        let resolver_with_lib = InterpreterResolver::new(&win, &bridge, None, &[], false, true);
+        let kept = resolver_with_lib
+            .finalize_abi3_windows(candidates, 3, 9)
+            .unwrap();
+        assert_eq!(kept.len(), 2);
+
+        // Empty candidates + import-lib support -> placeholder (3, 9) with .pyd (43d9438315)
+        let placeholder = resolver_with_lib
+            .finalize_abi3_windows(Vec::new(), 3, 9)
+            .unwrap();
+        assert_eq!(placeholder.len(), 1);
+        assert_eq!((placeholder[0].major, placeholder[0].minor), (3, 9));
+        assert_eq!(placeholder[0].ext_suffix, ".pyd");
+        assert!(!placeholder[0].runnable());
+
+        // Empty candidates without import-lib support -> Err (#2333)
+        let resolver_no_lib = InterpreterResolver::new(&win, &bridge, None, &[], false, false);
+        assert!(
+            resolver_no_lib
+                .finalize_abi3_windows(Vec::new(), 3, 9)
+                .is_err()
+        );
+
+        // Per-interpreter sysconfig fallback on Windows without generate-import-lib errors clearly
+        let user_spec = [PathBuf::from("python3.12")];
+        let win_no_lib_spec =
+            InterpreterResolver::new(&win, &bridge, None, &user_spec, false, false);
+        let err = win_no_lib_spec
+            .find_specified_interpreters_with(|_| Ok(None))
+            .unwrap_err();
+        assert!(err.to_string().contains("generate-import-lib"), "{err}");
+
+        // Cross-compiling Windows abi3 with PYO3_CROSS_LIB_DIR -> placeholder (917709233b)
+        let mut win_cross = Target::from_resolved_target_triple("x86_64-pc-windows-msvc").unwrap();
+        win_cross.set_cross_compiling(true);
+        let cross_resolver = InterpreterResolver::new(&win_cross, &bridge, None, &[], false, false);
+        let (cross_candidates, _) = cross_resolver
+            .discover_candidates_with_cross_lib_dir(Some((3, 8)), Some(Path::new("/fake/win/libs")))
+            .unwrap();
+        assert_eq!(cross_candidates.len(), 1);
+        assert_eq!(
+            (
+                cross_candidates[0].interpreter.major,
+                cross_candidates[0].interpreter.minor
+            ),
+            (3, 8)
+        );
+        assert_eq!(cross_candidates[0].interpreter.ext_suffix, ".pyd");
+    }
+
+    #[test]
+    fn test_find_specified_interpreters_per_interpreter_fallback_requires_python_and_path_guard() {
+        let mut linux = Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
+        linux.set_cross_compiling(false);
+        let non_abi3 = pyo3_bridge(None);
+
+        // Per-interpreter bundled sysconfig fallback keeps probed 3.11 and fills missing 3.12 (#1381)
+        let specs = [PathBuf::from("python3.11"), PathBuf::from("python3.12")];
+        let resolver = InterpreterResolver::new(&linux, &non_abi3, None, &specs, false, true);
+        let host_311 = probed_candidate(
+            InterpreterKind::CPython,
+            3,
+            11,
+            "",
+            ".cpython-311-x86_64-linux-gnu.so",
+            "/usr/bin/python3.11",
+        )
+        .interpreter;
+        let found = resolver
+            .find_specified_interpreters_with(|p| {
+                if p == Path::new("python3.11") {
+                    Ok(Some(host_311.clone()))
+                } else {
+                    Ok(None)
+                }
+            })
+            .unwrap();
+        assert_eq!(found.len(), 2);
+        assert!(found[0].runnable());
+        assert_eq!((found[0].major, found[0].minor), (3, 11));
+        assert!(!found[1].runnable());
+        assert_eq!((found[1].major, found[1].minor), (3, 12));
+
+        // Nonexistent path-like -i on native build must NOT match bundled sysconfig (PR #988)
+        let bad_path = [PathBuf::from("/nonexistent/dir/python3.12")];
+        for bridge in [
+            pyo3_bridge(None),
+            pyo3_bridge(Some(crate::StableAbi::from_abi3_version(3, 9))),
+        ] {
+            let bad_resolver =
+                InterpreterResolver::new(&linux, &bridge, None, &bad_path, false, true);
+            let err = bad_resolver
+                .resolve_with_bridge_upgrade(|_| Ok(bridge.clone()))
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("/nonexistent/dir/python3.12 is not a valid python interpreter"),
+                "unexpected error: {err}"
+            );
+        }
+
+        // Default interpreter filtered by requires-python (#3108 / #3107)
+        let req: pep440_rs::VersionSpecifiers = ">=3.99".parse().unwrap();
+        let abi3_bridge = pyo3_bridge(Some(crate::StableAbi::from_abi3_version(3, 9)));
+        let req_resolver =
+            InterpreterResolver::new(&linux, &abi3_bridge, Some(&req), &[], false, true);
+        let filtered = req_resolver
+            .find_specified_interpreters_with(|_| Ok(Some(host_311.clone())))
+            .unwrap();
+        assert!(filtered.is_empty());
+    }
+
+    #[test]
+    fn test_discover_cross_sysconfig_rejects_versionless_python_and_nonexistent_path() {
+        let mut win_cross = Target::from_resolved_target_triple("x86_64-pc-windows-msvc").unwrap();
+        win_cross.set_cross_compiling(true);
+        let bridge = pyo3_bridge(None);
+
+        // Versionless `-i python` rejected cleanly (#1891)
+        let py_only = [PathBuf::from("python")];
+        let resolver = InterpreterResolver::new(&win_cross, &bridge, None, &py_only, false, true);
+        let err = resolver
+            .resolve_with_bridge_upgrade(|_| Ok(bridge.clone()))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "Please check that both major and minor python version have been specified"
+            ),
+            "unexpected error: {err}"
+        );
+
+        // Path-like nonexistent `-i /nonexistent/dir/python3.12` rejected (8f8803b438)
+        let bad_path = [PathBuf::from("/nonexistent/dir/python3.12")];
+        let resolver_bad =
+            InterpreterResolver::new(&win_cross, &bridge, None, &bad_path, false, true);
+        let err = resolver_bad
+            .resolve_with_bridge_upgrade(|_| Ok(bridge.clone()))
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("/nonexistent/dir/python3.12 is not a valid python interpreter"),
+            "unexpected error: {err}"
+        );
+
+        // Bare `python3.12` resolves via bundled sysconfig
+        let bare = [PathBuf::from("python3.12")];
+        let resolver_ok = InterpreterResolver::new(&win_cross, &bridge, None, &bare, false, true);
+        let (resolved, _) = resolver_ok
+            .resolve_with_bridge_upgrade(|_| Ok(bridge.clone()))
+            .unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!((resolved[0].major, resolved[0].minor), (3, 12));
+    }
+
+    #[test]
+    fn test_interpreter_from_sysconfigdata_pypy_and_unknown_soabi() {
+        let target = Target::from_resolved_target_triple("aarch64-unknown-linux-gnu").unwrap();
+        let bridge = pyo3_bridge(None);
+        let resolver = InterpreterResolver::new(&target, &bridge, None, &[], false, true);
+
+        let mut pypy_data = std::collections::HashMap::new();
+        pypy_data.insert("version_major".to_string(), "3".to_string());
+        pypy_data.insert("version_minor".to_string(), "10".to_string());
+        pypy_data.insert("ABIFLAGS".to_string(), String::new());
+        pypy_data.insert(
+            "SOABI".to_string(),
+            "pypy310-pp73-aarch64-linux-gnu".to_string(),
+        );
+        pypy_data.insert(
+            "EXT_SUFFIX".to_string(),
+            ".pypy310-pp73-aarch64-linux-gnu.so".to_string(),
+        );
+        let pypy = resolver.interpreter_from_sysconfigdata(&pypy_data).unwrap();
+        assert_eq!(pypy.interpreter_kind, InterpreterKind::PyPy);
+        assert_eq!(pypy.implementation_name, "pypy");
+
+        let mut unknown = pypy_data;
+        unknown.insert("SOABI".to_string(), "jython-310".to_string());
+        assert!(resolver.interpreter_from_sysconfigdata(&unknown).is_err());
     }
 }

@@ -920,6 +920,8 @@ fn extract_rustflags_library_paths(manifest_path: &Path, target: &Target) -> Opt
 #[cfg(test)]
 mod tests {
     use crate::Target;
+    use std::collections::{HashMap, HashSet};
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn test_extract_rustflags_library_paths() {
@@ -1042,6 +1044,663 @@ edition = "2021"
         assert_eq!(
             err.source().unwrap().to_string(),
             "manylinux_2_99 compatibility policy is not defined by auditwheel yet, pass `--auditwheel=skip` to proceed anyway"
+        );
+    }
+
+    fn build_synthetic_elf64(
+        big_endian: bool,
+        machine: u16,
+        needed: &[&str],
+        verneed: &[(&str, &[&str])],
+        oob_verneed_offset: bool,
+    ) -> Vec<u8> {
+        let put_u16 = |buf: &mut Vec<u8>, v: u16| {
+            buf.extend_from_slice(&if big_endian {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            });
+        };
+        let put_u32 = |buf: &mut Vec<u8>, v: u32| {
+            buf.extend_from_slice(&if big_endian {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            });
+        };
+        let put_u64 = |buf: &mut Vec<u8>, v: u64| {
+            buf.extend_from_slice(&if big_endian {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            });
+        };
+
+        let mut dynstr = vec![0u8];
+        let mut add_str = |s: &str| -> u32 {
+            let off = dynstr.len() as u32;
+            dynstr.extend_from_slice(s.as_bytes());
+            dynstr.push(0);
+            off
+        };
+        let needed_offs: Vec<u32> = needed.iter().map(|s| add_str(s)).collect();
+        let verneed_offs: Vec<(u32, Vec<u32>)> = verneed
+            .iter()
+            .map(|(lib, vers)| {
+                let lib_off = if oob_verneed_offset {
+                    0x0fff_0000
+                } else {
+                    add_str(lib)
+                };
+                let v_offs = vers
+                    .iter()
+                    .map(|v| {
+                        if oob_verneed_offset {
+                            0x0fff_0000
+                        } else {
+                            add_str(v)
+                        }
+                    })
+                    .collect();
+                (lib_off, v_offs)
+            })
+            .collect();
+        while dynstr.len() % 8 != 0 {
+            dynstr.push(0);
+        }
+
+        let ehdr_size = 64u64;
+        let phdr_size = 56u64;
+        let phdr_count = 2u16; // PT_LOAD + PT_DYNAMIC
+        let phoff = ehdr_size;
+        let dynstr_off = phoff + phdr_size * u64::from(phdr_count);
+        let dynstr_size = dynstr.len() as u64;
+
+        // .dynamic: DT_STRTAB(5), DT_STRSZ(10), DT_NEEDED(1)*N, DT_NULL(0)
+        let mut dynamic = Vec::new();
+        put_u64(&mut dynamic, 5);
+        put_u64(&mut dynamic, dynstr_off);
+        put_u64(&mut dynamic, 10);
+        put_u64(&mut dynamic, dynstr_size);
+        for off in needed_offs {
+            put_u64(&mut dynamic, 1);
+            put_u64(&mut dynamic, u64::from(off));
+        }
+        put_u64(&mut dynamic, 0);
+        put_u64(&mut dynamic, 0);
+        let dynamic_off = dynstr_off + dynstr_size;
+        let dynamic_size = dynamic.len() as u64;
+
+        // .gnu.version_r (SHT_GNU_VERNEED = 0x6ffffffe)
+        let mut verneed_sec = Vec::new();
+        for (i, (lib_off, v_offs)) in verneed_offs.iter().enumerate() {
+            let vn_cnt = v_offs.len() as u16;
+            let vn_aux = 16u32;
+            let vn_next = if i + 1 < verneed_offs.len() {
+                16u32 + 16u32 * (v_offs.len() as u32)
+            } else {
+                0u32
+            };
+            put_u16(&mut verneed_sec, 1); // vn_version
+            put_u16(&mut verneed_sec, vn_cnt);
+            put_u32(&mut verneed_sec, *lib_off);
+            put_u32(&mut verneed_sec, vn_aux);
+            put_u32(&mut verneed_sec, vn_next);
+            for (j, v_off) in v_offs.iter().enumerate() {
+                let vna_next = if j + 1 < v_offs.len() { 16u32 } else { 0u32 };
+                put_u32(&mut verneed_sec, 0); // vna_hash
+                put_u16(&mut verneed_sec, 0); // vna_flags
+                put_u16(&mut verneed_sec, (j + 2) as u16); // vna_other
+                put_u32(&mut verneed_sec, *v_off);
+                put_u32(&mut verneed_sec, vna_next);
+            }
+        }
+        let verneed_off = dynamic_off + dynamic_size;
+        let verneed_size = verneed_sec.len() as u64;
+
+        let shoff = verneed_off + verneed_size;
+        let shnum = if verneed.is_empty() { 3u16 } else { 4u16 };
+        let total_size = shoff + 64 * u64::from(shnum);
+
+        let mut buf = Vec::with_capacity(total_size as usize);
+        // ELF64 header
+        buf.extend_from_slice(&[
+            0x7f,
+            b'E',
+            b'L',
+            b'F',
+            2,
+            if big_endian { 2 } else { 1 },
+            1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        put_u16(&mut buf, 3); // ET_DYN
+        put_u16(&mut buf, machine);
+        put_u32(&mut buf, 1); // EV_CURRENT
+        put_u64(&mut buf, 0); // e_entry
+        put_u64(&mut buf, phoff);
+        put_u64(&mut buf, shoff);
+        put_u32(&mut buf, 0); // e_flags
+        put_u16(&mut buf, 64); // e_ehsize
+        put_u16(&mut buf, phdr_size as u16);
+        put_u16(&mut buf, phdr_count);
+        put_u16(&mut buf, 64); // e_shentsize
+        put_u16(&mut buf, shnum);
+        put_u16(&mut buf, 0); // e_shstrndx
+
+        // Program headers: PT_LOAD (1) covering entire file at vaddr 0, and PT_DYNAMIC (2)
+        for (p_type, p_offset, p_size) in
+            [(1u32, 0u64, total_size), (2u32, dynamic_off, dynamic_size)]
+        {
+            put_u32(&mut buf, p_type);
+            put_u32(&mut buf, 5); // PF_R | PF_X
+            put_u64(&mut buf, p_offset);
+            put_u64(&mut buf, p_offset); // p_vaddr == p_offset
+            put_u64(&mut buf, p_offset); // p_paddr
+            put_u64(&mut buf, p_size);
+            put_u64(&mut buf, p_size);
+            put_u64(&mut buf, 0x1000);
+        }
+
+        buf.extend_from_slice(&dynstr);
+        buf.extend_from_slice(&dynamic);
+        buf.extend_from_slice(&verneed_sec);
+
+        // Section headers
+        let write_shdr = |buf: &mut Vec<u8>,
+                          sh_type: u32,
+                          sh_offset: u64,
+                          sh_size: u64,
+                          sh_link: u32,
+                          sh_info: u32,
+                          sh_entsize: u64| {
+            put_u32(buf, 0); // sh_name
+            put_u32(buf, sh_type);
+            put_u64(buf, 2); // SHF_ALLOC
+            put_u64(buf, sh_offset);
+            put_u64(buf, sh_offset);
+            put_u64(buf, sh_size);
+            put_u32(buf, sh_link);
+            put_u32(buf, sh_info);
+            put_u64(buf, 8); // sh_addralign
+            put_u64(buf, sh_entsize);
+        };
+        write_shdr(&mut buf, 0, 0, 0, 0, 0, 0); // SHT_NULL
+        write_shdr(&mut buf, 3, dynstr_off, dynstr_size, 0, 0, 0); // SHT_STRTAB (.dynstr)
+        write_shdr(&mut buf, 6, dynamic_off, dynamic_size, 1, 0, 16); // SHT_DYNAMIC
+        if !verneed.is_empty() {
+            write_shdr(
+                &mut buf,
+                0x6fff_fffe,
+                verneed_off,
+                verneed_size,
+                1,
+                verneed.len() as u32,
+                0,
+            );
+        }
+        buf
+    }
+
+    #[test]
+    fn test_versioned_library_parsed_versions_and_dynamic_linkers_and_libpython() {
+        let vl = super::VersionedLibrary {
+            name: "libc.so.6".to_string(),
+            versions: HashSet::from([
+                "GLIBC_2.17".to_string(),
+                "GLIBC_2.2.5".to_string(),
+                "GCC_3.0".to_string(),
+                "NOUNDERSCORE".to_string(),
+            ]),
+        };
+        let parsed = vl.parsed_versions();
+        assert_eq!(
+            parsed["GLIBC"],
+            HashSet::from(["2.17".to_string(), "2.2.5".to_string()])
+        );
+        assert_eq!(parsed["GCC"], HashSet::from(["3.0".to_string()]));
+        assert!(!parsed.contains_key("NOUNDERSCORE"));
+
+        // Dynamic linkers across architectures (x86_64, ppc64le, ppc64/s390x, musl)
+        for linker in [
+            "ld-linux-x86-64.so.2",
+            "ld64.so.2",
+            "ld64.so.1",
+            "ld-musl-aarch64.so.1",
+            "ld-musl-x86_64.so.1",
+        ] {
+            assert!(super::is_dynamic_linker(linker), "{linker}");
+        }
+        for regular in ["libc.so.6", "libfoo.so.1"] {
+            assert!(!super::is_dynamic_linker(regular), "{regular}");
+        }
+
+        // IS_LIBPYTHON covers Python <=3.7 m/u ABI flags and 3.13+ free-threaded t flag
+        for py in [
+            "libpython3.7m.so.1.0",
+            "libpython3.7mu.so.1.0",
+            "libpython3.12.so.1.0",
+            "libpython3.13t.so.1.0",
+        ] {
+            assert!(super::IS_LIBPYTHON.is_match(py), "{py}");
+        }
+        for non_py in ["libpython3.so", "libfoo.so.1", "my_libpython3.12.so.1.0"] {
+            assert!(!super::IS_LIBPYTHON.is_match(non_py), "{non_py}");
+        }
+    }
+
+    #[test]
+    fn test_policy_is_satisfied_symbol_versions_namespaces_linkers_and_libpython() {
+        use crate::PlatformTag;
+
+        let elf_bytes = build_synthetic_elf64(false, 62, &[], &[], false);
+        let elf = goblin::elf::Elf::parse(&elf_bytes).unwrap();
+        let manylinux_2_17 = super::Policy::from_tag(&PlatformTag::manylinux2014()).unwrap();
+
+        // 1. Dynamic linkers ld64.so.2 (ppc64le) and ld64.so.1 (s390x) are ignored
+        super::policy_is_satisfied(
+            &manylinux_2_17,
+            &elf,
+            "ppc64le",
+            &["ld64.so.2".to_string(), "libc.so.6".to_string()],
+            &[],
+            false,
+        )
+        .unwrap();
+        super::policy_is_satisfied(
+            &manylinux_2_17,
+            &elf,
+            "s390x",
+            &["ld64.so.1".to_string(), "libc.so.6".to_string()],
+            &[],
+            false,
+        )
+        .unwrap();
+
+        // 2. libpython3.7m.so.1.0 is rejected unless allow_linking_libpython=true
+        let err = super::policy_is_satisfied(
+            &manylinux_2_17,
+            &elf,
+            "x86_64",
+            &["libpython3.7m.so.1.0".to_string()],
+            &[],
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, super::AuditWheelError::LinksLibPythonError(ref n) if n == "libpython3.7m.so.1.0"),
+            "unexpected error: {err:?}"
+        );
+        super::policy_is_satisfied(
+            &manylinux_2_17,
+            &elf,
+            "x86_64",
+            &["libpython3.7m.so.1.0".to_string()],
+            &[],
+            true,
+        )
+        .unwrap();
+
+        // 3. Stripped ELF with too-new GLIBC version falls back to "offending versions:" (#303, 10a84876)
+        let err = super::policy_is_satisfied(
+            &manylinux_2_17,
+            &elf,
+            "x86_64",
+            &["libc.so.6".to_string()],
+            &[super::VersionedLibrary {
+                name: "libc.so.6".to_string(),
+                versions: HashSet::from(["GLIBC_2.38".to_string()]),
+            }],
+            false,
+        )
+        .unwrap_err();
+        match err {
+            super::AuditWheelError::VersionedSymbolTooNewError(_, offenders) => {
+                assert_eq!(offenders, vec!["libc.so.6 offending versions: GLIBC_2.38"]);
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        // 4. Unknown symbol version namespace returns error instead of panicking (#1490, 4b065d32)
+        let err = super::policy_is_satisfied(
+            &manylinux_2_17,
+            &elf,
+            "x86_64",
+            &["libc.so.6".to_string()],
+            &[super::VersionedLibrary {
+                name: "libc.so.6".to_string(),
+                versions: HashSet::from(["UNKNOWNNS_1.0".to_string()]),
+            }],
+            false,
+        )
+        .unwrap_err();
+        match err {
+            super::AuditWheelError::VersionedSymbolTooNewError(_, offenders) => {
+                assert!(
+                    offenders
+                        .iter()
+                        .any(|s| s.contains("unknown symbol namespace UNKNOWNNS")),
+                    "unexpected offenders: {offenders:?}"
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_find_versioned_libraries_big_endian_s390x_and_oob_offsets() {
+        // Big-endian s390x ELF64 (EM_S390 = 22) with libc.so.6 + ld64.so.1
+        let be_bytes = build_synthetic_elf64(
+            true,
+            22,
+            &["libc.so.6", "ld64.so.1"],
+            &[
+                ("libc.so.6", &["GLIBC_2.17"]),
+                ("ld64.so.1", &["GLIBC_2.3"]),
+            ],
+            false,
+        );
+        let be_elf = goblin::elf::Elf::parse(&be_bytes).unwrap();
+        let libs = super::find_versioned_libraries(&be_elf);
+        assert_eq!(libs.len(), 1);
+        assert_eq!(libs[0].name, "libc.so.6");
+        assert_eq!(libs[0].versions, HashSet::from(["GLIBC_2.17".to_string()]));
+
+        // Out-of-bounds dynstrtab offsets must not panic
+        let oob_bytes =
+            build_synthetic_elf64(true, 22, &[], &[("libc.so.6", &["GLIBC_2.17"])], true);
+        let oob_elf = goblin::elf::Elf::parse(&oob_bytes).unwrap();
+        let oob_libs = super::find_versioned_libraries(&oob_elf);
+        assert!(oob_libs.is_empty());
+    }
+
+    #[test]
+    fn test_unsatisfied_symbol_versions_and_check_external_libs_policy() {
+        use crate::PlatformTag;
+
+        let manylinux_2_17 = super::Policy::from_tag(&PlatformTag::manylinux2014()).unwrap();
+        let mut musllinux_1_2 =
+            super::Policy::from_tag(&PlatformTag::Musllinux { major: 1, minor: 2 }).unwrap();
+        musllinux_1_2.fixup_musl_libc_so_name(crate::target::Arch::X86_64);
+
+        // Unsatisfied versions sorted on manylinux
+        let vers = super::unsatisfied_symbol_versions(
+            &manylinux_2_17,
+            "x86_64",
+            &[super::VersionedLibrary {
+                name: "libc.so.6".to_string(),
+                versions: HashSet::from([
+                    "GLIBC_2.34".to_string(),
+                    "GLIBC_2.29".to_string(),
+                    "GLIBC_2.2.5".to_string(),
+                ]),
+            }],
+        );
+        assert_eq!(vers, vec!["GLIBC_2.29", "GLIBC_2.34"]);
+
+        // Non-whitelisted lib on musllinux is ignored (bundled, not host ABI)
+        let musl_vers = super::unsatisfied_symbol_versions(
+            &musllinux_1_2,
+            "x86_64",
+            &[super::VersionedLibrary {
+                name: "libstdc++.so.6".to_string(),
+                versions: HashSet::from(["GLIBCXX_3.4.30".to_string()]),
+            }],
+        );
+        assert!(musl_vers.is_empty());
+
+        // Linux fallback policy and unsupported arch
+        assert!(
+            super::unsatisfied_symbol_versions(&super::Policy::default(), "x86_64", &[]).is_empty()
+        );
+        let manylinux_2_12 = super::Policy::from_tag(&PlatformTag::manylinux2010()).unwrap();
+        assert_eq!(
+            super::unsatisfied_symbol_versions(
+                &manylinux_2_12,
+                "aarch64",
+                &[super::VersionedLibrary {
+                    name: "libc.so.6".to_string(),
+                    versions: HashSet::from(["GLIBC_2.17".to_string()]),
+                }],
+            ),
+            vec!["(unsupported arch)"]
+        );
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let lib_cxx_path = temp_dir.path().join("libfoo_cxx.so");
+        fs_err::write(
+            &lib_cxx_path,
+            build_synthetic_elf64(
+                false,
+                62,
+                &["libstdc++.so.6"],
+                &[("libstdc++.so.6", &["GLIBCXX_3.4.30"])],
+                false,
+            ),
+        )
+        .unwrap();
+        let make_lib = |name: &str, path: PathBuf| lddtree::Library {
+            name: name.to_string(),
+            path: path.clone(),
+            realpath: Some(path),
+            needed: Vec::new(),
+            rpath: Vec::new(),
+        };
+
+        // Musllinux external lib using libstdc++ must NOT downgrade musllinux_1_2
+        let mut musl_target =
+            Target::from_resolved_target_triple("x86_64-unknown-linux-musl").unwrap();
+        musl_target.set_cross_compiling(true);
+        let (final_policy, offenders) = super::check_external_libs_policy(
+            &musllinux_1_2,
+            &[make_lib("libfoo_cxx.so", lib_cxx_path)],
+            &musl_target,
+        )
+        .unwrap();
+        assert_eq!(final_policy.name, "musllinux_1_2");
+        assert!(offenders.is_empty());
+
+        // Manylinux external lib requiring GLIBC_2.29 downgrades policy and reports offending version
+        let lib_glibc_path = temp_dir.path().join("libfoo.so");
+        fs_err::write(
+            &lib_glibc_path,
+            build_synthetic_elf64(
+                false,
+                62,
+                &["libc.so.6"],
+                &[("libc.so.6", &["GLIBC_2.29"])],
+                false,
+            ),
+        )
+        .unwrap();
+        let mut gnu_target =
+            Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
+        gnu_target.set_cross_compiling(true);
+        let (downgraded, offenders) = super::check_external_libs_policy(
+            &manylinux_2_17,
+            &[make_lib("libfoo.so", lib_glibc_path)],
+            &gnu_target,
+        )
+        .unwrap();
+        assert_eq!(downgraded.name, "manylinux_2_31");
+        assert_eq!(offenders, vec!["libfoo.so (GLIBC_2.29)"]);
+
+        // External lib requiring impossible GLIBC_2.99 falls back to generic linux policy
+        let lib_future_path = temp_dir.path().join("libfuture.so");
+        fs_err::write(
+            &lib_future_path,
+            build_synthetic_elf64(
+                false,
+                62,
+                &["libc.so.6"],
+                &[("libc.so.6", &["GLIBC_2.99"])],
+                false,
+            ),
+        )
+        .unwrap();
+        let (fallback, offenders) = super::check_external_libs_policy(
+            &manylinux_2_17,
+            &[make_lib("libfuture.so", lib_future_path)],
+            &gnu_target,
+        )
+        .unwrap();
+        assert_eq!(fallback.name, "linux");
+        assert_eq!(offenders, vec!["libfuture.so (GLIBC_2.99)"]);
+    }
+
+    #[test]
+    fn test_find_external_libs_skips_ld_musl_and_errors_on_invalid_file() {
+        let sysroot = tempfile::tempdir().unwrap();
+        let lib_dir = sysroot.path().join("lib");
+        let usr_lib_dir = sysroot.path().join("usr/lib");
+        fs_err::create_dir_all(&lib_dir).unwrap();
+        fs_err::create_dir_all(&usr_lib_dir).unwrap();
+
+        let stub_elf = build_synthetic_elf64(false, 62, &[], &[], false);
+        fs_err::write(lib_dir.join("ld-musl-x86_64.so.1"), &stub_elf).unwrap();
+        fs_err::write(lib_dir.join("libc.musl-x86_64.so.1"), &stub_elf).unwrap();
+        fs_err::write(usr_lib_dir.join("libcustom.so.1"), &stub_elf).unwrap();
+
+        let main_elf = sysroot.path().join("ext.so");
+        fs_err::write(
+            &main_elf,
+            build_synthetic_elf64(
+                false,
+                62,
+                &[
+                    "ld-musl-x86_64.so.1",
+                    "libc.musl-x86_64.so.1",
+                    "libcustom.so.1",
+                ],
+                &[],
+                false,
+            ),
+        )
+        .unwrap();
+
+        let mut musllinux_1_2 =
+            super::Policy::from_tag(&crate::PlatformTag::Musllinux { major: 1, minor: 2 }).unwrap();
+        musllinux_1_2.fixup_musl_libc_so_name(crate::target::Arch::X86_64);
+
+        let libs = super::find_external_libs(
+            &main_elf,
+            &musllinux_1_2,
+            sysroot.path().to_path_buf(),
+            vec![usr_lib_dir],
+        )
+        .unwrap();
+        let names: Vec<&str> = libs.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, vec!["libcustom.so.1"]);
+
+        // Invalid non-ELF file returns DependencyAnalysisError instead of panicking
+        let bad_file = sysroot.path().join("not_an_elf.so");
+        fs_err::write(&bad_file, b"not an elf").unwrap();
+        let err = super::find_external_libs(
+            &bad_file,
+            &musllinux_1_2,
+            sysroot.path().to_path_buf(),
+            Vec::new(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, super::AuditWheelError::DependencyAnalysisError(_)),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_auditwheel_rs_marks_cross_compiled_wheel_for_repair_and_elf_repairer_patch_required() {
+        use crate::PlatformTag;
+        use crate::artifact::{BuildArtifact, CargoOutputState};
+        use crate::auditwheel::repair::{AuditedArtifact, PatchKind, WheelRepairer};
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let elf_path = temp_dir.path().join("ext.so");
+        fs_err::write(
+            &elf_path,
+            build_synthetic_elf64(false, 62, &["libc.so.6", "libcustom.so.1"], &[], false),
+        )
+        .unwrap();
+
+        let mut target = Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
+        target.set_cross_compiling(true);
+
+        let build_artifact = BuildArtifact {
+            path: elf_path.clone(),
+            import_lib_path: None,
+            debuginfo_path: None,
+            linked_paths: Vec::new(),
+            thin_artifacts: Vec::new(),
+            staging: CargoOutputState::NotStaged,
+        };
+        let (_, should_repair) =
+            super::auditwheel_rs(&build_artifact, &target, None, false).unwrap();
+        assert!(should_repair);
+
+        let (policy, should_repair) = super::auditwheel_rs(
+            &build_artifact,
+            &target,
+            Some(PlatformTag::manylinux2014()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(policy.name, "manylinux_2_17");
+        assert!(should_repair);
+
+        let make_artifact = |with_ext: bool, with_linked: bool| AuditedArtifact {
+            artifact: BuildArtifact {
+                path: elf_path.clone(),
+                import_lib_path: None,
+                debuginfo_path: None,
+                linked_paths: if with_linked {
+                    vec!["/tmp/libs".to_string()]
+                } else {
+                    Vec::new()
+                },
+                thin_artifacts: Vec::new(),
+                staging: CargoOutputState::NotStaged,
+            },
+            external_libs: if with_ext {
+                vec![lddtree::Library {
+                    name: "libcustom.so.1".to_string(),
+                    path: temp_dir.path().join("libcustom.so.1"),
+                    realpath: None,
+                    needed: Vec::new(),
+                    rpath: Vec::new(),
+                }]
+            } else {
+                Vec::new()
+            },
+            arch_requirements: HashMap::new(),
+        };
+
+        let repairer = super::ElfRepairer {
+            platform_tag: None,
+            target,
+            manifest_path: temp_dir.path().join("Cargo.toml"),
+            allow_linking_libpython: false,
+        };
+        let repair_batch = [make_artifact(true, false), make_artifact(false, true)];
+        let repair_kind = PatchKind::Repair {
+            grafted: &[],
+            libs_dir: Path::new("pkg.libs"),
+            artifact_dir: Path::new("pkg"),
+        };
+        assert_eq!(
+            repairer.patch_required(&repair_batch, &repair_kind),
+            vec![true, false]
+        );
+        assert_eq!(
+            repairer.patch_required(&repair_batch, &PatchKind::Editable),
+            vec![false, true]
         );
     }
 }

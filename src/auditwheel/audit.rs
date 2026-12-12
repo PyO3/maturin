@@ -44,15 +44,7 @@ pub fn get_sysroot_path(target: &Target) -> Result<PathBuf> {
             .output()
             .with_context(|| format!("Failed to run `{} --print-sysroot`", path.display()))?;
         if out.status.success() {
-            let sysroot = String::from_utf8(out.stdout)
-                .context("Failed to read the sysroot path")?
-                .trim()
-                .to_owned();
-            if sysroot.is_empty() {
-                return Ok(PathBuf::from("/"));
-            } else {
-                return Ok(PathBuf::from(sysroot));
-            }
+            return parse_sysroot_output(&out.stdout);
         } else {
             bail!(
                 "Failed to get the sysroot path: {}",
@@ -61,6 +53,18 @@ pub fn get_sysroot_path(target: &Target) -> Result<PathBuf> {
         }
     }
     Ok(PathBuf::from("/"))
+}
+
+fn parse_sysroot_output(stdout: &[u8]) -> Result<PathBuf> {
+    let sysroot = String::from_utf8(stdout.to_vec())
+        .context("Failed to read the sysroot path")?
+        .trim()
+        .to_owned();
+    if sysroot.is_empty() {
+        Ok(PathBuf::from("/"))
+    } else {
+        Ok(PathBuf::from(sysroot))
+    }
 }
 
 /// Compute the relative path from `from` to `to`.
@@ -100,9 +104,9 @@ pub fn relpath(to: &Path, from: &Path) -> Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use crate::auditwheel::audit::relpath;
+    use super::{parse_sysroot_output, relpath};
     use pretty_assertions::assert_eq;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn test_relpath() {
@@ -110,6 +114,7 @@ mod tests {
             ("", "", ""),
             ("/", "/usr", ".."),
             ("/", "/usr/lib", "../.."),
+            ("pkg.libs", "pkg", "../pkg.libs"),
         ];
         for (to, from, expected) in cases {
             let to = Path::new(to);
@@ -117,5 +122,39 @@ mod tests {
             let result = relpath(to, from).unwrap();
             assert_eq!(result, Path::new(expected));
         }
+    }
+
+    #[test]
+    fn test_relpath_rejects_mixed_absolute_and_relative() {
+        let abs = Path::new(if cfg!(windows) {
+            r"C:\usr\lib"
+        } else {
+            "/usr/lib"
+        });
+        let rel = Path::new("pkg.libs");
+
+        let err1 = relpath(abs, rel).unwrap_err();
+        assert!(
+            err1.to_string()
+                .contains("cannot compute relative path between an absolute and a relative path"),
+            "unexpected error: {err1}"
+        );
+        let err2 = relpath(rel, abs).unwrap_err();
+        assert!(
+            err2.to_string()
+                .contains("cannot compute relative path between an absolute and a relative path"),
+            "unexpected error: {err2}"
+        );
+    }
+
+    #[test]
+    fn test_parse_sysroot_output() {
+        assert_eq!(parse_sysroot_output(b"").unwrap(), PathBuf::from("/"));
+        assert_eq!(parse_sysroot_output(b"   \n").unwrap(), PathBuf::from("/"));
+        assert_eq!(
+            parse_sysroot_output(b"/opt/aarch64-sysroot\n").unwrap(),
+            PathBuf::from("/opt/aarch64-sysroot")
+        );
+        assert!(parse_sysroot_output(&[0xff]).is_err());
     }
 }

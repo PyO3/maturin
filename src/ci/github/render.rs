@@ -128,7 +128,12 @@ pub(crate) fn generate_github(
 }
 
 fn workflow_header() -> String {
-    let mut gen_cmd = std::env::args()
+    workflow_header_from_args(std::env::args())
+}
+
+pub(super) fn workflow_header_from_args(args: impl IntoIterator<Item = String>) -> String {
+    let mut gen_cmd = args
+        .into_iter()
         .enumerate()
         .map(|(index, arg)| {
             if index == 0 {

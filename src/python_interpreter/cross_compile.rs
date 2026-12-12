@@ -523,4 +523,96 @@ mod tests {
         let found = find_build_details(dir.path()).unwrap();
         assert!(found.is_none());
     }
+
+    #[test]
+    fn test_parse_sysconfigdata_multi_digit_minor_and_freethreaded() {
+        let target = Target::from_target_triple(None).unwrap();
+        let host_python = PythonInterpreter::check_executable(
+            target.get_python(),
+            &target,
+            &crate::BridgeModel::Bin(None),
+        )
+        .unwrap()
+        .expect("host python must be available for test");
+
+        let dir = TempDir::new().unwrap();
+        let py310_path = dir.path().join("_sysconfigdata__linux_x86_64.py");
+        fs::write(
+            &py310_path,
+            r#"build_time_vars = {
+    "VERSION": "3.10",
+    "ABIFLAGS": "",
+    "EXT_SUFFIX": ".cpython-310-aarch64-linux-gnu.so",
+    "SOABI": "cpython-310-aarch64-linux-gnu",
+    "SOABI_PLATFORM": "aarch64-linux-gnu",
+    "Py_GIL_DISABLED": 0,
+    "Py_DEBUG": 0,
+}
+"#,
+        )
+        .unwrap();
+        let data = parse_sysconfigdata(&host_python, &py310_path).unwrap();
+        assert_eq!(data["version_major"], "3");
+        assert_eq!(data["version_minor"], "10");
+        assert_eq!(data["EXT_SUFFIX"], ".cpython-310-aarch64-linux-gnu.so");
+        assert_eq!(data["SOABI"], "cpython-310-aarch64-linux-gnu");
+
+        let py314t_path = dir.path().join("_sysconfigdata__linux_314t.py");
+        fs::write(
+            &py314t_path,
+            r#"build_time_vars = {
+    "VERSION": "3.14",
+    "ABIFLAGS": "t",
+    "EXT_SUFFIX": ".cpython-314t-aarch64-linux-gnu.so",
+    "SOABI": "cpython-314t-aarch64-linux-gnu",
+    "SOABI_PLATFORM": "aarch64-linux-gnu",
+    "Py_GIL_DISABLED": 1,
+    "Py_DEBUG": 0,
+}
+"#,
+        )
+        .unwrap();
+        let data = parse_sysconfigdata(&host_python, &py314t_path).unwrap();
+        assert_eq!(data["version_minor"], "14");
+        assert_eq!(data["ABIFLAGS"], "t");
+        assert_eq!(data["Py_GIL_DISABLED"], "1");
+    }
+
+    #[test]
+    fn test_find_sysconfigdata_uses_target_not_cargo_cfg_env_vars() {
+        let dir = TempDir::new().unwrap();
+        let x64_dir = dir.path().join("build/lib.linux-x86_64-3.12");
+        let arm_dir = dir.path().join("build/lib.linux-aarch64-3.12");
+        fs::create_dir_all(&x64_dir).unwrap();
+        fs::create_dir_all(&arm_dir).unwrap();
+        fs::write(
+            x64_dir.join("_sysconfigdata__linux_x86_64-linux-gnu.py"),
+            "",
+        )
+        .unwrap();
+        let arm_file = arm_dir.join("_sysconfigdata__linux_aarch64-linux-gnu.py");
+        fs::write(&arm_file, "").unwrap();
+
+        let arm_target = Target::from_resolved_target_triple("aarch64-unknown-linux-gnu").unwrap();
+        assert_eq!(
+            dunce::canonicalize(find_sysconfigdata(dir.path(), &arm_target).unwrap()).unwrap(),
+            dunce::canonicalize(&arm_file).unwrap()
+        );
+
+        // Also test multi-arch disambiguation under lib/python3.12/
+        let dir2 = TempDir::new().unwrap();
+        let lib_dir = dir2.path().join("lib/python3.12");
+        fs::create_dir_all(&lib_dir).unwrap();
+        fs::write(
+            lib_dir.join("_sysconfigdata__linux_x86_64-linux-gnu.py"),
+            "",
+        )
+        .unwrap();
+        let arm_file2 = lib_dir.join("_sysconfigdata__linux_aarch64-linux-gnu.py");
+        fs::write(&arm_file2, "").unwrap();
+        assert_eq!(
+            dunce::canonicalize(find_sysconfigdata(dir2.path(), &arm_target).unwrap()).unwrap(),
+            dunce::canonicalize(&arm_file2).unwrap()
+        );
+    }
 }

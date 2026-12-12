@@ -663,6 +663,157 @@ mod auditwheel_cross_tests {
         assert!(skipped_native);
         assert!(probed);
     }
+
+    #[test]
+    fn finalize_staged_artifact_handles_renamed_mirrored_patched_and_not_staged() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let cargo_dir = temp_dir.path().join("target/release");
+        let staging_dir = temp_dir.path().join("target/maturin");
+        fs::create_dir_all(&cargo_dir).unwrap();
+        fs::create_dir_all(&staging_dir).unwrap();
+
+        // 1. Renamed -> restored back to cargo_output, staged path removed
+        let renamed_cargo = cargo_dir.join("librenamed.so");
+        let renamed_staged = staging_dir.join("librenamed.so");
+        fs::write(&renamed_staged, b"unpatched").unwrap();
+        let artifact = BuildArtifact {
+            path: renamed_staged.clone(),
+            import_lib_path: None,
+            debuginfo_path: None,
+            linked_paths: Vec::new(),
+            thin_artifacts: Vec::new(),
+            staging: CargoOutputState::Renamed {
+                cargo_output: renamed_cargo.clone(),
+            },
+        };
+        finalize_staged_artifact(&artifact);
+        assert_eq!(fs::read(&renamed_cargo).unwrap(), b"unpatched");
+        assert!(!renamed_staged.exists());
+
+        // 2. Patched -> cargo_output untouched, staged patched bytes not copied back
+        let patched_cargo = cargo_dir.join("libpatched.so");
+        let patched_staged = staging_dir.join("libpatched.so");
+        fs::write(&patched_cargo, b"clean").unwrap();
+        fs::write(&patched_staged, b"patched").unwrap();
+        let artifact = BuildArtifact {
+            path: patched_staged.clone(),
+            import_lib_path: None,
+            debuginfo_path: None,
+            linked_paths: Vec::new(),
+            thin_artifacts: Vec::new(),
+            staging: CargoOutputState::Patched,
+        };
+        finalize_staged_artifact(&artifact);
+        assert_eq!(fs::read(&patched_cargo).unwrap(), b"clean");
+        assert_eq!(fs::read(&patched_staged).unwrap(), b"patched");
+
+        // 3. Mirrored -> cargo_output untouched, staged duplicate removed
+        let mirrored_cargo = cargo_dir.join("libmirrored.so");
+        let mirrored_staged = staging_dir.join("libmirrored.so");
+        fs::write(&mirrored_cargo, b"clean").unwrap();
+        fs::write(&mirrored_staged, b"clean").unwrap();
+        let artifact = BuildArtifact {
+            path: mirrored_staged.clone(),
+            import_lib_path: None,
+            debuginfo_path: None,
+            linked_paths: Vec::new(),
+            thin_artifacts: Vec::new(),
+            staging: CargoOutputState::Mirrored {
+                cargo_output: mirrored_cargo.clone(),
+            },
+        };
+        finalize_staged_artifact(&artifact);
+        assert_eq!(fs::read(&mirrored_cargo).unwrap(), b"clean");
+        assert!(!mirrored_staged.exists());
+
+        // 4. NotStaged -> no-op
+        let unstaged = cargo_dir.join("libunstaged.so");
+        fs::write(&unstaged, b"plain").unwrap();
+        let artifact = BuildArtifact {
+            path: unstaged.clone(),
+            import_lib_path: None,
+            debuginfo_path: None,
+            linked_paths: Vec::new(),
+            thin_artifacts: Vec::new(),
+            staging: CargoOutputState::NotStaged,
+        };
+        finalize_staged_artifact(&artifact);
+        assert_eq!(fs::read(&unstaged).unwrap(), b"plain");
+    }
+
+    #[test]
+    fn stage_artifact_uses_target_dir_maturin_not_profile_dir_maturin() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let target_dir = temp_dir.path().join("target");
+        let release_dir = target_dir.join("release");
+        fs::create_dir_all(&release_dir).unwrap();
+        // Simulate a `maturin` binary sitting at target/release/maturin (#2582).
+        let maturin_bin = release_dir.join("maturin");
+        fs::write(&maturin_bin, b"maturin-binary").unwrap();
+        let lib = release_dir.join("libdemo.so");
+        fs::write(&lib, b"demo-bytes").unwrap();
+
+        let target = Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
+        let mut ctx = crate::build_orchestrator::tests::synthetic_pyo3_context(
+            temp_dir.path(),
+            target,
+            None,
+            Vec::new(),
+        );
+        ctx.project.target_dir = target_dir.clone();
+
+        let mut artifact = BuildArtifact {
+            path: lib.clone(),
+            import_lib_path: None,
+            debuginfo_path: None,
+            linked_paths: Vec::new(),
+            thin_artifacts: Vec::new(),
+            staging: CargoOutputState::NotStaged,
+        };
+        BuildOrchestrator::new(&ctx)
+            .stage_artifact(&mut artifact)
+            .unwrap();
+
+        assert_eq!(
+            artifact.path.parent().unwrap().file_name().unwrap(),
+            "maturin"
+        );
+        assert_eq!(
+            artifact.path.parent().unwrap().parent().unwrap(),
+            target_dir.normalize().unwrap().as_path()
+        );
+        assert_eq!(fs::read(&maturin_bin).unwrap(), b"maturin-binary");
+        assert!(matches!(
+            artifact.staging,
+            CargoOutputState::Renamed { .. } | CargoOutputState::Mirrored { .. }
+        ));
+    }
+
+    #[test]
+    fn namespace_package_libs_dir_uses_distribution_name() {
+        let metadata = crate::Metadata24::new(
+            "namespace.package-repro".to_string(),
+            pep440_rs::Version::new([1, 0]),
+        );
+        let dist_name = metadata.get_distribution_escaped();
+        assert_eq!(dist_name, "namespace_package_repro");
+
+        let linux = Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
+        let mut ctx = crate::build_orchestrator::tests::synthetic_pyo3_context(
+            Path::new("."),
+            linux,
+            None,
+            Vec::new(),
+        );
+        ctx.project.metadata24 = metadata;
+        let repairer = BuildOrchestrator::new(&ctx)
+            .make_repairer(&[PlatformTag::manylinux2014()], None)
+            .unwrap();
+        assert_eq!(
+            repairer.libs_dir(&dist_name),
+            PathBuf::from("namespace_package_repro.libs")
+        );
+    }
 }
 
 #[cfg(all(test, unix))]

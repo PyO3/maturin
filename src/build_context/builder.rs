@@ -277,12 +277,7 @@ impl BuildContextBuilder {
         }
 
         let config_targets = pyproject.and_then(|x| x.targets());
-        let compile_targets = filter_cargo_targets(&cargo_metadata, &bridge, config_targets)?;
-        if compile_targets.is_empty() {
-            bail!(
-                "No Cargo targets to build, please check your bindings configuration in pyproject.toml."
-            );
-        }
+        let compile_targets = select_compile_targets(&cargo_metadata, &bridge, config_targets)?;
 
         let crate_name = cargo_toml.package.name;
         let include_import_lib = pyproject
@@ -627,6 +622,21 @@ fn resolve_platform_tags(
         platform_tags,
         pypi_validation,
     })
+}
+
+/// Select Cargo targets to compile, erroring when none match the configured bindings.
+fn select_compile_targets(
+    cargo_metadata: &cargo_metadata::Metadata,
+    bridge: &BridgeModel,
+    config_targets: Option<&[CargoTarget]>,
+) -> Result<Vec<cargo_metadata::Target>> {
+    let compile_targets = filter_cargo_targets(cargo_metadata, bridge, config_targets)?;
+    if compile_targets.is_empty() {
+        bail!(
+            "No Cargo targets to build, please check your bindings configuration in pyproject.toml."
+        );
+    }
+    Ok(compile_targets)
 }
 
 /// Filter cargo targets based on bridge model and optional `[tool.maturin] targets` configuration.
@@ -999,5 +1009,171 @@ mod tests {
             resolve_target_with_archflags(None, None, Some("-arch arm64")).unwrap();
         assert!(!universal2);
         assert_eq!(target.target_triple(), "aarch64-apple-darwin");
+    }
+
+    #[test]
+    fn resolve_build_flags_strip_overrides_include_debuginfo() {
+        let target = Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
+        let pyproject_strip: PyProjectToml = toml::from_str(
+            r#"
+            [build-system]
+            requires = ["maturin"]
+            build-backend = "maturin"
+
+            [tool.maturin]
+            strip = true
+            "#,
+        )
+        .unwrap();
+        let mut opts = BuildOptions::default();
+        opts.output.include_debuginfo = true;
+
+        // pyproject.toml strip = true disables --include-debuginfo without erroring
+        let (strip, include_debuginfo, _) =
+            BuildContextBuilder::resolve_build_flags(None, &opts, Some(&pyproject_strip), &target);
+        assert_eq!((strip, include_debuginfo), (true, false));
+
+        // Explicit CLI --strip disables --include-debuginfo
+        let (strip, include_debuginfo, _) =
+            BuildContextBuilder::resolve_build_flags(Some(true), &opts, None, &target);
+        assert_eq!((strip, include_debuginfo), (true, false));
+
+        // Explicit CLI strip = Some(false) overrides pyproject.toml strip = true
+        let (strip, include_debuginfo, _) = BuildContextBuilder::resolve_build_flags(
+            Some(false),
+            &opts,
+            Some(&pyproject_strip),
+            &target,
+        );
+        assert_eq!((strip, include_debuginfo), (false, true));
+    }
+
+    fn synthetic_metadata_with_targets(
+        targets: serde_json::Value,
+        resolved_features: &[&str],
+    ) -> cargo_metadata::Metadata {
+        let root_id = "path+file:///ws/demo#0.1.0";
+        serde_json::from_value(serde_json::json!({
+            "packages": [{
+                "name": "demo",
+                "version": "0.1.0",
+                "id": root_id,
+                "dependencies": [],
+                "targets": targets,
+                "features": {},
+                "manifest_path": "/ws/demo/Cargo.toml",
+                "edition": "2021"
+            }],
+            "workspace_members": [root_id],
+            "resolve": {
+                "nodes": [{
+                    "id": root_id,
+                    "dependencies": [],
+                    "deps": [],
+                    "features": resolved_features
+                }],
+                "root": root_id
+            },
+            "target_directory": "/ws/target",
+            "version": 1,
+            "workspace_root": "/ws"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn filter_cargo_targets_respects_bin_required_features() {
+        let targets = serde_json::json!([
+            {
+                "kind": ["bin"],
+                "crate_types": ["bin"],
+                "name": "always",
+                "src_path": "/ws/demo/src/main.rs",
+                "edition": "2021",
+                "required-features": [],
+                "doc": true,
+                "doctest": false,
+                "test": true
+            },
+            {
+                "kind": ["bin"],
+                "crate_types": ["bin"],
+                "name": "gated",
+                "src_path": "/ws/demo/src/bin/gated.rs",
+                "edition": "2021",
+                "required-features": ["cli"],
+                "doc": true,
+                "doctest": false,
+                "test": true
+            }
+        ]);
+
+        let without_feature = synthetic_metadata_with_targets(targets.clone(), &[]);
+        let selected =
+            filter_cargo_targets(&without_feature, &BridgeModel::Bin(None), None).unwrap();
+        let names: Vec<&str> = selected.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["always"]);
+
+        let with_feature = synthetic_metadata_with_targets(targets, &["cli"]);
+        let selected = filter_cargo_targets(&with_feature, &BridgeModel::Bin(None), None).unwrap();
+        let names: Vec<&str> = selected.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["always", "gated"]);
+    }
+
+    #[test]
+    fn select_compile_targets_errors_on_empty_and_unmatched_config() {
+        let lib_only = synthetic_metadata_with_targets(
+            serde_json::json!([{
+                "kind": ["cdylib"],
+                "crate_types": ["cdylib"],
+                "name": "demo",
+                "src_path": "/ws/demo/src/lib.rs",
+                "edition": "2021",
+                "required-features": [],
+                "doc": true,
+                "doctest": false,
+                "test": true
+            }]),
+            &[],
+        );
+        let bin_only = synthetic_metadata_with_targets(
+            serde_json::json!([{
+                "kind": ["bin"],
+                "crate_types": ["bin"],
+                "name": "demo",
+                "src_path": "/ws/demo/src/main.rs",
+                "edition": "2021",
+                "required-features": [],
+                "doc": true,
+                "doctest": false,
+                "test": true
+            }]),
+            &[],
+        );
+
+        let err = select_compile_targets(&lib_only, &BridgeModel::Bin(None), None).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("No Cargo targets to build, please check your bindings configuration"),
+            "unexpected error: {err:#}"
+        );
+
+        let err = select_compile_targets(&bin_only, &BridgeModel::Cffi, None).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("No Cargo targets to build, please check your bindings configuration"),
+            "unexpected error: {err:#}"
+        );
+
+        let unmatched = [CargoTarget {
+            name: "missing".to_string(),
+            kind: None,
+        }];
+        let err =
+            select_compile_targets(&lib_only, &BridgeModel::Cffi, Some(&unmatched)).unwrap_err();
+        assert!(
+            err.to_string().contains("No Cargo targets matched"),
+            "unexpected error: {err:#}"
+        );
     }
 }

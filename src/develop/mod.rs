@@ -363,6 +363,10 @@ fn parse_direct_url_path(pip_show_output: &str) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
+fn default_develop_include_debuginfo(strip: bool, target: &Target) -> bool {
+    !strip && target.is_windows()
+}
+
 /// Installs a crate by compiling it and copying the shared library to site-packages.
 /// Also adds the dist-info directory to make sure pip and other tools detect the library
 ///
@@ -419,7 +423,7 @@ pub fn develop(develop_options: DevelopOptions, venv_dir: &Path) -> Result<()> {
         },
         output: OutputOptions {
             out: Some(wheel_dir.path().to_path_buf()),
-            include_debuginfo: !strip && target.is_windows(),
+            include_debuginfo: default_develop_include_debuginfo(strip, &target),
             sbom_include: Vec::new(),
         },
         cargo: CargoOptions {
@@ -790,5 +794,197 @@ Files:\r
         .unwrap();
         assert_eq!(probed_path.as_deref(), Some(venv_python.as_path()));
         assert_eq!(resolved_probed, PathBuf::from("/probed/venv/bin/python"));
+    }
+
+    #[test]
+    fn test_default_develop_include_debuginfo_windows_only() {
+        use super::default_develop_include_debuginfo;
+        use crate::Target;
+
+        let windows = Target::from_resolved_target_triple("x86_64-pc-windows-msvc").unwrap();
+        let macos = Target::from_resolved_target_triple("aarch64-apple-darwin").unwrap();
+        let linux = Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
+
+        assert!(default_develop_include_debuginfo(false, &windows));
+        assert!(!default_develop_include_debuginfo(true, &windows));
+        assert!(!default_develop_include_debuginfo(false, &macos));
+        assert!(!default_develop_include_debuginfo(true, &macos));
+        assert!(!default_develop_include_debuginfo(false, &linux));
+        assert!(!default_develop_include_debuginfo(true, &linux));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_configure_as_editable_uses_uv_backend() {
+        use super::{InstallBackend, configure_as_editable};
+        use crate::Target;
+        use crate::build_orchestrator::tests::synthetic_pyo3_context;
+        use fs_err as fs;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let project_dir = tmp.path().join("project");
+        let site_packages = tmp.path().join("site-packages");
+        let dist_info = site_packages.join("pyo3_abi3_and_abi3t-0.1.0.dist-info");
+        fs::create_dir_all(&project_dir).unwrap();
+        fs::create_dir_all(&dist_info).unwrap();
+        fs::write(project_dir.join("pyproject.toml"), "").unwrap();
+
+        let fake_uv = tmp.path().join("fake-uv");
+        let script = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--version\" ]; then\n\
+               echo \"uv 0.7.0 (abc1234 2025-05-01)\"\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"pip\" ] && [ \"$2\" = \"show\" ] && [ \"$3\" = \"--files\" ]; then\n\
+               echo \"Name: $4\"\n\
+               echo \"Location: {}\"\n\
+               echo \"Files:\"\n\
+               echo \"  pyo3_abi3_and_abi3t-0.1.0.dist-info/direct_url.json\"\n\
+               exit 0\n\
+             fi\n\
+             echo \"unexpected args: $@\" >&2\n\
+             exit 1\n",
+            site_packages.display()
+        );
+        fs::write(&fake_uv, script).unwrap();
+        fs::set_permissions(&fake_uv, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let target = Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
+        let ctx = synthetic_pyo3_context(&project_dir, target, None, Vec::new());
+        let backend = InstallBackend::Uv {
+            path: fake_uv,
+            args: Vec::new(),
+        };
+
+        // Pass a nonexistent python path to prove `configure_as_editable` uses
+        // the active `uv` backend instead of falling back to `python -m pip`.
+        configure_as_editable(
+            &ctx,
+            std::path::Path::new("/nonexistent/python"),
+            tmp.path(),
+            &backend,
+        )
+        .unwrap();
+
+        let direct_url: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dist_info.join("direct_url.json")).unwrap())
+                .unwrap();
+        assert_eq!(direct_url["dir_info"]["editable"], serde_json::json!(true));
+        let expected_url =
+            url::Url::from_file_path(fs::canonicalize(&project_dir).unwrap()).unwrap();
+        assert_eq!(direct_url["url"], serde_json::json!(expected_url.as_str()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_install_wheel_args_benign_stderr_leftover_and_non_utf8_failure() {
+        use super::{InstallBackend, install_wheel};
+        use crate::Target;
+        use crate::build_orchestrator::tests::synthetic_pyo3_context;
+        use fs_err as fs;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let project_dir = tmp.path().join("project");
+        fs::create_dir_all(&project_dir).unwrap();
+        fs::write(project_dir.join("pyproject.toml"), "").unwrap();
+        let wheel_path = tmp.path().join("demo-0.1.0-py3-none-any.whl");
+        fs::write(&wheel_path, b"wheel").unwrap();
+
+        let target = Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
+        let ctx = synthetic_pyo3_context(&project_dir, target, None, Vec::new());
+
+        // Case 1: exit 0 with benign stderr warning passes `--no-deps` and succeeds.
+        let args_log = tmp.path().join("args.log");
+        let ok_pip = tmp.path().join("fake-pip-ok");
+        fs::write(
+            &ok_pip,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$@\" >> \"{}\"\n\
+                 echo \"WARNING: benign pip deprecation warning\" >&2\n\
+                 exit 0\n",
+                args_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&ok_pip, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        install_wheel(
+            &ctx,
+            std::path::Path::new("/fake/python"),
+            tmp.path(),
+            &wheel_path,
+            &InstallBackend::Pip { path: Some(ok_pip) },
+        )
+        .unwrap();
+        let recorded_args: Vec<String> = fs::read_to_string(&args_log)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert!(recorded_args.iter().any(|a| a == "install"));
+        assert!(recorded_args.iter().any(|a| a == "--no-deps"));
+        assert!(recorded_args.iter().any(|a| a == "--force-reinstall"));
+        assert!(
+            recorded_args
+                .iter()
+                .any(|a| a == &wheel_path.display().to_string())
+        );
+
+        // Case 2: exit 0 with pip's `~` in-use leftover warning returns Err.
+        let leftover_pip = tmp.path().join("fake-pip-leftover");
+        fs::write(
+            &leftover_pip,
+            "#!/bin/sh\n\
+             echo \"WARNING: Failed to remove contents in a temporary directory '/venv/site-packages/~demo'.\" >&2\n\
+             exit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&leftover_pip, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = install_wheel(
+            &ctx,
+            std::path::Path::new("/fake/python"),
+            tmp.path(),
+            &wheel_path,
+            &InstallBackend::Pip {
+                path: Some(leftover_pip),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("could not overwrite the installed extension module"),
+            "unexpected error: {err:#}"
+        );
+
+        // Case 3: non-zero exit with non-UTF-8 stderr decodes lossily instead of failing UTF-8.
+        let bad_utf8_pip = tmp.path().join("fake-pip-nonutf8");
+        fs::write(
+            &bad_utf8_pip,
+            "#!/bin/sh\n\
+             printf 'pip error \\377\\376\\n' >&2\n\
+             exit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&bad_utf8_pip, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = install_wheel(
+            &ctx,
+            std::path::Path::new("/fake/python"),
+            tmp.path(),
+            &wheel_path,
+            &InstallBackend::Pip {
+                path: Some(bad_utf8_pip),
+            },
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("pip install in"), "unexpected error: {msg}");
+        assert!(
+            msg.contains("pip error \u{FFFD}"),
+            "expected lossy UTF-8 replacement in error: {msg}"
+        );
     }
 }

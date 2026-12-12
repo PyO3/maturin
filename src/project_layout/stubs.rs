@@ -172,6 +172,7 @@ impl StubLayout {
         // share a directory, even when maturin wrote `__init__.pyi`.
         let mut stale_files = Vec::new();
         let mut skipped_symlinks = Vec::new();
+        let mut skipped_unreadable = Vec::new();
         let mut unmarked_conflict = None;
         let mut record_stale = |rel: &Path, file_type: std::fs::FileType| -> Result<()> {
             let path = output.join(rel);
@@ -193,10 +194,7 @@ impl StubLayout {
                         path.display()
                     ),
                     Ok(true) => stale_files.push(path),
-                    Err(err) => crate::ui::warning!(
-                        "⚠️  Warning: Skipping unreadable stub `{}` during cleanup: {err}",
-                        path.display()
-                    ),
+                    Err(err) => skipped_unreadable.push((path, err)),
                 }
             }
             Ok(())
@@ -239,6 +237,12 @@ impl StubLayout {
         for path in &skipped_symlinks {
             crate::ui::warning!(
                 "⚠️  Warning: Skipping symlink `{}` during stale stub cleanup; remove it manually if it is no longer needed",
+                path.display()
+            );
+        }
+        for (path, err) in &skipped_unreadable {
+            crate::ui::warning!(
+                "⚠️  Warning: Skipping unreadable stub `{}` during cleanup: {err}",
                 path.display()
             );
         }

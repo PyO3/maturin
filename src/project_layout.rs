@@ -50,6 +50,27 @@ fn collect_stub_files(dir: &Path) -> Vec<PathBuf> {
     }
 }
 
+/// Normalize `.` and `..` components lexically without following symlinks.
+///
+/// Unlike `normpath::PathExt::normalize` (which calls `canonicalize` on Unix),
+/// this preserves symlinked `python-packages` entries under `python_dir` so
+/// `strip_prefix(python_dir)` continues to succeed.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 /// Deduplicate paths so nested entries (e.g. `pkg` and `pkg/sub`) are never
 /// walked twice.
 fn deduplicate_package_dirs(mut dirs: Vec<PathBuf>) -> Vec<PathBuf> {
@@ -653,6 +674,16 @@ impl ProjectLayout {
             .map_or(&[], PythonLayout::top_level_stubs)
     }
 
+    /// Directory where `OUT_DIR` includes are written during editable installs.
+    ///
+    /// Returns `Some(python_dir)` for mixed layouts (`InPackage` and `TopLevel`),
+    /// and `None` for `Wrapped` projects (even when extra `python-packages` are
+    /// configured) so editable builds never write generated files into the
+    /// project root where they could flip `Wrapped` to `InPackage`.
+    pub fn editable_python_dir(&self) -> Option<&Path> {
+        self.is_mixed().then(|| self.python_dir()).flatten()
+    }
+
     /// Directory where compiled extension artifacts and generated binding files
     /// are written during editable installs.
     ///
@@ -746,10 +777,7 @@ impl ProjectLayout {
         let module_root = parts[0];
         let extension_name = parts[parts.len() - 1].to_string();
 
-        let python_root = python_root
-            .normalize()
-            .map(|p| p.into_path_buf())
-            .unwrap_or(python_root);
+        let python_root = normalize_lexical(&python_root);
 
         // Check whether `<python_root>/<module_root>` is a runtime Python
         // package directory:
@@ -773,22 +801,21 @@ impl ProjectLayout {
             parts.len() > 1 || contains_python_source(&module_pkg_path)
         };
 
-        // Normalize and validate all configured `python-packages` entries once.
+        // Normalize `python-packages` entries lexically (without following
+        // symlinks, so symlinked packages under `python_root` stay prefixed by
+        // `python_root` for `strip_prefix`) and verify each exists on disk.
         let mut raw_package_dirs = Vec::new();
         if has_module_pkg {
-            raw_package_dirs.push(module_pkg_path.clone());
+            raw_package_dirs.push(normalize_lexical(&module_pkg_path));
         }
         for package in &configured_packages {
-            let package_path = python_root
-                .join(package)
-                .normalize()
-                .with_context(|| {
-                    format!(
-                        "python-packages entry `{package}` does not exist at `{}`",
-                        python_root.join(package).display()
-                    )
-                })?
-                .into_path_buf();
+            let package_path = normalize_lexical(&python_root.join(package));
+            if !package_path.exists() {
+                bail!(
+                    "python-packages entry `{package}` does not exist at `{}`",
+                    package_path.display()
+                );
+            }
             raw_package_dirs.push(package_path);
         }
         let package_dirs = deduplicate_package_dirs(raw_package_dirs);
@@ -825,7 +852,8 @@ impl ProjectLayout {
                 // Reject clashes with a top-level `<extension_name>.py` module
                 // (paths are already normalized, so `./_native.py` is caught
                 // while nested `my_pkg/_native.py` is allowed).
-                let top_level_py = python_root.join(format!("{extension_name}.py"));
+                let top_level_py =
+                    normalize_lexical(&python_root.join(format!("{extension_name}.py")));
                 for pkg_path in &package_dirs {
                     if pkg_path == &top_level_py && pkg_path.is_file() {
                         let rel = pkg_path.strip_prefix(&python_root).unwrap_or(pkg_path);
@@ -1293,10 +1321,12 @@ module-name = "foo"
                 .unwrap();
         assert_eq!(compat_layout.placement, ExtensionPlacement::Wrapped);
         assert!(!compat_layout.is_mixed());
+        assert_eq!(compat_layout.editable_python_dir(), None);
+        assert_eq!(compat_layout.editable_extension_dir(), None);
         assert_eq!(compat_layout.module_dir(), Path::new("foo"));
         assert_eq!(
             compat_layout.python_package_dirs(),
-            &[norm_flat.join("pkg_a")]
+            &[flat.path().join("pkg_a")]
         );
 
         // 2b. Flat layout WITH `python-source = "."` + `python-packages` opts

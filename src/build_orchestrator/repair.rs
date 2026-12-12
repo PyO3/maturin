@@ -202,11 +202,12 @@ impl BuildOrchestrator<'_> {
         // each filename with the distribution name so two packages bundling the
         // same DLL never collide on uninstall.
         let dist_name = project.metadata24.get_distribution_escaped();
-        let place_windows_dlls_at_root = project.target.is_windows()
-            && !use_shim
-            && !project.bridge().is_bin()
-            && !matches!(project.bridge(), BridgeModel::Cffi | BridgeModel::UniFfi)
-            && project.project_layout.placement.is_top_level();
+        let place_windows_dlls_at_root = places_windows_dlls_at_root(
+            &project.target,
+            project.bridge(),
+            use_shim,
+            &project.project_layout.placement,
+        );
         let (libs_dir, dll_name_prefix) =
             repair_libs_target(repairer.as_ref(), &dist_name, place_windows_dlls_at_root);
 
@@ -588,6 +589,22 @@ fn reflink_with_permissions(from: &Path, to: &Path) -> std::io::Result<()> {
 #[cfg(not(target_os = "linux"))]
 fn reflink_with_permissions(from: &Path, to: &Path) -> std::io::Result<()> {
     reflink_copy::reflink(from, to)
+}
+
+/// Whether grafted Windows DLLs must be placed directly at the wheel root
+/// (alongside a top-level `.pyd`) because there is no package `__init__.py`
+/// to patch with `os.add_dll_directory()`.
+fn places_windows_dlls_at_root(
+    target: &Target,
+    bridge: &BridgeModel,
+    use_shim: bool,
+    placement: &crate::ExtensionPlacement,
+) -> bool {
+    target.is_windows()
+        && !use_shim
+        && !bridge.is_bin()
+        && !matches!(bridge, BridgeModel::Cffi | BridgeModel::UniFfi)
+        && placement.is_top_level()
 }
 
 /// Determine the wheel directory and optional filename prefix for grafted
@@ -972,13 +989,64 @@ mod tests {
 
     #[test]
     fn windows_root_level_extension_places_dist_prefixed_dlls_at_wheel_root() {
+        let win = Target::from_resolved_target_triple("x86_64-pc-windows-msvc").unwrap();
+        let linux = Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
+        let pyo3 = BridgeModel::PyO3(crate::bridge::PyO3 {
+            crate_name: crate::bridge::PyO3Crate::PyO3,
+            version: semver::Version::new(0, 30, 0),
+            stable_abi: None,
+            metadata: None,
+        });
+        let bin = BridgeModel::Bin(None);
+        let cffi = BridgeModel::Cffi;
+        let uniffi = BridgeModel::UniFfi;
+        let top_level = crate::ExtensionPlacement::TopLevel;
+        let in_pkg = crate::ExtensionPlacement::InPackage(PathBuf::from("my_pkg"));
+        let wrapped = crate::ExtensionPlacement::Wrapped;
         let win_repairer = WindowsRepairer { is_pypy: false };
+        let elf_repairer = ElfRepairer {
+            platform_tag: None,
+            target: linux.clone(),
+            manifest_path: PathBuf::from("Cargo.toml"),
+            allow_linking_libpython: false,
+        };
+
+        // Only top-level non-bin, non-CFFI/UniFFI Windows extensions place DLLs at wheel root.
+        assert!(places_windows_dlls_at_root(&win, &pyo3, false, &top_level));
+        assert!(!places_windows_dlls_at_root(&win, &pyo3, false, &in_pkg));
+        assert!(!places_windows_dlls_at_root(&win, &pyo3, false, &wrapped));
+        assert!(!places_windows_dlls_at_root(&win, &bin, false, &top_level));
+        assert!(!places_windows_dlls_at_root(&win, &bin, true, &top_level));
+        assert!(!places_windows_dlls_at_root(&win, &cffi, false, &top_level));
+        assert!(!places_windows_dlls_at_root(
+            &win, &uniffi, false, &top_level
+        ));
+        assert!(!places_windows_dlls_at_root(
+            &linux, &pyo3, false, &top_level
+        ));
+
         assert_eq!(
-            repair_libs_target(&win_repairer, "my_pkg", true),
+            repair_libs_target(
+                &win_repairer,
+                "my_pkg",
+                places_windows_dlls_at_root(&win, &pyo3, false, &top_level)
+            ),
             (PathBuf::new(), Some("my_pkg"))
         );
         assert_eq!(
-            repair_libs_target(&win_repairer, "my_pkg", false),
+            repair_libs_target(
+                &win_repairer,
+                "my_pkg",
+                places_windows_dlls_at_root(&win, &pyo3, false, &in_pkg)
+            ),
+            (PathBuf::from("my_pkg.libs"), None)
+        );
+        assert_eq!(
+            repair_libs_target(
+                &elf_repairer,
+                "my_pkg",
+                places_windows_dlls_at_root(&linux, &pyo3, false, &top_level)
+            ),
             (PathBuf::from("my_pkg.libs"), None)
         );
     }

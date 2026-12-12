@@ -525,7 +525,8 @@ where
     if let Some(pyproject) = context.project.pyproject_toml.as_ref()
         && let Some(glob_patterns) = pyproject.include()
     {
-        let mut dest = InstallDest::new(writer, context.project.editable, python_dir);
+        let editable_out_dir = context.project.project_layout.editable_python_dir();
+        let mut dest = InstallDest::new(writer, context.project.editable, editable_out_dir);
         for inc in glob_patterns.iter().filter_map(|p| p.as_out_dir_include()) {
             let pkg_name = inc.crate_name.unwrap_or(&context.project.crate_name);
             let out_dir = out_dirs.get(pkg_name).with_context(|| {

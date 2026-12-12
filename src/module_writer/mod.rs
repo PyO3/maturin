@@ -1349,4 +1349,70 @@ include = [{ path = "notice.txt", format = "wheel" }]
         assert!(wheel.by_name("notice.txt").is_ok());
         Ok(())
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_write_python_part_preserves_symlinked_python_packages() -> Result<()> {
+        use super::{ProjectLayout, write_python_part};
+        use normpath::PathExt as _;
+
+        let outer = TempDir::new()?;
+        let shared = outer.path().join("shared/shared_pkg");
+        fs::create_dir_all(&shared)?;
+        fs::write(shared.join("__init__.py"), "VALUE = 42\n")?;
+
+        let project_root = outer.path().join("proj");
+        fs::create_dir_all(project_root.join("src"))?;
+        std::os::unix::fs::symlink(&shared, project_root.join("src/shared_pkg"))?;
+
+        let project_root = project_root.normalize()?.into_path_buf();
+        let pyproject: crate::PyProjectToml = toml::from_str(
+            r#"
+[build-system]
+requires = ["maturin"]
+build-backend = "maturin"
+[tool.maturin]
+python-source = "src"
+python-packages = ["shared_pkg"]
+module-name = "_native"
+"#,
+        )?;
+        let layout =
+            ProjectLayout::resolve_from_pyproject(&project_root, "_native", Some(&pyproject))?;
+        assert_eq!(layout.placement, crate::ExtensionPlacement::TopLevel);
+        assert_eq!(
+            layout.python_package_dirs(),
+            &[project_root.join("src/shared_pkg")]
+        );
+
+        let metadata = Metadata24::new("proj".to_string(), Version::new([0, 1, 0]));
+        let wheel_dir = outer.path().join("dist");
+        fs::create_dir_all(&wheel_dir)?;
+        let wheel_writer = WheelWriter::new(
+            "py3-none-any",
+            &wheel_dir,
+            &metadata,
+            SimpleFileOptions::default(),
+        )?;
+        let mut writer = VirtualWriter::new(wheel_writer, Override::empty());
+        write_python_part(
+            &mut writer,
+            &layout,
+            Some(&pyproject),
+            &project_root.join("target"),
+        )?;
+        let wheel_path = writer.finish(
+            &metadata,
+            &project_root,
+            &[WheelTag::new(
+                ["py3".to_string()],
+                ["none".to_string()],
+                ["any".to_string()],
+            )],
+            None,
+        )?;
+        let mut wheel = ZipArchive::new(fs::File::open(&wheel_path)?)?;
+        assert!(wheel.by_name("shared_pkg/__init__.py").is_ok());
+        Ok(())
+    }
 }

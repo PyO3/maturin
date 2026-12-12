@@ -461,6 +461,7 @@ where
             writer,
             &context.project.project_layout,
             &context.project.target_dir,
+            context.artifact.generate_stubs,
         )
         .context("Failed to add the python module to the package")?;
         write_included_files(

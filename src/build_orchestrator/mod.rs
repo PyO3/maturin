@@ -2435,4 +2435,133 @@ include = ["helper.py"]
         assert!(names.contains("helper.py"));
         assert!(!names.contains("_native/__init__.py"));
     }
+
+    #[test]
+    fn top_level_listed_stub_dir_with_generate_stubs_replaces_preexisting_stubs() {
+        use std::io::Read as _;
+
+        let h = EditableLayoutHarness::new();
+        let pkg_root = h.project_dir("top_level_listed_stubs_gen");
+        fs_err::create_dir_all(pkg_root.join("python/my_pkg")).unwrap();
+        fs_err::write(pkg_root.join("python/my_pkg/__init__.py"), "PKG = 1\n").unwrap();
+        fs_err::write(pkg_root.join("python/my_pkg/__init__.pyi"), "PKG: int\n").unwrap();
+        fs_err::create_dir_all(pkg_root.join("python/_native")).unwrap();
+        fs_err::write(
+            pkg_root.join("python/_native/__init__.pyi"),
+            "# pre-existing stub\n",
+        )
+        .unwrap();
+        fs_err::write(pkg_root.join("python/_native/stale.pyi"), "# stale stub\n").unwrap();
+        fs_err::write(pkg_root.join("python/_native/py.typed"), "").unwrap();
+
+        let pyproject_path = pkg_root.join("pyproject.toml");
+        fs_err::write(
+            &pyproject_path,
+            r#"
+[build-system]
+requires = ["maturin"]
+build-backend = "maturin"
+[project]
+name = "demo-pkg"
+version = "0.1.0"
+[tool.maturin]
+module-name = "_native"
+extension-layout = "top-level"
+python-source = "python"
+python-packages = ["my_pkg", "_native"]
+"#,
+        )
+        .unwrap();
+        let parsed = crate::PyProjectToml::new(&pyproject_path).unwrap();
+        let layout =
+            ProjectLayout::resolve_from_pyproject(&pkg_root, "_native", Some(&parsed)).unwrap();
+        assert_eq!(layout.placement, crate::ExtensionPlacement::TopLevel);
+
+        let build_wheel = |out_name: &str, generate_stubs: bool| {
+            let mut ctx =
+                synthetic_pyo3_context(&pkg_root, h.target.clone(), None, vec![h.interp.clone()]);
+            ctx.project.project_layout = layout.clone();
+            ctx.project.pyproject_toml_path = pyproject_path.clone();
+            ctx.project.pyproject_toml = Some(parsed.clone());
+            ctx.project.metadata24 =
+                Metadata24::new("demo-pkg".to_string(), Version::new([0, 1, 0]));
+            ctx.project.crate_name = "demo-pkg".to_string();
+            ctx.project.module_name = "_native".to_string();
+            ctx.project.target_dir = h.tmp.path().join("target");
+            ctx.artifact.out = h.tmp.path().join("wheels").join(out_name);
+            ctx.artifact.generate_stubs = generate_stubs;
+
+            let mut audited = [AuditedArtifact {
+                artifact: BuildArtifact {
+                    path: h.dummy_cdylib.clone(),
+                    import_lib_path: None,
+                    debuginfo_path: None,
+                    linked_paths: Vec::new(),
+                    thin_artifacts: Vec::new(),
+                    staging: CargoOutputState::NotStaged,
+                },
+                external_libs: Vec::new(),
+                arch_requirements: HashMap::new(),
+            }];
+            BuildOrchestrator::new(&ctx)
+                .write_wheel(
+                    &h.tag,
+                    &mut audited,
+                    Some(&h.interp),
+                    |td| {
+                        let generator = Pyo3BindingGenerator::new_version_specific(&h.interp, td);
+                        Ok(if generate_stubs {
+                            generator.with_stub_files(sample_stub_files())
+                        } else {
+                            generator
+                        })
+                    },
+                    &None,
+                    &HashMap::new(),
+                )
+                .unwrap()
+        };
+
+        // 1. With `--generate-stubs`: generated multi-file stubs replace pre-existing extension
+        //    stubs without failing on duplicate files, while unrelated files are preserved.
+        let gen_wheel_path = build_wheel("listed_stubs_gen", true);
+        let mut gen_wheel =
+            zip::ZipArchive::new(fs_err::File::open(&gen_wheel_path).unwrap()).unwrap();
+        let gen_names: std::collections::BTreeSet<String> = gen_wheel
+            .file_names()
+            .map(|n| n.unwrap().into_owned())
+            .collect();
+        assert!(gen_names.contains("_native.cpython-312-x86_64-linux-gnu.so"));
+        assert!(gen_names.contains("_native/__init__.pyi"));
+        assert!(gen_names.contains("_native/sub.pyi"));
+        assert!(!gen_names.contains("_native/stale.pyi"));
+        assert!(gen_names.contains("_native/py.typed"));
+        assert!(gen_names.contains("my_pkg/__init__.py"));
+        assert!(gen_names.contains("my_pkg/__init__.pyi"));
+        let mut init_stub = String::new();
+        gen_wheel
+            .by_name("_native/__init__.pyi")
+            .unwrap()
+            .read_to_string(&mut init_stub)
+            .unwrap();
+        assert_eq!(init_stub, "def f() -> int: ...\n");
+
+        // 2. Without `--generate-stubs`: pre-existing listed stubs are packaged as-is.
+        let regular_wheel_path = build_wheel("listed_stubs_regular", false);
+        let mut regular_wheel =
+            zip::ZipArchive::new(fs_err::File::open(&regular_wheel_path).unwrap()).unwrap();
+        let regular_names: std::collections::BTreeSet<String> = regular_wheel
+            .file_names()
+            .map(|n| n.unwrap().into_owned())
+            .collect();
+        assert!(regular_names.contains("_native/__init__.pyi"));
+        assert!(regular_names.contains("_native/stale.pyi"));
+        let mut existing_stub = String::new();
+        regular_wheel
+            .by_name("_native/__init__.pyi")
+            .unwrap()
+            .read_to_string(&mut existing_stub)
+            .unwrap();
+        assert_eq!(existing_stub, "# pre-existing stub\n");
+    }
 }

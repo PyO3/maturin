@@ -148,6 +148,23 @@ my-rust-and-python-project
     └── src
         └── lib.rs
 ```
+#### Import Rust as a top-level module
+
+The extension does not have to live inside a Python package. When `python-packages` lists one or more Python packages (or single-file `.py` modules) and `module-name` is a single top-level name without a matching package directory, maturin places the compiled extension at the root of the wheel alongside those packages (and picks up an optional `<module-name>.pyi` stub next to it):
+
+```toml
+[tool.maturin]
+python-source = "src"
+python-packages = ["my_project"]
+module-name = "_my_project"
+```
+
+```text
+my_project/__init__.py
+_my_project.cpython-312-x86_64-linux-gnu.so
+_my_project.pyi  # optional hand-written or generated stub
+```
+
 #### Import Rust as a submodule of your project
 
 If the Python module created by Rust has the same name as the Python package in a mixed Rust/Python project, IDEs might get confused.

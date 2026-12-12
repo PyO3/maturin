@@ -50,6 +50,10 @@ use std::time::Duration;
     "develop-bin-with-python-module",
     "test-crates/bin-with-python-module",
 ))]
+#[case::pyo3_mixed_top_level(DevelopCase::auto(
+    "develop-pyo3-mixed-top-level",
+    "test-crates/pyo3-mixed-top-level/rust",
+))]
 // Test that dependency groups are resolved from the project's pyproject.toml even when
 // `--manifest-path` points into a subdirectory, while being backward compatible
 // when the user explicitly provided the path already.

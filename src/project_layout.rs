@@ -34,23 +34,39 @@ fn has_python_src_layout(
 
 const PYPROJECT_TOML: &str = "pyproject.toml";
 
-/// Whether this project is pure rust or rust mixed with python and whether it has wheel data
+/// Python source tree configuration for a mixed Python/Rust project.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PythonLayout {
+    /// Absolute path to the directory containing the Python source packages
+    /// (`python-source`, auto-detected `src/`, or `project_root`).
+    pub python_dir: PathBuf,
+    /// Deduplicated Python package or module paths relative to `python_dir`.
+    ///
+    /// Every entry exists on disk under `python_dir`. Includes the top-level
+    /// package inferred from `module-name` (when its directory exists) plus any
+    /// entries from `[tool.maturin] python-packages`.
+    pub packages: Vec<String>,
+    /// Directory inside the wheel (and under `python_dir` for editable installs)
+    /// where the compiled extension module is placed.
+    ///
+    /// Empty (`""`) when the extension is a top-level module sitting at the
+    /// wheel root next to `packages`; e.g. `"my_pkg"` or `"my/ns"` when nested
+    /// inside a package.
+    pub extension_dir: PathBuf,
+}
+
+/// Resolved layout of a maturin project (pure Rust or mixed Python/Rust) and
+/// whether it has wheel data.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProjectLayout {
     /// Contains the absolute path to the project root directory
     pub project_root: PathBuf,
-    /// Contains the absolute path to the python source directory
-    pub python_dir: PathBuf,
-    /// Contains the canonicalized (i.e. absolute) path to the python part of the project
-    /// If none, we have a rust crate compiled into a shared library with only some glue python for cffi
-    /// If some, we have a python package that is extended by a native rust module.
-    pub python_module: Option<PathBuf>,
-    /// Python packages to include
-    pub python_packages: Vec<String>,
-    /// Contains the canonicalized (i.e. absolute) path to the rust part of the project
-    pub rust_module: PathBuf,
-    /// Rust extension name
+    /// Leaf name of the compiled Rust extension module (e.g. `"_native"` for
+    /// `module-name = "my_pkg._native"` or `"_native"`).
     pub extension_name: String,
+    /// Python source tree details for mixed Python/Rust projects; `None` for
+    /// pure Rust projects.
+    pub python: Option<PythonLayout>,
     /// The location of the wheel data, if any
     pub data: Option<PathBuf>,
 }
@@ -477,28 +493,80 @@ impl ProjectResolver {
 }
 
 impl ProjectLayout {
+    /// Returns `true` if this is a mixed Python/Rust project with Python source
+    /// packages on disk.
+    pub fn is_mixed(&self) -> bool {
+        self.python.is_some()
+    }
+
+    /// Root directory for Python sources (`python-source`, auto-detected `src/`,
+    /// or `project_root` for flat / pure-Rust projects).
+    pub fn python_dir(&self) -> &Path {
+        self.python
+            .as_ref()
+            .map_or(&self.project_root, |py| &py.python_dir)
+    }
+
+    /// Canonical list of Python package/module paths on disk to copy into
+    /// wheels and sdists (empty for pure Rust projects).
+    ///
+    /// Nested entries (e.g. `["pkg", "pkg/sub"]`) are deduplicated so files in
+    /// subdirectories are never visited twice.
+    pub fn python_package_dirs(&self) -> Vec<PathBuf> {
+        let Some(py) = &self.python else {
+            return Vec::new();
+        };
+        let mut dirs: Vec<PathBuf> = Vec::with_capacity(py.packages.len());
+        for package in &py.packages {
+            let path = py.python_dir.join(package);
+            if !dirs.contains(&path) {
+                dirs.push(path);
+            }
+        }
+        let all = dirs.clone();
+        dirs.retain(|pkg| {
+            !all.iter()
+                .any(|other| other != pkg && pkg.starts_with(other))
+        });
+        dirs
+    }
+
+    /// Hand-written `<extension_name>.pyi` stub sitting alongside a top-level
+    /// extension module in a mixed project (when not already covered by
+    /// `python-packages`).
+    pub fn top_level_stub(&self) -> Option<PathBuf> {
+        let py = self.python.as_ref()?;
+        if !py.extension_dir.as_os_str().is_empty() {
+            return None;
+        }
+        let stub = py.python_dir.join(format!("{}.pyi", self.extension_name));
+        if !stub.is_file() {
+            return None;
+        }
+        let pkg_dirs = self.python_package_dirs();
+        if pkg_dirs.iter().any(|p| p == &stub) {
+            return None;
+        }
+        Some(stub)
+    }
+
     /// Directory the wheel's contents are resolved against, for a mixed python/rust project.
     ///
     /// `None` for a pure Rust project, where there is no python source tree to be relative to.
-    pub fn base_path(&self) -> Option<PathBuf> {
-        self.python_module
-            .as_ref()
-            .map(|python_module| python_module.parent().unwrap().to_path_buf())
+    pub fn base_path(&self) -> Option<&Path> {
+        self.python.as_ref().map(|py| py.python_dir.as_path())
     }
 
     /// Directory holding the extension module, relative to the root of the wheel.
     ///
-    /// For `module-name = "a.b.c"` in a mixed project this is `a/b`, so that anything placed
-    /// alongside the extension — the `.so`, its type stubs — lands in the same package the
-    /// extension is imported from. For a pure Rust project it is the extension name, which is the
-    /// package maturin generates around it.
+    /// - For `module-name = "a.b.c"` in a mixed project, this is `a/b`.
+    /// - For a top-level extension next to `python-packages` (`module-name = "_native"`
+    ///   without a `_native/` directory), this is `""` (the wheel root).
+    /// - For a pure Rust project, this is `extension_name`, which is the wrapper
+    ///   package maturin generates around it.
     pub fn module_dir(&self) -> PathBuf {
-        match self.base_path() {
-            Some(base_path) => self
-                .rust_module
-                .strip_prefix(base_path)
-                .unwrap()
-                .to_path_buf(),
+        match &self.python {
+            Some(py) => py.extension_dir.clone(),
             None => PathBuf::from(&self.extension_name),
         }
     }
@@ -509,11 +577,10 @@ impl ProjectLayout {
     /// in `<module_dir>/<extension_name>/`; pure Rust projects and PyO3 extensions
     /// place the artifact directly in `module_dir()`.
     pub fn artifact_dir(&self, nest_in_mixed: bool) -> PathBuf {
-        let module_dir = self.module_dir();
-        if nest_in_mixed && self.python_module.is_some() {
-            module_dir.join(&self.extension_name)
-        } else {
-            module_dir
+        match &self.python {
+            Some(py) if nest_in_mixed => py.extension_dir.join(&self.extension_name),
+            Some(py) => py.extension_dir.clone(),
+            None => PathBuf::from(&self.extension_name),
         }
     }
 
@@ -568,51 +635,53 @@ impl ProjectLayout {
         )
     }
 
-    /// Checks whether a python module exists besides Cargo.toml with the right name
+    /// Resolve whether the project is pure Rust or mixed Python/Rust, which
+    /// Python packages live under `python_root`, and where the compiled
+    /// extension lands in the wheel.
     fn determine(
         project_root: &Path,
         module_name: &str,
         python_root: PathBuf,
-        python_packages: Vec<String>,
+        configured_packages: Vec<String>,
         data: Option<PathBuf>,
         custom_python_source: bool,
     ) -> Result<ProjectLayout> {
-        // A dot in the module name means the extension module goes into the module folder specified by the path
         let parts: Vec<&str> = module_name.split('.').collect();
-        let (python_module, rust_module, extension_name) = if parts.len() > 1 {
-            let mut rust_module = python_root.clone();
-            rust_module.extend(&parts[0..parts.len() - 1]);
-            (
-                python_root.join(parts[0]),
-                rust_module,
-                parts[parts.len() - 1].to_string(),
-            )
-        } else {
-            (
-                python_root.join(module_name),
-                python_root.join(module_name),
-                module_name.to_string(),
-            )
-        };
-        // If no __init__.py exists, we can't treat it as python source module,
-        // it could be a Rust crate with the same name as the module.
-        let python_module = if !python_module.join("__init__.py").is_file()
-            && python_module.join("Cargo.toml").is_file()
+        let module_root = parts[0];
+        let extension_name = parts[parts.len() - 1].to_string();
+
+        // Check whether `<python_root>/<module_root>` is a Python package
+        // directory. Skip Rust crate directories that happen to share the name
+        // (contain `Cargo.toml` and no `__init__.py`).
+        let module_pkg_path = python_root.join(module_root);
+        let has_module_pkg = if !module_pkg_path.is_dir() {
+            false
+        } else if !module_pkg_path.join("__init__.py").is_file()
+            && module_pkg_path.join("Cargo.toml").is_file()
         {
-            debug!("No __init__.py file found in {}", python_module.display());
-            None
+            debug!("No __init__.py file found in {}", module_pkg_path.display());
+            false
         } else {
-            Some(python_module)
+            true
         };
-        debug!(
-            project_root = %project_root.display(),
-            python_dir = %python_root.display(),
-            rust_module = %rust_module.display(),
-            python_module = ?python_module,
-            extension_name = %extension_name,
-            module_name = %module_name,
-            "Project layout resolved"
-        );
+
+        // Build the unified list of Python packages under `python_root`.
+        let mut packages = Vec::new();
+        if has_module_pkg {
+            packages.push(module_root.to_string());
+        }
+        for package in configured_packages {
+            let package_path = python_root.join(&package);
+            if !package_path.exists() {
+                bail!(
+                    "python-packages entry `{package}` does not exist at `{}`",
+                    package_path.display()
+                );
+            }
+            if !packages.contains(&package) {
+                packages.push(package);
+            }
+        }
 
         let data = if let Some(data) = data {
             if !data.is_dir() {
@@ -625,51 +694,71 @@ impl ProjectLayout {
             None
         };
 
-        if let Some(python_module) = python_module {
-            if python_module.is_dir() {
-                crate::ui::status!("🍹 Building a mixed python/rust project");
-
-                Ok(ProjectLayout {
-                    project_root: project_root.to_path_buf(),
-                    python_dir: python_root,
-                    python_packages,
-                    python_module: Some(python_module),
-                    rust_module,
-                    extension_name,
-                    data,
-                })
-            } else {
-                if custom_python_source {
+        let python = if !packages.is_empty() {
+            let extension_dir = if parts.len() > 1 {
+                if !has_module_pkg {
                     bail!(
-                        "python-source is set to `{}`, but the python module at `{}` \
-                        does not exist. Either create the Python module or remove the \
-                        `python-source` setting from pyproject.toml.",
-                        python_root.display(),
-                        python_module.display()
+                        "module-name `{module_name}` refers to package `{module_root}`, \
+                        which does not exist at `{}`.",
+                        module_pkg_path.display()
                     );
                 }
+                parts[..parts.len() - 1].iter().collect()
+            } else if has_module_pkg {
+                PathBuf::from(module_name)
+            } else {
+                // Top-level extension module sitting at the wheel root next to
+                // `python-packages`. Reject clashes with a top-level `.py` file
+                // of the same name.
+                for package in &packages {
+                    let pkg_path = python_root.join(package);
+                    if pkg_path.is_file()
+                        && pkg_path.extension().and_then(|e| e.to_str()) == Some("py")
+                        && pkg_path.file_stem().and_then(|s| s.to_str())
+                            == Some(extension_name.as_str())
+                    {
+                        bail!(
+                            "module-name `{extension_name}` conflicts with Python module `{package}` in `python-packages`"
+                        );
+                    }
+                }
+                PathBuf::new()
+            };
 
-                Ok(ProjectLayout {
-                    project_root: project_root.to_path_buf(),
-                    python_dir: python_root,
-                    python_packages,
-                    python_module: None,
-                    rust_module: project_root.to_path_buf(),
-                    extension_name,
-                    data,
-                })
-            }
-        } else {
-            Ok(ProjectLayout {
-                project_root: project_root.to_path_buf(),
+            crate::ui::status!("🍹 Building a mixed python/rust project");
+            Some(PythonLayout {
                 python_dir: python_root,
-                python_packages,
-                python_module: None,
-                rust_module: project_root.to_path_buf(),
-                extension_name,
-                data,
+                packages,
+                extension_dir,
             })
-        }
+        } else {
+            if custom_python_source {
+                bail!(
+                    "python-source is set to `{}`, but the python module at `{}` \
+                    does not exist. Either create the Python module, specify \
+                    `python-packages`, or remove the `python-source` setting \
+                    from pyproject.toml.",
+                    python_root.display(),
+                    module_pkg_path.display()
+                );
+            }
+            None
+        };
+
+        debug!(
+            project_root = %project_root.display(),
+            extension_name = %extension_name,
+            module_name = %module_name,
+            python = ?python,
+            "Project layout resolved"
+        );
+
+        Ok(ProjectLayout {
+            project_root: project_root.to_path_buf(),
+            extension_name,
+            python,
+            data,
+        })
     }
 }
 
@@ -814,7 +903,7 @@ mod tests {
 
         let without_custom =
             ProjectLayout::resolve_from_pyproject(root, "my_module", None).unwrap();
-        assert!(without_custom.python_module.is_none());
+        assert!(!without_custom.is_mixed());
     }
 
     #[test]
@@ -825,8 +914,8 @@ mod tests {
         fs::write(d1.path().join("src/my_pkg/mod.rs"), "").unwrap();
         assert!(!has_python_src_layout(d1.path(), "my-pkg", &[]));
         let l1 = ProjectLayout::resolve_from_pyproject(d1.path(), "my_pkg", None).unwrap();
-        assert_eq!(l1.python_dir, d1.path());
-        assert!(l1.python_module.is_none());
+        assert_eq!(l1.python_dir(), d1.path());
+        assert!(!l1.is_mixed());
 
         // 2. rust/Cargo.toml + src/my_pkg/mod.rs (no __init__.py) -> false
         fs::create_dir_all(d1.path().join("rust")).unwrap();
@@ -1000,6 +1089,127 @@ mod tests {
             root_node.features.iter().any(|f| f.as_str() == "extra"),
             "expected [tool.maturin] features = [\"extra\"] in cargo metadata resolve: {:?}",
             root_node.features
+        );
+    }
+
+    #[test]
+    fn top_level_extension_next_to_python_packages() {
+        // 1. Custom python-source + python-packages + top-level extension + hand-written .pyi stub
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src/my_pkg")).unwrap();
+        fs::write(root.join("src/my_pkg/__init__.py"), "").unwrap();
+        fs::write(root.join("src/_native.pyi"), "def get_21() -> int: ...\n").unwrap();
+
+        let pyproject: PyProjectToml = toml::from_str(
+            r#"
+[build-system]
+requires = ["maturin"]
+build-backend = "maturin"
+[tool.maturin]
+python-source = "src"
+python-packages = ["my_pkg"]
+module-name = "_native"
+"#,
+        )
+        .unwrap();
+        let layout =
+            ProjectLayout::resolve_from_pyproject(root, "_native", Some(&pyproject)).unwrap();
+        assert!(layout.is_mixed());
+        assert_eq!(layout.extension_name, "_native");
+        assert_eq!(layout.module_dir(), Path::new(""));
+        assert_eq!(layout.artifact_dir(false), Path::new(""));
+        assert_eq!(layout.artifact_dir(true), Path::new("_native"));
+        assert_eq!(
+            layout.python_package_dirs(),
+            vec![
+                root.join("src")
+                    .normalize()
+                    .unwrap()
+                    .into_path_buf()
+                    .join("my_pkg")
+            ]
+        );
+        assert_eq!(
+            layout.top_level_stub(),
+            Some(
+                root.join("src")
+                    .normalize()
+                    .unwrap()
+                    .into_path_buf()
+                    .join("_native.pyi")
+            )
+        );
+
+        // 2. Flat layout (no python-source) + python-packages + top-level extension
+        let flat = tempfile::tempdir().unwrap();
+        fs::create_dir_all(flat.path().join("pkg_a")).unwrap();
+        fs::write(flat.path().join("pkg_a/__init__.py"), "").unwrap();
+        fs::write(flat.path().join("helper.py"), "X = 1\n").unwrap();
+        let flat_pyproject: PyProjectToml = toml::from_str(
+            r#"
+[build-system]
+requires = ["maturin"]
+build-backend = "maturin"
+[tool.maturin]
+python-packages = ["pkg_a", "helper.py"]
+module-name = "_ext"
+"#,
+        )
+        .unwrap();
+        let flat_layout =
+            ProjectLayout::resolve_from_pyproject(flat.path(), "_ext", Some(&flat_pyproject))
+                .unwrap();
+        assert!(flat_layout.is_mixed());
+        assert_eq!(flat_layout.module_dir(), Path::new(""));
+        assert_eq!(
+            flat_layout.python_package_dirs(),
+            vec![flat.path().join("pkg_a"), flat.path().join("helper.py")]
+        );
+        assert_eq!(flat_layout.top_level_stub(), None);
+
+        // 3. Single-file .py clash with top-level module-name is rejected
+        let clash_err =
+            ProjectLayout::resolve_from_pyproject(flat.path(), "helper", Some(&flat_pyproject))
+                .unwrap_err();
+        assert!(
+            clash_err
+                .to_string()
+                .contains("conflicts with Python module"),
+            "unexpected error: {clash_err}"
+        );
+
+        // 4. Typo in python-packages is rejected
+        let typo_pkg: PyProjectToml = toml::from_str(
+            r#"
+[build-system]
+requires = ["maturin"]
+build-backend = "maturin"
+[tool.maturin]
+python-source = "src"
+python-packages = ["does_not_exist"]
+module-name = "_native"
+"#,
+        )
+        .unwrap();
+        let typo_err =
+            ProjectLayout::resolve_from_pyproject(root, "_native", Some(&typo_pkg)).unwrap_err();
+        assert!(
+            typo_err
+                .to_string()
+                .contains("python-packages entry `does_not_exist` does not exist"),
+            "unexpected error: {typo_err}"
+        );
+
+        // 5. Dotted module-name referring to a missing package is rejected
+        let dotted_err =
+            ProjectLayout::resolve_from_pyproject(root, "missing_pkg._native", Some(&pyproject))
+                .unwrap_err();
+        assert!(
+            dotted_err
+                .to_string()
+                .contains("refers to package `missing_pkg`, which does not exist"),
+            "unexpected error: {dotted_err}"
         );
     }
 }

@@ -420,7 +420,7 @@ impl<'a> SdistContext<'a> {
         let sdist_root = compute_sdist_root(
             workspace_root,
             pyproject_toml_path,
-            &project.project_layout.python_dir,
+            project.project_layout.python_dir(),
             &known_path_deps,
         )?;
         debug!("Found sdist root: {}", sdist_root.display());
@@ -779,19 +779,21 @@ fn add_main_crate(writer: &mut VirtualWriter<SDistWriter>, ctx: &SdistContext<'_
     // See https://github.com/PyO3/maturin/issues/2383
     let skip_prefixes: Vec<PathBuf> =
         if !ctx.relative_main_crate_manifest_dir.as_os_str().is_empty() {
-            let mut prefixes = Vec::new();
-            if let Some(python_module) = ctx.project.project_layout.python_module.as_ref()
-                && let Ok(rel) = python_module.strip_prefix(&ctx.abs_manifest_dir)
+            let mut prefixes: Vec<PathBuf> = ctx
+                .project
+                .project_layout
+                .python_package_dirs()
+                .into_iter()
+                .filter_map(|path| {
+                    path.strip_prefix(&ctx.abs_manifest_dir)
+                        .ok()
+                        .map(Path::to_path_buf)
+                })
+                .collect();
+            if let Some(stub) = ctx.project.project_layout.top_level_stub()
+                && let Ok(rel) = stub.strip_prefix(&ctx.abs_manifest_dir)
             {
                 prefixes.push(rel.to_path_buf());
-            }
-            for package in &ctx.project.project_layout.python_packages {
-                let package_path = ctx.project.project_layout.python_dir.join(package);
-                if let Ok(rel) = package_path.strip_prefix(&ctx.abs_manifest_dir)
-                    && !prefixes.contains(&rel.to_path_buf())
-                {
-                    prefixes.push(rel.to_path_buf());
-                }
             }
             prefixes
         } else {
@@ -1209,7 +1211,7 @@ pub fn source_distribution(
         pyproject,
         pyproject_dir,
         &root_dir,
-        &project.project_layout.python_dir,
+        project.project_layout.python_dir(),
     )?;
     add_license_files(&mut writer, metadata24, pyproject_dir, &root_dir)?;
 

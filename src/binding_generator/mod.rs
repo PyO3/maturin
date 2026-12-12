@@ -455,7 +455,7 @@ where
     let module = context.project.project_layout.module_dir();
 
     {
-        let mut dest = InstallDest::new(writer, context.project.editable, base_path.as_deref());
+        let mut dest = InstallDest::new(writer, context.project.editable, base_path);
         for artifact in artifacts {
             let artifact = artifact.borrow();
             let GeneratorOutput {
@@ -481,12 +481,12 @@ where
     }
 
     // 4. Install type stubs
-    if context.project.project_layout.python_module.is_none() {
-        let ext_name = &context.project.project_layout.extension_name;
+    let ext_name = &context.project.project_layout.extension_name;
+    if !context.project.project_layout.is_mixed() {
         let type_stub = context
             .project
             .project_layout
-            .rust_module
+            .project_root
             .join(format!("{ext_name}.pyi"));
         if type_stub.exists() {
             if context.artifact.generate_stubs {
@@ -499,13 +499,24 @@ where
                 writer.add_empty_file(module.join("py.typed"))?;
             }
         }
+    } else if !context.project.editable
+        && let Some(type_stub) = context.project.project_layout.top_level_stub()
+    {
+        if context.artifact.generate_stubs {
+            crate::ui::warning!(
+                "⚠️  Warning: Ignoring the type stub file at {ext_name}.pyi, stubs are automatically generated instead"
+            );
+        } else {
+            crate::ui::status!("📖 Found type stub file at {ext_name}.pyi");
+            writer.add_file(PathBuf::from(format!("{ext_name}.pyi")), type_stub, false)?;
+        }
     }
 
     // 5. Include files from OUT_DIR
     if let Some(pyproject) = context.project.pyproject_toml.as_ref()
         && let Some(glob_patterns) = pyproject.include()
     {
-        let mut dest = InstallDest::new(writer, context.project.editable, base_path.as_deref());
+        let mut dest = InstallDest::new(writer, context.project.editable, base_path);
         for inc in glob_patterns.iter().filter_map(|p| p.as_out_dir_include()) {
             let pkg_name = inc.crate_name.unwrap_or(&context.project.crate_name);
             let out_dir = out_dirs.get(pkg_name).with_context(|| {

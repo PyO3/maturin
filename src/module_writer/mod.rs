@@ -194,26 +194,8 @@ pub fn write_python_part(
     pyproject_toml: Option<&PyProjectToml>,
     target_dir: &Path,
 ) -> Result<()> {
-    let python_dir = &project_layout.python_dir;
-    let mut python_packages = Vec::new();
-    if let Some(python_module) = project_layout.python_module.as_ref() {
-        python_packages.push(python_module.to_path_buf());
-    }
-    for package in &project_layout.python_packages {
-        let package_path = python_dir.join(package);
-        if python_packages.contains(&package_path) {
-            continue;
-        }
-        python_packages.push(package_path);
-    }
-    // Deduplicate nested packages (e.g. `["pkg", "pkg/sub"]`) so files in
-    // subdirectories are never visited twice.
-    let all_packages = python_packages.clone();
-    python_packages.retain(|pkg| {
-        !all_packages
-            .iter()
-            .any(|other| other != pkg && pkg.starts_with(other))
-    });
+    let python_dir = project_layout.python_dir();
+    let python_packages = project_layout.python_package_dirs();
 
     // Walk each Python package directory directly rather than walking all of `project_root`.
     // This supports `python-source` directories located outside `project_root` (e.g. `../python`)
@@ -615,14 +597,14 @@ pub fn write_pth(
     project_layout: &ProjectLayout,
     metadata24: &Metadata24,
 ) -> Result<()> {
-    if project_layout.python_module.is_some() || !project_layout.python_packages.is_empty() {
-        let absolute_path = project_layout
+    if let Some(py) = &project_layout.python {
+        let absolute_path = py
             .python_dir
             .normalize()
             .with_context(|| {
                 format!(
                     "python dir path `{}` does not exist or is invalid",
-                    project_layout.python_dir.display()
+                    py.python_dir.display()
                 )
             })?
             .into_path_buf();
@@ -940,13 +922,14 @@ Tag: cp315-abi3t-manylinux_2_17_x86_64
         )?;
 
         let layout = ProjectLayout {
-            python_module: Some(pkg_dir),
-            python_packages: Vec::new(),
-            rust_module: std::path::PathBuf::from("my_pkg"),
-            extension_name: "my_pkg".to_string(),
-            data: None,
             project_root: project_root.clone(),
-            python_dir: project_root.clone(),
+            extension_name: "my_pkg".to_string(),
+            python: Some(crate::PythonLayout {
+                python_dir: project_root.clone(),
+                packages: vec!["my_pkg".to_string()],
+                extension_dir: std::path::PathBuf::from("my_pkg"),
+            }),
+            data: None,
         };
         let metadata = Metadata24::new("my-pkg".to_string(), Version::new([0, 1, 0]));
         let wheel_dir = outer.path().join("dist");
@@ -1038,11 +1021,12 @@ Tag: cp315-abi3t-manylinux_2_17_x86_64
 
         let layout = ProjectLayout {
             project_root: project_root.clone(),
-            python_dir: project_root.clone(),
-            python_module: Some(pkg_dir),
-            python_packages: Vec::new(),
-            rust_module: project_root.join("bin_with_python_module"),
             extension_name: "bin_with_python_module".to_string(),
+            python: Some(crate::PythonLayout {
+                python_dir: project_root.clone(),
+                packages: vec!["bin_with_python_module".to_string()],
+                extension_dir: std::path::PathBuf::from("bin_with_python_module"),
+            }),
             data: None,
         };
         let metadata = Metadata24::new(
@@ -1160,11 +1144,12 @@ include = [
 
         let layout = ProjectLayout {
             project_root: project_root.clone(),
-            python_dir: project_root.clone(),
-            python_module: Some(pkg_dir),
-            python_packages: Vec::new(),
-            rust_module: project_root.join("my_ext"),
             extension_name: "my_ext".to_string(),
+            python: Some(crate::PythonLayout {
+                python_dir: project_root.clone(),
+                packages: vec!["my_ext".to_string()],
+                extension_dir: std::path::PathBuf::from("my_ext"),
+            }),
             data: None,
         };
         let metadata = Metadata24::new("my-ext".to_string(), Version::new([0, 1, 0]));
@@ -1247,11 +1232,12 @@ include = [
         )?;
         let layout = ProjectLayout {
             project_root: project_root.clone(),
-            python_dir: project_root.clone(),
-            python_module: Some(pkg_dir),
-            python_packages: Vec::new(),
-            rust_module: project_root.join("my_pkg"),
             extension_name: "my_pkg".to_string(),
+            python: Some(crate::PythonLayout {
+                python_dir: project_root.clone(),
+                packages: vec!["my_pkg".to_string()],
+                extension_dir: std::path::PathBuf::from("my_pkg"),
+            }),
             data: Some(project_root.join("my-pkg.data")),
         };
         let metadata = Metadata24::new("my-pkg".to_string(), Version::new([1, 0, 0]));

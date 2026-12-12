@@ -109,7 +109,7 @@ pub fn layout_stub_files(
     let module_dir = project_layout.module_dir();
     let ext_name = &project_layout.extension_name;
     let mut laid_out = HashMap::with_capacity(stubs.len());
-    if project_layout.python_module.is_some() {
+    if project_layout.is_mixed() {
         if stubs.len() == 1
             && let Some(init_stub_content) = stubs.remove(Path::new("__init__.pyi"))
         {
@@ -175,7 +175,7 @@ impl<'a> BindingGenerator for Pyo3BindingGenerator<'a> {
         };
 
         let mut additional_files = HashMap::new();
-        if context.project.project_layout.python_module.is_none() {
+        if !context.project.project_layout.is_mixed() {
             add_file(
                 module.join("__init__.py"),
                 format!(
@@ -194,7 +194,7 @@ if hasattr({ext_name}, "__all__"):
             {
                 add_file(path, stub_content, &mut additional_files);
             }
-            if context.project.project_layout.python_module.is_none() {
+            if !context.project.project_layout.is_mixed() {
                 add_file(
                     module.join("py.typed"),
                     String::new(),

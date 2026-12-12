@@ -66,6 +66,7 @@ pub(super) fn has_python_src_layout(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PythonLayout {
     python_dir: PathBuf,
+    configured_packages: Vec<PathBuf>,
     package_dirs: Vec<PathBuf>,
     top_level_stubs: Vec<PathBuf>,
 }
@@ -76,6 +77,7 @@ impl PythonLayout {
     pub(crate) fn for_test(python_dir: PathBuf, package_dirs: Vec<PathBuf>) -> Self {
         Self {
             python_dir,
+            configured_packages: package_dirs.clone(),
             package_dirs: deduplicate_package_dirs(package_dirs),
             top_level_stubs: Vec::new(),
         }
@@ -85,6 +87,13 @@ impl PythonLayout {
     /// auto-detected `src/`, or `project_root`).
     pub fn python_dir(&self) -> &Path {
         &self.python_dir
+    }
+
+    /// Normalized paths explicitly listed in `[tool.maturin] python-packages`
+    /// (retained prior to deduplication so cleanup can preserve every path
+    /// required by `pyproject.toml`).
+    pub(crate) fn configured_packages(&self) -> &[PathBuf] {
+        &self.configured_packages
     }
 
     /// Normalized, deduplicated Python package/module paths on disk to copy
@@ -247,9 +256,15 @@ impl ProjectLayout {
         StubLayout::from_placement(&self.placement, &self.extension_name)
     }
 
-    /// Write introspected stub files to `output` according to this layout.
+    /// Write introspected stubs with a generated header to `output`. Requested
+    /// paths are replaced even without a header. Cleanup removes only obsolete
+    /// stubs with the header and preserves symlinks and `python-packages` paths.
     pub fn write_stubs(&self, output: &Path, stubs: HashMap<PathBuf, String>) -> Result<()> {
-        self.stub_layout().write_to_dir(output, stubs)
+        let protected = self
+            .python
+            .as_ref()
+            .map_or(&[][..], PythonLayout::configured_packages);
+        self.stub_layout().write_to_dir(output, protected, stubs)
     }
 
     pub(crate) fn resolve_from_pyproject(
@@ -405,6 +420,7 @@ fn resolve_python_layout(
     placement: &ExtensionPlacement,
     custom_python_source: bool,
 ) -> Result<Option<PythonLayout>> {
+    let configured_packages = raw_package_dirs.clone();
     let module_pkg_path = python_root.join(module.root);
     if matches!(placement, ExtensionPlacement::InPackage(_)) {
         raw_package_dirs.insert(0, normalize_lexical(&module_pkg_path));
@@ -447,6 +463,7 @@ fn resolve_python_layout(
     if custom_python_source || !package_dirs.is_empty() || !top_level_stubs.is_empty() {
         Ok(Some(PythonLayout {
             python_dir: python_root,
+            configured_packages,
             package_dirs,
             top_level_stubs,
         }))

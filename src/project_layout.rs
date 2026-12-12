@@ -9,6 +9,30 @@ use std::io;
 use std::path::{Path, PathBuf};
 use tracing::{debug, instrument, warn};
 
+/// Returns `true` if `dir` contains only type stub files (`.pyi`, `py.typed`)
+/// and subdirectories thereof (with at least one `.pyi` file and no other files).
+///
+/// Multi-file type stubs generated for a top-level extension (e.g.
+/// `src/_native/__init__.pyi`) live in a directory sharing the extension's name
+/// and must not be mistaken for a runtime Python package on subsequent builds.
+fn is_stub_only_dir(dir: &Path) -> bool {
+    let mut has_pyi = false;
+    for entry in walkdir::WalkDir::new(dir).into_iter().flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("pyi") {
+            has_pyi = true;
+        } else if path.file_name().and_then(|n| n.to_str()) == Some("py.typed") {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    has_pyi
+}
+
 /// Returns `true` when `project_root` uses the Python-first `src/` + `rust/Cargo.toml` layout.
 fn has_python_src_layout(
     project_root: &Path,
@@ -557,6 +581,22 @@ impl ProjectLayout {
         self.python.as_ref().map(|py| py.python_dir.as_path())
     }
 
+    /// Directory where compiled extension artifacts and generated binding files
+    /// are written during editable installs.
+    ///
+    /// Returns `Some(python_dir)` when the extension lives inside a Python
+    /// package (so Python imports it from the editable package directory), and
+    /// `None` for pure Rust projects or top-level extensions (`extension_dir == ""`).
+    /// Installing top-level extensions (and their generated stubs / CFFI / UniFFI
+    /// wrapper packages) into the editable wheel archive avoids polluting
+    /// `python_dir` with generated files that would alter subsequent builds.
+    pub fn editable_extension_base_path(&self) -> Option<&Path> {
+        self.python
+            .as_ref()
+            .filter(|py| !py.extension_dir.as_os_str().is_empty())
+            .map(|py| py.python_dir.as_path())
+    }
+
     /// Directory holding the extension module, relative to the root of the wheel.
     ///
     /// - For `module-name = "a.b.c"` in a mixed project, this is `a/b`.
@@ -652,7 +692,9 @@ impl ProjectLayout {
 
         // Check whether `<python_root>/<module_root>` is a Python package
         // directory. Skip Rust crate directories that happen to share the name
-        // (contain `Cargo.toml` and no `__init__.py`).
+        // (contain `Cargo.toml` and no `__init__.py`), and for top-level module
+        // names skip stub-only directories (e.g. multi-file `.pyi` stubs written
+        // by `maturin generate-stubs`).
         let module_pkg_path = python_root.join(module_root);
         let has_module_pkg = if !module_pkg_path.is_dir() {
             false
@@ -660,6 +702,12 @@ impl ProjectLayout {
             && module_pkg_path.join("Cargo.toml").is_file()
         {
             debug!("No __init__.py file found in {}", module_pkg_path.display());
+            false
+        } else if parts.len() == 1 && is_stub_only_dir(&module_pkg_path) {
+            debug!(
+                "Ignoring stub-only directory {} as Python package",
+                module_pkg_path.display()
+            );
             false
         } else {
             true
@@ -709,13 +757,15 @@ impl ProjectLayout {
             } else {
                 // Top-level extension module sitting at the wheel root next to
                 // `python-packages`. Reject clashes with a top-level `.py` file
-                // of the same name.
+                // of the same name (nested paths like `my_pkg/_native.py` have a
+                // distinct import path and are allowed).
+                let top_level_py = format!("{extension_name}.py");
+                let top_level_py_path = Path::new(&top_level_py);
                 for package in &packages {
-                    let pkg_path = python_root.join(package);
-                    if pkg_path.is_file()
-                        && pkg_path.extension().and_then(|e| e.to_str()) == Some("py")
-                        && pkg_path.file_stem().and_then(|s| s.to_str())
-                            == Some(extension_name.as_str())
+                    if Path::new(package)
+                        .components()
+                        .eq(top_level_py_path.components())
+                        && python_root.join(package).is_file()
                     {
                         bail!(
                             "module-name `{extension_name}` conflicts with Python module `{package}` in `python-packages`"
@@ -1168,7 +1218,8 @@ module-name = "_ext"
         );
         assert_eq!(flat_layout.top_level_stub(), None);
 
-        // 3. Single-file .py clash with top-level module-name is rejected
+        // 3. Single-file .py clash with top-level module-name is rejected,
+        //    but nested `<pkg>/_ext.py` is a distinct import path and allowed.
         let clash_err =
             ProjectLayout::resolve_from_pyproject(flat.path(), "helper", Some(&flat_pyproject))
                 .unwrap_err();
@@ -1179,7 +1230,41 @@ module-name = "_ext"
             "unexpected error: {clash_err}"
         );
 
-        // 4. Typo in python-packages is rejected
+        fs::write(flat.path().join("pkg_a/_ext.py"), "Y = 2\n").unwrap();
+        let nested_py_pyproject: PyProjectToml = toml::from_str(
+            r#"
+[build-system]
+requires = ["maturin"]
+build-backend = "maturin"
+[tool.maturin]
+python-packages = ["pkg_a", "pkg_a/_ext.py"]
+module-name = "_ext"
+"#,
+        )
+        .unwrap();
+        let nested_py_layout =
+            ProjectLayout::resolve_from_pyproject(flat.path(), "_ext", Some(&nested_py_pyproject))
+                .unwrap();
+        assert!(nested_py_layout.is_mixed());
+        assert_eq!(nested_py_layout.module_dir(), Path::new(""));
+        assert_eq!(nested_py_layout.editable_extension_base_path(), None);
+
+        // 4. Layout stays stable after multi-file stubs are generated in `python_dir`
+        let before_stubs =
+            ProjectLayout::resolve_from_pyproject(root, "_native", Some(&pyproject)).unwrap();
+        assert_eq!(before_stubs.editable_extension_base_path(), None);
+        fs::create_dir_all(root.join("src/_native")).unwrap();
+        fs::write(
+            root.join("src/_native/__init__.pyi"),
+            "def f() -> int: ...\n",
+        )
+        .unwrap();
+        fs::write(root.join("src/_native/sub.pyi"), "def g() -> int: ...\n").unwrap();
+        let after_stubs =
+            ProjectLayout::resolve_from_pyproject(root, "_native", Some(&pyproject)).unwrap();
+        assert_eq!(after_stubs, before_stubs);
+
+        // 5. Typo in python-packages is rejected
         let typo_pkg: PyProjectToml = toml::from_str(
             r#"
 [build-system]

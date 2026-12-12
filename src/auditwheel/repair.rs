@@ -419,10 +419,14 @@ pub fn log_grafted_libs(libs_copied: &HashSet<PathBuf>, libs_dir: &Path) {
     let mut grafted_paths: Vec<&PathBuf> = libs_copied.iter().collect();
     grafted_paths.sort();
 
-    eprintln!(
-        "🖨  Copied external shared libraries to package {} directory:",
-        libs_dir.display()
-    );
+    if libs_dir.as_os_str().is_empty() {
+        eprintln!("🖨  Copied external shared libraries to wheel root:");
+    } else {
+        eprintln!(
+            "🖨  Copied external shared libraries to package {} directory:",
+            libs_dir.display()
+        );
+    }
     for lib_path in &grafted_paths {
         eprintln!("    {}", lib_path.display());
     }

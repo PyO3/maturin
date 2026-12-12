@@ -452,10 +452,14 @@ where
     }
 
     let base_path = context.project.project_layout.base_path();
+    let editable_ext_base = context
+        .project
+        .project_layout
+        .editable_extension_base_path();
     let module = context.project.project_layout.module_dir();
 
     {
-        let mut dest = InstallDest::new(writer, context.project.editable, base_path);
+        let mut dest = InstallDest::new(writer, context.project.editable, editable_ext_base);
         for artifact in artifacts {
             let artifact = artifact.borrow();
             let GeneratorOutput {

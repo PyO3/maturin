@@ -181,12 +181,33 @@ impl BuildOrchestrator<'_> {
             .make_repairer(&platform.platform_tag, active_interpreter)
             .context("No wheel repairer available for this platform")?;
 
-        // Put external libs to ${distribution_name}.libs directory
-        // See https://github.com/pypa/auditwheel/issues/89
-        // Use the distribution name (matching auditwheel's behavior) to avoid
-        // conflicts with other packages in the same namespace.
+        // For bin bindings with external deps (shim mode), the real binary
+        // lives in {dist_name}.scripts/ in platlib rather than .data/scripts/.
+        // This gives us a predictable relative path to the bundled libs directory.
+        let artifact_dir = if use_shim {
+            project.metadata24.get_scripts_platlib_dir()
+        } else {
+            project.project_layout.artifact_dir(matches!(
+                project.bridge(),
+                BridgeModel::Cffi | BridgeModel::UniFfi
+            ))
+        };
+
+        // Put external libs in `${distribution_name}.libs` (or `.dylibs` on macOS).
+        // See https://github.com/pypa/auditwheel/issues/89.
+        // Exception: on Windows, a root-level extension (`depth == 0`, e.g.
+        // `_native.cp312-win_amd64.pyd` next to `python-packages`) has no
+        // `__init__.py` to patch with `os.add_dll_directory()`. Place the
+        // hash-renamed DLLs alongside the `.pyd` at the wheel root so Windows'
+        // `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR` finds them on `import`.
         let dist_name = project.metadata24.get_distribution_escaped();
-        let libs_dir = repairer.libs_dir(&dist_name);
+        let libs_dir = repair_libs_dir(
+            repairer.as_ref(),
+            &project.target,
+            project.bridge(),
+            &dist_name,
+            &artifact_dir,
+        );
 
         // Merge arch_requirements from all audited artifacts (universal2 only).
         // Each artifact may have analyzed different architecture slices.
@@ -211,18 +232,6 @@ impl BuildOrchestrator<'_> {
         let temp_dir = writer.temp_dir()?;
         let (grafted, libs_copied) =
             prepare_grafted_libs(audited, temp_dir.path(), arch_requirements)?;
-
-        // For bin bindings with external deps (shim mode), the real binary
-        // lives in {dist_name}.scripts/ in platlib rather than .data/scripts/.
-        // This gives us a predictable relative path to the bundled libs directory.
-        let artifact_dir = if use_shim {
-            project.metadata24.get_scripts_platlib_dir()
-        } else {
-            project.project_layout.artifact_dir(matches!(
-                project.bridge(),
-                BridgeModel::Cffi | BridgeModel::UniFfi
-            ))
-        };
         // Reflink/copy a clean unpatched copy of every artifact that the
         // upcoming `repairer.patch` call will rewrite back to its cargo
         // output path before any bytes are touched, then transition its
@@ -578,6 +587,27 @@ fn reflink_with_permissions(from: &Path, to: &Path) -> std::io::Result<()> {
 #[cfg(not(target_os = "linux"))]
 fn reflink_with_permissions(from: &Path, to: &Path) -> std::io::Result<()> {
     reflink_copy::reflink(from, to)
+}
+
+/// Determine where grafted shared libraries live inside the wheel.
+///
+/// Normally this is `<dist>.libs/` (or `<dist>.dylibs/` on macOS). On Windows,
+/// a root-level extension (`artifact_dir == ""`) has no package `__init__.py`
+/// to patch with `os.add_dll_directory()`, so the hash-renamed DLLs are placed
+/// directly alongside the `.pyd` at the wheel root where Windows'
+/// `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR` finds them on `import`.
+fn repair_libs_dir(
+    repairer: &dyn WheelRepairer,
+    target: &Target,
+    bridge: &BridgeModel,
+    dist_name: &str,
+    artifact_dir: &Path,
+) -> PathBuf {
+    if target.is_windows() && artifact_dir.components().next().is_none() && !bridge.is_bin() {
+        PathBuf::new()
+    } else {
+        repairer.libs_dir(dist_name)
+    }
 }
 
 /// Returns whether auditwheel should be skipped because a native Linux
@@ -938,5 +968,46 @@ mod tests {
     #[test]
     fn copy_back_cargo_outputs_restores_hashed_deps_twin_for_binaries() {
         assert_deps_twin_restored("mybin", "mybin-63f52015c8769f71");
+    }
+
+    #[test]
+    fn windows_root_level_extension_places_grafted_dlls_at_wheel_root() {
+        let win = Target::from_resolved_target_triple("x86_64-pc-windows-msvc").unwrap();
+        let linux = Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
+        let pyo3 = BridgeModel::PyO3(crate::bridge::PyO3 {
+            crate_name: crate::bridge::PyO3Crate::PyO3,
+            version: semver::Version::new(0, 30, 0),
+            stable_abi: None,
+            metadata: None,
+        });
+        let bin = BridgeModel::Bin(None);
+        let win_repairer = WindowsRepairer { is_pypy: false };
+        let elf_repairer = ElfRepairer {
+            platform_tag: None,
+            target: linux.clone(),
+            manifest_path: PathBuf::from("Cargo.toml"),
+            allow_linking_libpython: false,
+        };
+
+        // Root-level Windows PyO3 extension: DLLs go next to the `.pyd` at wheel root.
+        assert_eq!(
+            repair_libs_dir(&win_repairer, &win, &pyo3, "my_pkg", Path::new("")),
+            PathBuf::new()
+        );
+        // Nested Windows extension: DLLs go in `<dist>.libs/` (patched via `__init__.py`).
+        assert_eq!(
+            repair_libs_dir(&win_repairer, &win, &pyo3, "my_pkg", Path::new("my_pkg")),
+            PathBuf::from("my_pkg.libs")
+        );
+        // Windows bin shim: binary sits in `<dist>.scripts/`, DLLs in `<dist>.libs/`.
+        assert_eq!(
+            repair_libs_dir(&win_repairer, &win, &bin, "my_pkg", Path::new("")),
+            PathBuf::from("my_pkg.libs")
+        );
+        // Root-level Linux PyO3 extension uses `$ORIGIN/<dist>.libs` RPATH, so keeps `.libs/`.
+        assert_eq!(
+            repair_libs_dir(&elf_repairer, &linux, &pyo3, "my_pkg", Path::new("")),
+            PathBuf::from("my_pkg.libs")
+        );
     }
 }

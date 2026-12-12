@@ -553,7 +553,13 @@ suppress_build_script_link_lines=false"#,
         // — iOS only ships the version-specific `libpython3.X.dylib` (a symlink
         // into `Python.framework`) and AIX only ships `libpython3.X.so` — so we
         // always link against the version of the target interpreter.
-        if (target.is_ios() || target.is_aix()) && self.interpreter_kind == InterpreterKind::CPython
+        //
+        // Cygwin CPython may also ship only `libpython3.X.dll.a`, and PyO3's own
+        // interpreter probe links `python{LDVERSION}` there even for abi3. Without
+        // `lib_name` here, PyO3 would fall back to `python3`.
+        // See https://github.com/PyO3/maturin/issues/3375
+        if (target.is_ios() || target.is_aix() || target.is_cygwin())
+            && self.interpreter_kind == InterpreterKind::CPython
         {
             write!(
                 content,
@@ -1406,6 +1412,34 @@ mod tests {
             build_flags=
             suppress_build_script_link_lines=false
             lib_name=python3.13
+            pointer_width=64"#]];
+        expected.assert_eq(&config_file);
+    }
+
+    #[test]
+    fn test_pyo3_config_file_cygwin_abi3_links_versioned_libpython() {
+        // Cygwin CPython may ship only `libpython3.12.dll.a`, and PyO3's own
+        // probe links `python{LDVERSION}`; without lib_name PyO3 falls back to
+        // the missing `python3` (#3375).
+        let target = Target::from_resolved_target_triple("x86_64-pc-cygwin").unwrap();
+        let config = TargetPythonAbi {
+            major: 3,
+            minor: 12,
+            interpreter_kind: InterpreterKind::CPython,
+            abiflags: String::new(),
+            ext_suffix: ".cpython-312-x86_64-cygwin.dll".to_string(),
+            gil_disabled: false,
+        };
+        let config_file =
+            config.pyo3_config_file(&target, Some(StableAbi::from_abi3_version(3, 9)), true);
+        let expected = expect![[r#"
+            implementation=CPython
+            version=3.9
+            target_abi=CPython-abi3-3.9
+            shared=true
+            build_flags=
+            suppress_build_script_link_lines=false
+            lib_name=python3.12
             pointer_width=64"#]];
         expected.assert_eq(&config_file);
     }

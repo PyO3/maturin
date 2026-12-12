@@ -196,12 +196,16 @@ fn get_platform_tag_with_env(
         // Emscripten
         (Os::Emscripten, Arch::Wasm32) => emscripten_platform_tag()?,
         (Os::Wasi, Arch::Wasm32) => wasi_platform_tag(is_bin),
-        // Cygwin
+        // Cygwin. Native builds use the interpreter's `sysconfig.get_platform()`
+        // instead (see `PythonInterpreter::get_wheel_tag`); this is the fallback
+        // without one. Take the arch from the target, not `uname`: the `libc`
+        // crate's Cygwin `utsname` layout is off by one byte, so `uname` reports
+        // `86_64` (https://github.com/rust-lang/libc/pull/5099).
         (Os::Cygwin, _) => {
             format!(
                 "{}_{}",
                 target.target_os().to_string().to_ascii_lowercase(),
-                target.get_platform_arch()?,
+                target.target_arch(),
             )
         }
         // AIX

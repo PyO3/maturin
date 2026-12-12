@@ -140,39 +140,45 @@ impl StubLayout {
             }
         }
     }
+}
 
-    /// Discover pre-existing top-level stub files (`<ext>.pyi` and `.pyi` /
-    /// `py.typed` files under a non-package `<ext>/` directory) not already
-    /// covered by `package_dirs`.
-    pub(crate) fn discover_top_level_stubs(
-        &self,
-        python_root: &Path,
-        package_dirs: &[PathBuf],
-    ) -> Vec<PathBuf> {
-        let Self::Extension {
-            module_file,
-            package_dir,
-        } = self
-        else {
-            return Vec::new();
-        };
-        let mut stubs = Vec::new();
-        let stub_file = python_root.join(module_file);
-        if stub_file.is_file()
-            && !package_dirs
-                .iter()
-                .any(|p| p == &stub_file || stub_file.starts_with(p))
-        {
-            stubs.push(stub_file);
-        }
-        let stub_dir = python_root.join(package_dir);
-        if stub_dir.is_dir()
-            && !package_dirs
-                .iter()
-                .any(|p| p == &stub_dir || stub_dir.starts_with(p))
-        {
-            stubs.extend(collect_stub_files(&stub_dir));
-        }
-        stubs
+/// Discover pre-existing top-level stub files (`<ext>.pyi` and `.pyi` /
+/// `py.typed` files under a non-package `<ext>/` directory) not already
+/// covered by `package_dirs`.
+///
+/// Returns an empty `Vec` unless `placement` is [`ExtensionPlacement::TopLevel`].
+pub(super) fn discover_top_level_stubs(
+    python_root: &Path,
+    placement: &ExtensionPlacement,
+    extension_name: &str,
+    package_dirs: &[PathBuf],
+) -> Vec<PathBuf> {
+    if !placement.is_top_level() {
+        return Vec::new();
     }
+    let StubLayout::Extension {
+        module_file,
+        package_dir,
+    } = StubLayout::from_placement(placement, extension_name)
+    else {
+        return Vec::new();
+    };
+    let mut stubs = Vec::new();
+    let stub_file = python_root.join(module_file);
+    if stub_file.is_file()
+        && !package_dirs
+            .iter()
+            .any(|p| p == &stub_file || stub_file.starts_with(p))
+    {
+        stubs.push(stub_file);
+    }
+    let stub_dir = python_root.join(package_dir);
+    if stub_dir.is_dir()
+        && !package_dirs
+            .iter()
+            .any(|p| p == &stub_dir || stub_dir.starts_with(p))
+    {
+        stubs.extend(collect_stub_files(&stub_dir));
+    }
+    stubs
 }

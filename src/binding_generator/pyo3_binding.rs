@@ -188,8 +188,11 @@ if hasattr({ext_name}, "__all__"):
             );
         }
         if let Some(stubs_files) = stubs_files {
-            for (path, stub_content) in
-                layout_stub_files(&context.project.project_layout, stubs_files)
+            for (path, stub_content) in context
+                .project
+                .project_layout
+                .stub_layout()
+                .layout_generated_files(stubs_files)
             {
                 add_file(path, stub_content, &mut additional_files);
             }

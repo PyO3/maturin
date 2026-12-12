@@ -103,7 +103,7 @@ impl PythonLayout {
 
 /// Where a build artifact or generated file should be installed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InstallLocation<'a> {
+pub(crate) enum InstallLocation<'a> {
     /// Install into the wheel archive.
     Archive,
     /// Install directly into the Python source tree on disk (editable builds).
@@ -180,7 +180,11 @@ impl ProjectLayout {
     ///   targets outside listed packages (including `<extension_name>/...`)
     ///   return [`InstallLocation::Archive`] so they cannot create a directory
     ///   under `python_dir` that flips layout on subsequent builds.
-    pub fn include_install_location(&self, editable: bool, target: &Path) -> InstallLocation<'_> {
+    pub(crate) fn include_install_location(
+        &self,
+        editable: bool,
+        target: &Path,
+    ) -> InstallLocation<'_> {
         if !editable {
             return InstallLocation::Archive;
         }
@@ -215,7 +219,7 @@ impl ProjectLayout {
     /// return [`InstallLocation::Archive`] so the extension (and any generated
     /// stubs / CFFI / UniFFI wrapper package) goes into the wheel archive
     /// without polluting `python_dir`.
-    pub fn extension_install_location(&self, editable: bool) -> InstallLocation<'_> {
+    pub(crate) fn extension_install_location(&self, editable: bool) -> InstallLocation<'_> {
         if !editable {
             return InstallLocation::Archive;
         }
@@ -424,8 +428,7 @@ fn resolve_python_layout(
         // Pre-discover top-level stubs (`<ext>.pyi` and `.pyi`/`py.typed`
         // files under a non-package `<ext>/` dir), excluding any already
         // covered by `package_dirs`.
-        StubLayout::from_placement(placement, module.extension)
-            .discover_top_level_stubs(&python_root, &package_dirs)
+        stubs::discover_top_level_stubs(&python_root, placement, module.extension, &package_dirs)
     } else {
         Vec::new()
     };

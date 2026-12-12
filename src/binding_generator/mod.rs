@@ -10,7 +10,6 @@ use tracing::{debug, warn};
 
 use crate::BuildArtifact;
 use crate::BuildContext;
-use crate::InstallLocation;
 use crate::ModuleWriter;
 use crate::PathWriter;
 use crate::VirtualWriter;
@@ -19,6 +18,7 @@ use crate::module_writer::{
     ModuleWriterInternal, file_permission_mode, permission_is_executable, write_included_files,
     write_python_packages,
 };
+use crate::project_layout::InstallLocation;
 use walkdir::WalkDir;
 
 mod bin_binding;

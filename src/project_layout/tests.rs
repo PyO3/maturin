@@ -965,4 +965,27 @@ fn stub_layout_maps_filters_and_finds_stale_dirs_across_placements() {
         top_level.stale_directory(&top_multi),
         Some(Path::new("_native"))
     );
+
+    // 4. discover_top_level_stubs is a no-op unless placement is TopLevel.
+    let tmp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(tmp.path().join("my_pkg")).unwrap();
+    fs::write(tmp.path().join("my_pkg/_native.pyi"), "x: int\n").unwrap();
+    fs::write(tmp.path().join("_native.pyi"), "x: int\n").unwrap();
+    assert!(
+        stubs::discover_top_level_stubs(
+            tmp.path(),
+            &ExtensionPlacement::InPackage(PathBuf::from("my_pkg")),
+            "_native",
+            &[],
+        )
+        .is_empty()
+    );
+    assert!(
+        stubs::discover_top_level_stubs(tmp.path(), &ExtensionPlacement::Wrapped, "_native", &[])
+            .is_empty()
+    );
+    assert_eq!(
+        stubs::discover_top_level_stubs(tmp.path(), &ExtensionPlacement::TopLevel, "_native", &[]),
+        vec![tmp.path().join("_native.pyi")]
+    );
 }

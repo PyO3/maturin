@@ -428,7 +428,10 @@ impl TestProject<'_> {
 }
 
 fn write_disk_stubs(layout: &ProjectLayout, output_root: &Path) {
-    for (rel, content) in crate::binding_generator::layout_stub_files(layout, sample_stub_files()) {
+    for (rel, content) in layout
+        .stub_layout()
+        .layout_generated_files(sample_stub_files())
+    {
         let dest = output_root.join(rel);
         fs_err::create_dir_all(dest.parent().unwrap()).unwrap();
         fs_err::write(dest, content).unwrap();

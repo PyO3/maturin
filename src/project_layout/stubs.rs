@@ -1,5 +1,5 @@
 use super::ExtensionPlacement;
-use anyhow::Result;
+use anyhow::{Result, bail};
 use fs_err as fs;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -99,37 +99,65 @@ impl StubLayout {
             .collect()
     }
 
-    /// Return the wheel/output-relative stub directory whose stale files should
-    /// be cleared before writing `laid_out` stubs to disk (used by
-    /// `maturin generate-stubs`).
-    pub(crate) fn stale_directory(&self, laid_out: &HashMap<PathBuf, String>) -> Option<&Path> {
-        if self.module_file.is_none()
-            || laid_out.len() > 1
-            || laid_out
-                .keys()
-                .next()
-                .is_some_and(|p| p.starts_with(&self.package_dir))
-        {
-            Some(self.package_dir.as_path())
-        } else {
-            None
-        }
+    /// Wheel/output-relative single-file stub (`<ext>.pyi`) to remove before
+    /// writing `laid_out` stubs when switching away from single-file output.
+    pub(crate) fn stale_file(&self, laid_out: &HashMap<PathBuf, String>) -> Option<&Path> {
+        self.module_file
+            .as_deref()
+            .filter(|module_file| !laid_out.contains_key(*module_file))
     }
 
-    /// Write introspected stub files to `output` on disk, clearing any stale
-    /// stub directory before writing.
+    /// Write introspected stub files to `output` on disk, cleaning only stale
+    /// `.pyi` files and pruning directories emptied by their removal while
+    /// preserving unrelated files, directory symlinks, and any paths in
+    /// `protected_paths`.
     pub(crate) fn write_to_dir(
         &self,
         output: &Path,
+        protected_paths: &[&Path],
         stubs: HashMap<PathBuf, String>,
     ) -> Result<()> {
         let laid_out = self.layout_generated_files(stubs);
 
-        if let Some(rel_dir) = self.stale_directory(&laid_out) {
-            let dir = output.join(rel_dir);
-            if dir.exists() {
-                fs::remove_dir_all(&dir)?;
+        let stale_file = self
+            .stale_file(&laid_out)
+            .map(|rel| output.join(rel))
+            .filter(|path| path.is_file());
+        let stale_dir = output.join(&self.package_dir);
+        let mut stale_dir_files = Vec::new();
+        if stale_dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            for entry in walkdir::WalkDir::new(&stale_dir).follow_root_links(false) {
+                let entry = entry?;
+                if entry.file_type().is_file()
+                    && entry.path().extension().and_then(|e| e.to_str()) == Some("pyi")
+                {
+                    let path = entry.into_path();
+                    let rel = path.strip_prefix(output).unwrap_or(&path);
+                    if !laid_out.contains_key(rel) {
+                        stale_dir_files.push(path);
+                    }
+                }
             }
+        }
+
+        for stale_path in stale_file.iter().chain(stale_dir_files.iter()) {
+            if is_protected_path(stale_path, protected_paths) {
+                bail!(
+                    "Cannot remove stale stub file `{}` because it is configured in `python-packages`. \
+                     Remove the entry from `python-packages` in pyproject.toml and re-run `maturin generate-stubs`.",
+                    stale_path.display()
+                );
+            }
+        }
+
+        if let Some(stale_file) = stale_file {
+            fs::remove_file(&stale_file)?;
+        }
+        for path in &stale_dir_files {
+            fs::remove_file(path)?;
+        }
+        if !stale_dir_files.is_empty() {
+            prune_empty_dirs_from(&stale_dir_files, &stale_dir, protected_paths)?;
         }
 
         for (rel_path, content) in laid_out {
@@ -141,6 +169,40 @@ impl StubLayout {
         }
         Ok(())
     }
+}
+
+fn is_protected_path(path: &Path, protected_paths: &[&Path]) -> bool {
+    protected_paths
+        .iter()
+        .any(|protected| same_file::is_same_file(path, protected).unwrap_or(false))
+}
+
+/// Prune directories made empty by removing `removed_files`, walking upward up
+/// to `stop_at` while preserving any directory in `protected_paths` (or
+/// symlinks).
+fn prune_empty_dirs_from(
+    removed_files: &[PathBuf],
+    stop_at: &Path,
+    protected_paths: &[&Path],
+) -> Result<()> {
+    for path in removed_files {
+        let mut current = path.parent();
+        while let Some(dir) = current {
+            if !dir.starts_with(stop_at)
+                || dir.is_symlink()
+                || is_protected_path(dir, protected_paths)
+            {
+                break;
+            }
+            if dir.is_dir() && fs::read_dir(dir)?.next().is_none() {
+                fs::remove_dir(dir)?;
+                current = dir.parent();
+            } else {
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Discover pre-existing top-level stub files (`<ext>.pyi` and `.pyi` /

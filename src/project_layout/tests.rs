@@ -898,7 +898,7 @@ fn explicit_extension_layout_values_validation_and_stray_file_immunity() {
 }
 
 #[test]
-fn stub_layout_maps_filters_and_finds_stale_dirs_across_placements() {
+fn stub_layout_maps_filters_and_finds_stale_files_across_placements() {
     let single = || HashMap::from([(PathBuf::from("__init__.pyi"), "a: int\n".to_string())]);
     let multi = || {
         HashMap::from([
@@ -918,10 +918,7 @@ fn stub_layout_maps_filters_and_finds_stale_dirs_across_placements() {
 
     let wrapped_single = wrapped.layout_generated_files(single());
     assert!(wrapped_single.contains_key(Path::new("_native/__init__.pyi")));
-    assert_eq!(
-        wrapped.stale_directory(&wrapped_single),
-        Some(Path::new("_native"))
-    );
+    assert_eq!(wrapped.stale_file(&wrapped_single), None);
 
     // 2. InPackage
     let in_pkg = StubLayout::from_placement(
@@ -936,14 +933,14 @@ fn stub_layout_maps_filters_and_finds_stale_dirs_across_placements() {
 
     let in_pkg_single = in_pkg.layout_generated_files(single());
     assert!(in_pkg_single.contains_key(Path::new("my_pkg/_native.pyi")));
-    assert_eq!(in_pkg.stale_directory(&in_pkg_single), None);
+    assert_eq!(in_pkg.stale_file(&in_pkg_single), None);
 
     let in_pkg_multi = in_pkg.layout_generated_files(multi());
     assert!(in_pkg_multi.contains_key(Path::new("my_pkg/_native/__init__.pyi")));
     assert!(in_pkg_multi.contains_key(Path::new("my_pkg/_native/sub.pyi")));
     assert_eq!(
-        in_pkg.stale_directory(&in_pkg_multi),
-        Some(Path::new("my_pkg/_native"))
+        in_pkg.stale_file(&in_pkg_multi),
+        Some(Path::new("my_pkg/_native.pyi"))
     );
 
     // 3. TopLevel
@@ -956,14 +953,14 @@ fn stub_layout_maps_filters_and_finds_stale_dirs_across_placements() {
 
     let top_single = top_level.layout_generated_files(single());
     assert!(top_single.contains_key(Path::new("_native.pyi")));
-    assert_eq!(top_level.stale_directory(&top_single), None);
+    assert_eq!(top_level.stale_file(&top_single), None);
 
     let top_multi = top_level.layout_generated_files(multi());
     assert!(top_multi.contains_key(Path::new("_native/__init__.pyi")));
     assert!(top_multi.contains_key(Path::new("_native/sub.pyi")));
     assert_eq!(
-        top_level.stale_directory(&top_multi),
-        Some(Path::new("_native"))
+        top_level.stale_file(&top_multi),
+        Some(Path::new("_native.pyi"))
     );
 
     // 4. discover_top_level_stubs is a no-op unless placement is TopLevel.
@@ -988,4 +985,349 @@ fn stub_layout_maps_filters_and_finds_stale_dirs_across_placements() {
         stubs::discover_top_level_stubs(tmp.path(), &ExtensionPlacement::TopLevel, "_native", &[]),
         vec![tmp.path().join("_native.pyi")]
     );
+}
+
+fn single_stub(content: &str) -> HashMap<PathBuf, String> {
+    HashMap::from([(PathBuf::from("__init__.pyi"), content.to_string())])
+}
+
+fn multi_stubs(sub_name: &str) -> HashMap<PathBuf, String> {
+    HashMap::from([
+        (
+            PathBuf::from("__init__.pyi"),
+            "def f() -> int: ...\n".into(),
+        ),
+        (PathBuf::from(sub_name), "def g() -> int: ...\n".into()),
+    ])
+}
+
+#[test]
+fn write_stubs_cleans_up_when_switching_between_single_file_and_multi_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path();
+    fs::create_dir_all(out.join("my_pkg")).unwrap();
+    fs::write(out.join("my_pkg/__init__.py"), "X = 1\n").unwrap();
+
+    let in_pkg = ProjectLayout::resolve_from_pyproject(out, "my_pkg._native", None).unwrap();
+
+    // 1. Single-file stub written first.
+    in_pkg.write_stubs(out, single_stub("a: int\n")).unwrap();
+    assert!(out.join("my_pkg/_native.pyi").is_file());
+    assert!(!out.join("my_pkg/_native").exists());
+
+    // 2. Switch single-file -> multi-file: old `my_pkg/_native.pyi` is removed.
+    in_pkg.write_stubs(out, multi_stubs("sub_a.pyi")).unwrap();
+    assert!(!out.join("my_pkg/_native.pyi").exists());
+    assert!(out.join("my_pkg/_native/__init__.pyi").is_file());
+    assert!(out.join("my_pkg/_native/sub_a.pyi").is_file());
+
+    // 3. Multi-file -> multi-file with different submodule: stale `sub_a.pyi` is removed.
+    in_pkg.write_stubs(out, multi_stubs("sub_b.pyi")).unwrap();
+    assert!(!out.join("my_pkg/_native/sub_a.pyi").exists());
+    assert!(out.join("my_pkg/_native/sub_b.pyi").is_file());
+
+    // 4. Switch multi-file -> single-file: old `my_pkg/_native/` dir is pruned once empty.
+    in_pkg.write_stubs(out, single_stub("b: int\n")).unwrap();
+    assert!(out.join("my_pkg/_native.pyi").is_file());
+    assert!(!out.join("my_pkg/_native").exists());
+    assert_eq!(
+        fs::read_to_string(out.join("my_pkg/_native.pyi")).unwrap(),
+        "b: int\n"
+    );
+    assert_eq!(
+        fs::read_to_string(out.join("my_pkg/__init__.py")).unwrap(),
+        "X = 1\n"
+    );
+
+    // 5. TopLevel and Wrapped layouts also clean stale files cleanly.
+    let top_dir = tempfile::tempdir().unwrap();
+    let top_pyproject: PyProjectToml = toml::from_str(
+        "[build-system]\nrequires = [\"maturin\"]\nbuild-backend = \"maturin\"\n\
+         [tool.maturin]\nextension-layout = \"top-level\"\n",
+    )
+    .unwrap();
+    let top_level =
+        ProjectLayout::resolve_from_pyproject(top_dir.path(), "_native", Some(&top_pyproject))
+            .unwrap();
+    top_level
+        .write_stubs(top_dir.path(), single_stub("a: int\n"))
+        .unwrap();
+    assert!(top_dir.path().join("_native.pyi").is_file());
+    top_level
+        .write_stubs(top_dir.path(), multi_stubs("sub.pyi"))
+        .unwrap();
+    assert!(!top_dir.path().join("_native.pyi").exists());
+    assert!(top_dir.path().join("_native/sub.pyi").is_file());
+    top_level
+        .write_stubs(top_dir.path(), single_stub("b: int\n"))
+        .unwrap();
+    assert!(top_dir.path().join("_native.pyi").is_file());
+    assert!(!top_dir.path().join("_native").exists());
+
+    let wrapped_dir = tempfile::tempdir().unwrap();
+    let wrapped = ProjectLayout::resolve_from_pyproject(wrapped_dir.path(), "pkg", None).unwrap();
+    wrapped
+        .write_stubs(wrapped_dir.path(), multi_stubs("old.pyi"))
+        .unwrap();
+    assert!(wrapped_dir.path().join("pkg/old.pyi").is_file());
+    wrapped
+        .write_stubs(wrapped_dir.path(), single_stub("c: int\n"))
+        .unwrap();
+    assert!(wrapped_dir.path().join("pkg/__init__.pyi").is_file());
+    assert!(!wrapped_dir.path().join("pkg/old.pyi").exists());
+}
+
+#[test]
+fn write_stubs_preserves_unrelated_files_inside_extension_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path();
+
+    let ext_dir = out.join("my_pkg/_native");
+    fs::create_dir_all(ext_dir.join("sub")).unwrap();
+    fs::create_dir_all(ext_dir.join("empty_user_dir")).unwrap();
+    fs::write(out.join("my_pkg/__init__.py"), "").unwrap();
+    fs::write(ext_dir.join("helper.py"), "HELPER = 1\n").unwrap();
+    fs::write(ext_dir.join("handwritten.rs"), "// keep\n").unwrap();
+
+    let in_pkg = ProjectLayout::resolve_from_pyproject(out, "my_pkg._native", None).unwrap();
+
+    // 1. First-time single-file stub generation must not touch unrelated files or dirs.
+    in_pkg.write_stubs(out, single_stub("x: int\n")).unwrap();
+    assert_eq!(
+        fs::read_to_string(out.join("my_pkg/_native.pyi")).unwrap(),
+        "x: int\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ext_dir.join("helper.py")).unwrap(),
+        "HELPER = 1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ext_dir.join("handwritten.rs")).unwrap(),
+        "// keep\n"
+    );
+    assert!(ext_dir.join("empty_user_dir").is_dir());
+
+    // 2. Stale `.pyi` files and directories emptied by their removal are pruned
+    //    without touching unrelated files or unrelated empty dirs.
+    fs::write(ext_dir.join("old.pyi"), "# stale\n").unwrap();
+    fs::write(ext_dir.join("sub/stale.pyi"), "# stale\n").unwrap();
+    in_pkg.write_stubs(out, single_stub("y: int\n")).unwrap();
+    assert!(!ext_dir.join("old.pyi").exists());
+    assert!(!ext_dir.join("sub").exists());
+    assert!(ext_dir.join("helper.py").is_file());
+    assert!(ext_dir.join("handwritten.rs").is_file());
+    assert!(ext_dir.join("empty_user_dir").is_dir());
+
+    // 3. Multi-file generation also preserves unrelated files inside `<pkg>/<ext>/`.
+    in_pkg.write_stubs(out, multi_stubs("mod_a.pyi")).unwrap();
+    assert!(!out.join("my_pkg/_native.pyi").exists());
+    assert!(ext_dir.join("__init__.pyi").is_file());
+    assert!(ext_dir.join("mod_a.pyi").is_file());
+    assert!(ext_dir.join("helper.py").is_file());
+    assert!(ext_dir.join("handwritten.rs").is_file());
+
+    // 4. Wrapped layout preserves non-`.pyi` files (e.g. `py.typed`, helper files).
+    let wrapped_root = tempfile::tempdir().unwrap();
+    let wrapped_dir = wrapped_root.path().join("wrapped_pkg");
+    fs::create_dir_all(&wrapped_dir).unwrap();
+    fs::write(wrapped_dir.join("py.typed"), "").unwrap();
+    fs::write(wrapped_dir.join("notes.txt"), "keep\n").unwrap();
+    fs::write(wrapped_dir.join("old.pyi"), "# stale\n").unwrap();
+    let wrapped =
+        ProjectLayout::resolve_from_pyproject(wrapped_root.path(), "wrapped_pkg", None).unwrap();
+    wrapped
+        .write_stubs(wrapped_root.path(), single_stub("z: int\n"))
+        .unwrap();
+    assert!(!wrapped_dir.join("old.pyi").exists());
+    assert!(wrapped_dir.join("__init__.pyi").is_file());
+    assert!(wrapped_dir.join("py.typed").is_file());
+    assert!(wrapped_dir.join("notes.txt").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn write_stubs_does_not_follow_directory_symlinks_during_cleanup() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let outside = root.join("outside_stubs");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("handwritten.pyi"), "KEEP: int\n").unwrap();
+
+    let py_dir = root.join("python");
+    fs::create_dir_all(py_dir.join("my_pkg")).unwrap();
+    fs::write(py_dir.join("my_pkg/__init__.py"), "").unwrap();
+    symlink(&outside, py_dir.join("my_pkg/_native")).unwrap();
+
+    let pyproject: PyProjectToml = toml::from_str(
+        "[build-system]\nrequires = [\"maturin\"]\nbuild-backend = \"maturin\"\n\
+         [tool.maturin]\npython-source = \"python\"\n",
+    )
+    .unwrap();
+    let layout =
+        ProjectLayout::resolve_from_pyproject(root, "my_pkg._native", Some(&pyproject)).unwrap();
+
+    // Single-file stub cleanup must not traverse into the symlinked directory.
+    layout
+        .write_stubs(&py_dir, single_stub("x: int\n"))
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(outside.join("handwritten.pyi")).unwrap(),
+        "KEEP: int\n"
+    );
+    assert!(py_dir.join("my_pkg/_native").is_symlink());
+    assert!(py_dir.join("my_pkg/_native.pyi").is_file());
+}
+
+#[test]
+fn consecutive_write_stubs_preserves_configured_python_packages_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let pyproject: PyProjectToml = toml::from_str(
+        r#"
+[build-system]
+requires = ["maturin"]
+build-backend = "maturin"
+[tool.maturin]
+module-name = "_native"
+extension-layout = "top-level"
+python-source = "python"
+python-packages = ["my_pkg", "_native"]
+"#,
+    )
+    .unwrap();
+    let py_dir = root.join("python");
+    fs::create_dir_all(py_dir.join("my_pkg")).unwrap();
+    fs::write(py_dir.join("my_pkg/__init__.py"), "").unwrap();
+    fs::create_dir_all(py_dir.join("_native/sub")).unwrap();
+    fs::write(py_dir.join("_native/__init__.pyi"), "# old\n").unwrap();
+    fs::write(py_dir.join("_native/sub/old.pyi"), "# old sub\n").unwrap();
+
+    // 1. Multi-file -> single-file removes stale `.pyi` files and empty
+    //    subdirectories, but keeps the configured `_native/` directory.
+    let l1 = ProjectLayout::resolve_from_pyproject(root, "_native", Some(&pyproject)).unwrap();
+    l1.write_stubs(&py_dir, single_stub("a: int\n")).unwrap();
+    assert!(py_dir.join("_native.pyi").is_file());
+    assert!(py_dir.join("_native").is_dir());
+    assert!(!py_dir.join("_native/__init__.pyi").exists());
+    assert!(!py_dir.join("_native/sub").exists());
+
+    // 2. Next invocation still resolves `python-packages = ["my_pkg", "_native"]`.
+    let l2 = ProjectLayout::resolve_from_pyproject(root, "_native", Some(&pyproject)).unwrap();
+    l2.write_stubs(&py_dir, single_stub("b: int\n")).unwrap();
+    assert_eq!(
+        fs::read_to_string(py_dir.join("_native.pyi")).unwrap(),
+        "b: int\n"
+    );
+    assert!(py_dir.join("_native").is_dir());
+
+    // 3. Switching back to multi-file removes `_native.pyi` and writes into `_native/`.
+    let l3 = ProjectLayout::resolve_from_pyproject(root, "_native", Some(&pyproject)).unwrap();
+    l3.write_stubs(&py_dir, multi_stubs("sub2.pyi")).unwrap();
+    assert!(!py_dir.join("_native.pyi").exists());
+    assert!(py_dir.join("_native/__init__.pyi").is_file());
+    assert!(py_dir.join("_native/sub2.pyi").is_file());
+
+    // 4. Subsequent project resolution continues to succeed.
+    ProjectLayout::resolve_from_pyproject(root, "_native", Some(&pyproject)).unwrap();
+}
+
+#[test]
+fn consecutive_write_stubs_rejects_removing_configured_stub_file_before_cleanup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let pyproject: PyProjectToml = toml::from_str(
+        r#"
+[build-system]
+requires = ["maturin"]
+build-backend = "maturin"
+[tool.maturin]
+module-name = "_native"
+extension-layout = "top-level"
+python-source = "python"
+python-packages = ["my_pkg", "_native.pyi"]
+"#,
+    )
+    .unwrap();
+    let py_dir = root.join("python");
+    fs::create_dir_all(py_dir.join("my_pkg")).unwrap();
+    fs::write(py_dir.join("my_pkg/__init__.py"), "").unwrap();
+    fs::write(py_dir.join("_native.pyi"), "old: int\n").unwrap();
+
+    // 1. Single-file stub updates `_native.pyi` in place without conflict.
+    let l1 = ProjectLayout::resolve_from_pyproject(root, "_native", Some(&pyproject)).unwrap();
+    l1.write_stubs(&py_dir, single_stub("updated: int\n"))
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(py_dir.join("_native.pyi")).unwrap(),
+        "updated: int\n"
+    );
+
+    // 2. Multi-file stubs would require deleting configured `_native.pyi`:
+    //    must fail BEFORE any destructive cleanup or writes.
+    let l2 = ProjectLayout::resolve_from_pyproject(root, "_native", Some(&pyproject)).unwrap();
+    let err = l2.write_stubs(&py_dir, multi_stubs("sub.pyi")).unwrap_err();
+    assert!(
+        err.to_string().contains("python-packages"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        fs::read_to_string(py_dir.join("_native.pyi")).unwrap(),
+        "updated: int\n"
+    );
+    assert!(!py_dir.join("_native").exists());
+
+    // 3. Project still resolves cleanly because `_native.pyi` was not deleted.
+    let l3 = ProjectLayout::resolve_from_pyproject(root, "_native", Some(&pyproject)).unwrap();
+
+    // 4. Writing to a separate output directory does not conflict with `python/_native.pyi`.
+    let other_out = root.join("other-stubs");
+    fs::create_dir_all(&other_out).unwrap();
+    fs::write(other_out.join("_native.pyi"), "copy: int\n").unwrap();
+    l3.write_stubs(&other_out, multi_stubs("sub.pyi")).unwrap();
+    assert!(!other_out.join("_native.pyi").exists());
+    assert!(other_out.join("_native/__init__.pyi").is_file());
+    assert!(other_out.join("_native/sub.pyi").is_file());
+    assert!(py_dir.join("_native.pyi").is_file());
+}
+
+#[test]
+fn write_stubs_rejects_removing_deduplicated_normalized_configured_stub_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let pyproject: PyProjectToml = toml::from_str(
+        r#"
+[build-system]
+requires = ["maturin"]
+build-backend = "maturin"
+[tool.maturin]
+module-name = "my_pkg._native"
+python-source = "python"
+python-packages = ["missing/../my_pkg/_native.pyi"]
+"#,
+    )
+    .unwrap();
+    let py_dir = root.join("python");
+    fs::create_dir_all(py_dir.join("my_pkg")).unwrap();
+    fs::write(py_dir.join("my_pkg/__init__.py"), "").unwrap();
+    fs::write(py_dir.join("my_pkg/_native.pyi"), "old: int\n").unwrap();
+
+    // `missing/../my_pkg/_native.pyi` normalizes to `my_pkg/_native.pyi` and is
+    // deduplicated out of `package_dirs()` by `my_pkg`, yet `pyproject.toml`
+    // still requires it to exist on disk.
+    let layout =
+        ProjectLayout::resolve_from_pyproject(root, "my_pkg._native", Some(&pyproject)).unwrap();
+    let err = layout
+        .write_stubs(&py_dir, multi_stubs("sub.pyi"))
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("python-packages"),
+        "unexpected error: {err}"
+    );
+    assert!(py_dir.join("my_pkg/_native.pyi").is_file());
+    assert!(!py_dir.join("my_pkg/_native").exists());
+
+    // Subsequent project resolution still succeeds.
+    ProjectLayout::resolve_from_pyproject(root, "my_pkg._native", Some(&pyproject)).unwrap();
 }

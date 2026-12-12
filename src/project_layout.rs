@@ -1,4 +1,5 @@
 use crate::cargo_options::CargoOptions;
+use crate::util::normalize_lexical;
 use crate::{CargoToml, Metadata24, PyProjectToml};
 use anyhow::{Context, Result, bail, format_err};
 use cargo_metadata::{Metadata, MetadataCommand};
@@ -47,39 +48,6 @@ fn collect_stub_files(dir: &Path) -> Vec<PathBuf> {
         files
     } else {
         Vec::new()
-    }
-}
-
-/// Normalize `.` and `..` components lexically without following symlinks.
-///
-/// Unlike `normpath::PathExt::normalize` (which calls `canonicalize` on Unix),
-/// this preserves symlinked `python-packages` entries under `python_dir` so
-/// `strip_prefix(python_dir)` continues to succeed.
-fn normalize_lexical(path: &Path) -> PathBuf {
-    use std::path::Component;
-
-    let mut components = Vec::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => match components.last() {
-                Some(Component::Normal(_)) => {
-                    components.pop();
-                }
-                Some(Component::RootDir | Component::Prefix(_)) => {
-                    // Clamp `..` at the filesystem root (`/a/../../x` -> `/x`).
-                }
-                None | Some(Component::ParentDir | Component::CurDir) => {
-                    components.push(comp);
-                }
-            },
-            other => components.push(other),
-        }
-    }
-    if components.is_empty() && !path.as_os_str().is_empty() {
-        PathBuf::from(".")
-    } else {
-        components.iter().collect()
     }
 }
 
@@ -1556,22 +1524,5 @@ module-name = "_native"
                 .contains("refers to package `missing_pkg`, which does not exist"),
             "unexpected error: {dotted_err}"
         );
-    }
-
-    #[test]
-    fn normalize_lexical_handles_relative_parent_root_clamping_and_curdir() {
-        assert_eq!(
-            normalize_lexical(Path::new("../../x")),
-            Path::new("../../x")
-        );
-        assert_eq!(normalize_lexical(Path::new("../a/../b")), Path::new("../b"));
-        assert_eq!(normalize_lexical(Path::new("/a/../../x")), Path::new("/x"));
-        assert_eq!(
-            normalize_lexical(Path::new("./a/./b/../c")),
-            Path::new("a/c")
-        );
-        assert_eq!(normalize_lexical(Path::new(".")), Path::new("."));
-        assert_eq!(normalize_lexical(Path::new("a/..")), Path::new("."));
-        assert_eq!(normalize_lexical(Path::new("")), Path::new(""));
     }
 }

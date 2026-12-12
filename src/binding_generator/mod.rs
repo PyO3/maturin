@@ -15,7 +15,8 @@ use crate::PathWriter;
 use crate::VirtualWriter;
 use crate::archive_source::{ArchiveSource, FileSourceData};
 use crate::module_writer::{
-    ModuleWriterInternal, file_permission_mode, permission_is_executable, write_python_part,
+    ModuleWriterInternal, file_permission_mode, permission_is_executable, write_included_files,
+    write_python_packages,
 };
 use walkdir::WalkDir;
 
@@ -75,15 +76,15 @@ impl ArtifactTarget {
 pub(crate) struct GeneratorOutput {
     /// The path, relative to the archive root, where the built artifact/module
     /// should be installed
-    artifact_target: ArtifactTarget,
+    pub(crate) artifact_target: ArtifactTarget,
 
     /// In some cases, the source path of the artifact is altered
     /// (e.g. when the build output is an archive which needs to be unpacked)
-    artifact_source_override: Option<PathBuf>,
+    pub(crate) artifact_source_override: Option<PathBuf>,
 
     /// Additional files to be installed (e.g. __init__.py)
     /// The provided PathBuf should be relative to the archive root
-    additional_files: HashMap<PathBuf, ArchiveSource>,
+    pub(crate) additional_files: HashMap<PathBuf, ArchiveSource>,
 }
 
 enum InstallDest<'writer, 'base, W: ModuleWriterInternal> {
@@ -440,15 +441,20 @@ where
     W: ModuleWriterInternal,
     A: Borrow<BuildArtifact>,
 {
-    // 1. Install the python files
+    // 1. Install the python packages and wheel `include` files
     if !context.project.editable {
-        write_python_part(
+        write_python_packages(
             writer,
             &context.project.project_layout,
-            context.project.pyproject_toml.as_ref(),
             &context.project.target_dir,
         )
         .context("Failed to add the python module to the package")?;
+        write_included_files(
+            writer,
+            &context.project.project_layout,
+            context.project.pyproject_toml.as_ref(),
+        )
+        .context("Failed to add included files to the package")?;
     }
 
     let python_dir = context.project.project_layout.python_dir();

@@ -56,19 +56,31 @@ fn collect_stub_files(dir: &Path) -> Vec<PathBuf> {
 /// this preserves symlinked `python-packages` entries under `python_dir` so
 /// `strip_prefix(python_dir)` continues to succeed.
 fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
+    use std::path::Component;
+
+    let mut components = Vec::new();
     for comp in path.components() {
         match comp {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                if !out.pop() {
-                    out.push(comp.as_os_str());
+            Component::CurDir => {}
+            Component::ParentDir => match components.last() {
+                Some(Component::Normal(_)) => {
+                    components.pop();
                 }
-            }
-            other => out.push(other.as_os_str()),
+                Some(Component::RootDir | Component::Prefix(_)) => {
+                    // Clamp `..` at the filesystem root (`/a/../../x` -> `/x`).
+                }
+                None | Some(Component::ParentDir | Component::CurDir) => {
+                    components.push(comp);
+                }
+            },
+            other => components.push(other),
         }
     }
-    out
+    if components.is_empty() && !path.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        components.iter().collect()
+    }
 }
 
 /// Deduplicate paths so nested entries (e.g. `pkg` and `pkg/sub`) are never
@@ -651,6 +663,17 @@ impl ProjectLayout {
         !self.placement.is_wrapped()
     }
 
+    // Path accessors — which one to use:
+    // - `python_dir()`: root of the Python source tree (for `.pth`, copying
+    //   `python_package_dirs()`, and sdist path computation).
+    // - `editable_extension_dir()`: on-disk target for compiled extensions and
+    //   generated bindings during editable installs (`InPackage` only; `None`
+    //   for `Wrapped` and `TopLevel` so they install into the editable wheel).
+    // - `editable_include_dir(target)`: on-disk target for an editable `OUT_DIR`
+    //   include (routes into `python_dir` for `InPackage`, and for `TopLevel`
+    //   only when `target` lands inside a listed `python-packages` directory;
+    //   everything else installs into the editable wheel).
+
     /// Root directory for Python sources, if the project has Python packages.
     ///
     /// Returns `None` for pure-Rust projects with no Python packages (callers
@@ -674,14 +697,32 @@ impl ProjectLayout {
             .map_or(&[], PythonLayout::top_level_stubs)
     }
 
-    /// Directory where `OUT_DIR` includes are written during editable installs.
+    /// On-disk base directory for an editable `OUT_DIR` include whose wheel
+    /// destination is `target`.
     ///
-    /// Returns `Some(python_dir)` for mixed layouts (`InPackage` and `TopLevel`),
-    /// and `None` for `Wrapped` projects (even when extra `python-packages` are
-    /// configured) so editable builds never write generated files into the
-    /// project root where they could flip `Wrapped` to `InPackage`.
-    pub fn editable_python_dir(&self) -> Option<&Path> {
-        self.is_mixed().then(|| self.python_dir()).flatten()
+    /// - [`ExtensionPlacement::InPackage`]: returns `Some(python_dir)`.
+    /// - [`ExtensionPlacement::TopLevel`]: returns `Some(python_dir)` only when
+    ///   `target` falls inside one of `python_package_dirs()` (which Python
+    ///   imports from disk via `.pth`); targets outside listed packages
+    ///   (including `<extension_name>/...`) return `None` so they go into the
+    ///   editable wheel archive and cannot create a directory under `python_dir`
+    ///   that flips layout on subsequent builds.
+    /// - [`ExtensionPlacement::Wrapped`]: returns `None` (install into the
+    ///   editable wheel archive).
+    pub fn editable_include_dir(&self, target: &Path) -> Option<&Path> {
+        let py = self.python.as_ref()?;
+        match &self.placement {
+            ExtensionPlacement::Wrapped => None,
+            ExtensionPlacement::InPackage(_) => Some(py.python_dir()),
+            ExtensionPlacement::TopLevel => {
+                let candidate = normalize_lexical(&py.python_dir().join(target));
+                let inside_listed_pkg = py
+                    .package_dirs()
+                    .iter()
+                    .any(|pkg| pkg.is_dir() && candidate.starts_with(pkg));
+                inside_listed_pkg.then_some(py.python_dir())
+            }
+        }
     }
 
     /// Directory where compiled extension artifacts and generated binding files
@@ -1294,6 +1335,17 @@ module-name = "_native"
         let norm_src = root.join("src").normalize().unwrap().into_path_buf();
         assert_eq!(layout.python_dir(), Some(norm_src.as_path()));
         assert_eq!(layout.editable_extension_dir(), None);
+        // Editable OUT_DIR includes: targets inside a listed package write to
+        // `python_dir`, while targets under `<ext>/` or root go into the wheel.
+        assert_eq!(
+            layout.editable_include_dir(Path::new("my_pkg/gen.py")),
+            Some(norm_src.as_path())
+        );
+        assert_eq!(
+            layout.editable_include_dir(Path::new("_native/gen.py")),
+            None
+        );
+        assert_eq!(layout.editable_include_dir(Path::new("notice.txt")), None);
         assert_eq!(layout.python_package_dirs(), &[norm_src.join("my_pkg")]);
         assert_eq!(layout.top_level_stubs(), &[norm_src.join("_native.pyi")]);
 
@@ -1321,7 +1373,14 @@ module-name = "foo"
                 .unwrap();
         assert_eq!(compat_layout.placement, ExtensionPlacement::Wrapped);
         assert!(!compat_layout.is_mixed());
-        assert_eq!(compat_layout.editable_python_dir(), None);
+        assert_eq!(
+            compat_layout.editable_include_dir(Path::new("foo/gen.py")),
+            None
+        );
+        assert_eq!(
+            compat_layout.editable_include_dir(Path::new("pkg_a/gen.py")),
+            None
+        );
         assert_eq!(compat_layout.editable_extension_dir(), None);
         assert_eq!(compat_layout.module_dir(), Path::new("foo"));
         assert_eq!(
@@ -1497,5 +1556,22 @@ module-name = "_native"
                 .contains("refers to package `missing_pkg`, which does not exist"),
             "unexpected error: {dotted_err}"
         );
+    }
+
+    #[test]
+    fn normalize_lexical_handles_relative_parent_root_clamping_and_curdir() {
+        assert_eq!(
+            normalize_lexical(Path::new("../../x")),
+            Path::new("../../x")
+        );
+        assert_eq!(normalize_lexical(Path::new("../a/../b")), Path::new("../b"));
+        assert_eq!(normalize_lexical(Path::new("/a/../../x")), Path::new("/x"));
+        assert_eq!(
+            normalize_lexical(Path::new("./a/./b/../c")),
+            Path::new("a/c")
+        );
+        assert_eq!(normalize_lexical(Path::new(".")), Path::new("."));
+        assert_eq!(normalize_lexical(Path::new("a/..")), Path::new("."));
+        assert_eq!(normalize_lexical(Path::new("")), Path::new(""));
     }
 }

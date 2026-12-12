@@ -1,6 +1,6 @@
 use anyhow::Result;
 use fs_err as fs;
-use maturin::{BuildOptions, BuildOrchestrator, CargoOptions, PythonOptions, layout_stub_files};
+use maturin::{BuildOptions, BuildOrchestrator, CargoOptions, PythonOptions};
 use std::path::{Path, PathBuf};
 use tracing::instrument;
 
@@ -21,34 +21,16 @@ pub fn generate_stubs(
 
     let orchestrator = BuildOrchestrator::new(&build_context);
     let stubs = orchestrator.generate_stubs()?;
-    let project_layout = &build_context.project.project_layout;
-    let laid_out = layout_stub_files(project_layout, stubs);
+    let stub_layout = build_context.project.project_layout.stub_layout();
+    let laid_out = stub_layout.layout_generated_files(stubs);
 
-    // When writing a stub directory (pure Rust package or multi-file mixed stubs),
+    // When writing a stub directory (wrapped package or multi-file extension stubs),
     // clear any stale stub files in the target directory before writing.
-    let stale_dir = if project_layout.placement.is_wrapped() {
-        Some(output.join(project_layout.module_dir()))
-    } else if laid_out.len() > 1
-        || laid_out.keys().next().is_some_and(|p| {
-            p.starts_with(
-                project_layout
-                    .module_dir()
-                    .join(&project_layout.extension_name),
-            )
-        })
-    {
-        Some(
-            output
-                .join(project_layout.module_dir())
-                .join(&project_layout.extension_name),
-        )
-    } else {
-        None
-    };
-    if let Some(dir) = stale_dir
-        && dir.exists()
-    {
-        fs::remove_dir_all(&dir)?;
+    if let Some(rel_dir) = stub_layout.stale_directory(&laid_out) {
+        let dir = output.join(rel_dir);
+        if dir.exists() {
+            fs::remove_dir_all(&dir)?;
+        }
     }
 
     for (rel_path, content) in laid_out {

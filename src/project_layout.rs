@@ -5,7 +5,7 @@ use crate::{CargoToml, Metadata24, PyProjectToml};
 use anyhow::{Context, Result, bail, format_err};
 use cargo_metadata::{Metadata, MetadataCommand};
 use normpath::PathExt as _;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -140,6 +140,156 @@ impl ExtensionPlacement {
             Self::TopLevel if nest_in_mixed => PathBuf::from(extension_name),
             Self::TopLevel => PathBuf::new(),
         }
+    }
+}
+
+/// Resolved layout and precedence rules for an extension's type stub files.
+///
+/// Centralizes how generated and pre-existing `.pyi` / `py.typed` files map
+/// onto wheel-relative paths so binding generation, Python package filtering,
+/// `maturin generate-stubs`, and top-level stub discovery all agree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StubLayout {
+    /// Wrapped pure-Rust package: stubs live directly inside `<package_dir>/`
+    /// (`__init__.pyi`, submodule `.pyi` files, and `py.typed`).
+    Wrapped {
+        /// Wheel-relative wrapper package directory (`<extension_name>`).
+        package_dir: PathBuf,
+    },
+    /// In-package or top-level extension: a single `__init__.pyi` is inlined as
+    /// `<module_file>` (`<module_dir>/<ext>.pyi`), while multi-file stubs live
+    /// inside `<package_dir>/` (`<module_dir>/<ext>/`).
+    Extension {
+        /// Wheel-relative single-file stub path (`<module_dir>/<ext>.pyi`).
+        module_file: PathBuf,
+        /// Wheel-relative multi-file stub directory (`<module_dir>/<ext>`).
+        package_dir: PathBuf,
+    },
+}
+
+impl StubLayout {
+    pub(crate) fn from_placement(placement: &ExtensionPlacement, extension_name: &str) -> Self {
+        let module_dir = placement.wheel_dir(extension_name);
+        match placement {
+            ExtensionPlacement::Wrapped => Self::Wrapped {
+                package_dir: module_dir,
+            },
+            ExtensionPlacement::InPackage(_) | ExtensionPlacement::TopLevel => Self::Extension {
+                module_file: module_dir.join(format!("{extension_name}.pyi")),
+                package_dir: module_dir.join(extension_name),
+            },
+        }
+    }
+
+    /// Returns `true` if `wheel_relative_path` is a pre-existing extension stub
+    /// that would be replaced when automatic stub generation is enabled, while
+    /// leaving unrelated package files and stubs untouched.
+    pub fn contains_stub(&self, wheel_relative_path: &Path) -> bool {
+        let is_pyi = wheel_relative_path.extension().and_then(|e| e.to_str()) == Some("pyi");
+        match self {
+            Self::Wrapped { package_dir } => {
+                wheel_relative_path.starts_with(package_dir)
+                    && (is_pyi
+                        || (wheel_relative_path.file_name().and_then(|n| n.to_str())
+                            == Some("py.typed")
+                            && wheel_relative_path.parent() == Some(package_dir.as_path())))
+            }
+            Self::Extension {
+                module_file,
+                package_dir,
+            } => {
+                is_pyi
+                    && (wheel_relative_path == module_file
+                        || wheel_relative_path.starts_with(package_dir))
+            }
+        }
+    }
+
+    /// Map raw introspected stub files (keyed relative to the extension package
+    /// root) onto their final wheel / output-relative paths.
+    pub fn layout_generated_files(
+        &self,
+        mut stubs: HashMap<PathBuf, String>,
+    ) -> HashMap<PathBuf, String> {
+        let mut laid_out = HashMap::with_capacity(stubs.len());
+        match self {
+            Self::Wrapped { package_dir } => {
+                for (path, stub_content) in stubs {
+                    laid_out.insert(package_dir.join(path), stub_content);
+                }
+            }
+            Self::Extension {
+                module_file,
+                package_dir,
+            } => {
+                if stubs.len() == 1
+                    && let Some(init_stub_content) = stubs.remove(Path::new("__init__.pyi"))
+                {
+                    laid_out.insert(module_file.clone(), init_stub_content);
+                } else {
+                    for (path, stub_content) in stubs {
+                        laid_out.insert(package_dir.join(path), stub_content);
+                    }
+                }
+            }
+        }
+        laid_out
+    }
+
+    /// Return the wheel/output-relative stub directory whose stale files should
+    /// be cleared before writing `laid_out` stubs to disk (used by
+    /// `maturin generate-stubs`).
+    pub fn stale_directory(&self, laid_out: &HashMap<PathBuf, String>) -> Option<&Path> {
+        match self {
+            Self::Wrapped { package_dir } => Some(package_dir.as_path()),
+            Self::Extension { package_dir, .. } => {
+                if laid_out.len() > 1
+                    || laid_out
+                        .keys()
+                        .next()
+                        .is_some_and(|p| p.starts_with(package_dir))
+                {
+                    Some(package_dir.as_path())
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Discover pre-existing top-level stub files (`<ext>.pyi` and `.pyi` /
+    /// `py.typed` files under a non-package `<ext>/` directory) not already
+    /// covered by `package_dirs`.
+    pub(crate) fn discover_top_level_stubs(
+        &self,
+        python_root: &Path,
+        package_dirs: &[PathBuf],
+    ) -> Vec<PathBuf> {
+        let Self::Extension {
+            module_file,
+            package_dir,
+        } = self
+        else {
+            return Vec::new();
+        };
+        let mut stubs = Vec::new();
+        let stub_file = python_root.join(module_file);
+        if stub_file.is_file()
+            && !package_dirs
+                .iter()
+                .any(|p| p == &stub_file || stub_file.starts_with(p))
+        {
+            stubs.push(stub_file);
+        }
+        let stub_dir = python_root.join(package_dir);
+        if stub_dir.is_dir()
+            && !package_dirs
+                .iter()
+                .any(|p| p == &stub_dir || stub_dir.starts_with(p))
+        {
+            stubs.extend(collect_stub_files(&stub_dir));
+        }
+        stubs
     }
 }
 
@@ -721,6 +871,11 @@ impl ProjectLayout {
             .artifact_dir(&self.extension_name, nest_in_mixed)
     }
 
+    /// Layout and precedence rules for this extension's type stub files.
+    pub fn stub_layout(&self) -> StubLayout {
+        StubLayout::from_placement(&self.placement, &self.extension_name)
+    }
+
     pub(crate) fn resolve_from_pyproject(
         project_root: &Path,
         module_name: &str,
@@ -1017,23 +1172,8 @@ fn resolve_python_layout(
         // Pre-discover top-level stubs (`<ext>.pyi` and `.pyi`/`py.typed`
         // files under a non-package `<ext>/` dir), excluding any already
         // covered by `package_dirs`.
-        let mut stubs = Vec::new();
-        let stub_file = python_root.join(format!("{}.pyi", module.extension));
-        if stub_file.is_file()
-            && !package_dirs
-                .iter()
-                .any(|p| p == &stub_file || stub_file.starts_with(p))
-        {
-            stubs.push(stub_file);
-        }
-        if module_pkg_path.is_dir()
-            && !package_dirs
-                .iter()
-                .any(|p| p == &module_pkg_path || module_pkg_path.starts_with(p))
-        {
-            stubs.extend(collect_stub_files(&module_pkg_path));
-        }
-        stubs
+        StubLayout::from_placement(placement, module.extension)
+            .discover_top_level_stubs(&python_root, &package_dirs)
     } else {
         Vec::new()
     };
@@ -2015,6 +2155,76 @@ module-name = "_native"
             .unwrap()
             .placement,
             ExtensionPlacement::Wrapped
+        );
+    }
+
+    #[test]
+    fn stub_layout_maps_filters_and_finds_stale_dirs_across_placements() {
+        let single = || HashMap::from([(PathBuf::from("__init__.pyi"), "a: int\n".to_string())]);
+        let multi = || {
+            HashMap::from([
+                (PathBuf::from("__init__.pyi"), "a: int\n".to_string()),
+                (PathBuf::from("sub.pyi"), "b: int\n".to_string()),
+            ])
+        };
+
+        // 1. Wrapped
+        let wrapped = StubLayout::from_placement(&ExtensionPlacement::Wrapped, "_native");
+        assert!(wrapped.contains_stub(Path::new("_native/__init__.pyi")));
+        assert!(wrapped.contains_stub(Path::new("_native/sub.pyi")));
+        assert!(wrapped.contains_stub(Path::new("_native/py.typed")));
+        assert!(!wrapped.contains_stub(Path::new("_native/sub/py.typed")));
+        assert!(!wrapped.contains_stub(Path::new("_native/__init__.py")));
+        assert!(!wrapped.contains_stub(Path::new("other/__init__.pyi")));
+
+        let wrapped_single = wrapped.layout_generated_files(single());
+        assert!(wrapped_single.contains_key(Path::new("_native/__init__.pyi")));
+        assert_eq!(
+            wrapped.stale_directory(&wrapped_single),
+            Some(Path::new("_native"))
+        );
+
+        // 2. InPackage
+        let in_pkg = StubLayout::from_placement(
+            &ExtensionPlacement::InPackage(PathBuf::from("my_pkg")),
+            "_native",
+        );
+        assert!(in_pkg.contains_stub(Path::new("my_pkg/_native.pyi")));
+        assert!(in_pkg.contains_stub(Path::new("my_pkg/_native/__init__.pyi")));
+        assert!(in_pkg.contains_stub(Path::new("my_pkg/_native/sub.pyi")));
+        assert!(!in_pkg.contains_stub(Path::new("my_pkg/_native/py.typed")));
+        assert!(!in_pkg.contains_stub(Path::new("my_pkg/__init__.pyi")));
+
+        let in_pkg_single = in_pkg.layout_generated_files(single());
+        assert!(in_pkg_single.contains_key(Path::new("my_pkg/_native.pyi")));
+        assert_eq!(in_pkg.stale_directory(&in_pkg_single), None);
+
+        let in_pkg_multi = in_pkg.layout_generated_files(multi());
+        assert!(in_pkg_multi.contains_key(Path::new("my_pkg/_native/__init__.pyi")));
+        assert!(in_pkg_multi.contains_key(Path::new("my_pkg/_native/sub.pyi")));
+        assert_eq!(
+            in_pkg.stale_directory(&in_pkg_multi),
+            Some(Path::new("my_pkg/_native"))
+        );
+
+        // 3. TopLevel
+        let top_level = StubLayout::from_placement(&ExtensionPlacement::TopLevel, "_native");
+        assert!(top_level.contains_stub(Path::new("_native.pyi")));
+        assert!(top_level.contains_stub(Path::new("_native/__init__.pyi")));
+        assert!(top_level.contains_stub(Path::new("_native/sub.pyi")));
+        assert!(!top_level.contains_stub(Path::new("_native/py.typed")));
+        assert!(!top_level.contains_stub(Path::new("my_pkg/__init__.pyi")));
+
+        let top_single = top_level.layout_generated_files(single());
+        assert!(top_single.contains_key(Path::new("_native.pyi")));
+        assert_eq!(top_level.stale_directory(&top_single), None);
+
+        let top_multi = top_level.layout_generated_files(multi());
+        assert!(top_multi.contains_key(Path::new("_native/__init__.pyi")));
+        assert!(top_multi.contains_key(Path::new("_native/sub.pyi")));
+        assert_eq!(
+            top_level.stale_directory(&top_multi),
+            Some(Path::new("_native"))
         );
     }
 }

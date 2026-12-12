@@ -110,35 +110,15 @@ fn ext_suffix(
 /// Map raw introspected stub files (keyed relative to the extension package root)
 /// onto their final wheel / output paths according to `project_layout`.
 ///
-/// - For mixed Python/Rust projects: a single `__init__.pyi` is inlined as
+/// - For wrapped pure-Rust projects: stubs are placed directly under `<module_dir>/`.
+/// - For in-package and top-level extensions: a single `__init__.pyi` is inlined as
 ///   `<module_dir>/<extension_name>.pyi`; multi-file stubs go under
 ///   `<module_dir>/<extension_name>/`.
-/// - For pure Rust projects: stubs are placed directly under `<module_dir>/`.
 pub fn layout_stub_files(
     project_layout: &ProjectLayout,
-    mut stubs: HashMap<PathBuf, String>,
+    stubs: HashMap<PathBuf, String>,
 ) -> HashMap<PathBuf, String> {
-    let module_dir = project_layout.module_dir();
-    let ext_name = &project_layout.extension_name;
-    let mut laid_out = HashMap::with_capacity(stubs.len());
-    if project_layout.placement.is_wrapped() {
-        for (path, stub_content) in stubs {
-            laid_out.insert(module_dir.join(path), stub_content);
-        }
-    } else if stubs.len() == 1
-        && let Some(init_stub_content) = stubs.remove(Path::new("__init__.pyi"))
-    {
-        laid_out.insert(
-            module_dir.join(format!("{ext_name}.pyi")),
-            init_stub_content,
-        );
-    } else {
-        let output_dir = module_dir.join(ext_name);
-        for (path, stub_content) in stubs {
-            laid_out.insert(output_dir.join(path), stub_content);
-        }
-    }
-    laid_out
+    project_layout.stub_layout().layout_generated_files(stubs)
 }
 
 impl<'a> BindingGenerator for Pyo3BindingGenerator<'a> {

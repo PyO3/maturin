@@ -109,8 +109,15 @@ impl StubLayout {
 
     /// Write introspected stub files to `output` on disk, cleaning only stale
     /// `.pyi` files and pruning directories emptied by their removal while
-    /// preserving unrelated files, directory symlinks, and any paths in
+    /// preserving unrelated files, symlinks, and exact paths in
     /// `protected_paths`.
+    ///
+    /// Protection is exact-path only: it keeps entries listed in
+    /// `python-packages` existing on disk so subsequent `pyproject.toml`
+    /// resolution stays valid (stale `.pyi` files inside a listed stub
+    /// directory are still cleaned, while the directory itself is not pruned).
+    /// Fails before mutating disk if a stale `.pyi` file is listed in
+    /// `protected_paths` or if any write target traverses a symlink.
     pub(crate) fn write_to_dir(
         &self,
         output: &Path,
@@ -119,10 +126,16 @@ impl StubLayout {
     ) -> Result<()> {
         let laid_out = self.layout_generated_files(stubs);
 
+        let mut target_paths: Vec<&Path> = laid_out.keys().map(PathBuf::as_path).collect();
+        target_paths.sort();
+        for rel_path in target_paths {
+            self.check_no_symlink_target(output, rel_path)?;
+        }
+
         let stale_file = self
             .stale_file(&laid_out)
             .map(|rel| output.join(rel))
-            .filter(|path| path.is_file());
+            .filter(|path| path.symlink_metadata().is_ok_and(|m| m.is_file()));
         let stale_dir = output.join(&self.package_dir);
         let mut stale_dir_files = Vec::new();
         if stale_dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
@@ -132,7 +145,9 @@ impl StubLayout {
                     && entry.path().extension().and_then(|e| e.to_str()) == Some("pyi")
                 {
                     let path = entry.into_path();
-                    let rel = path.strip_prefix(output).unwrap_or(&path);
+                    let rel = path
+                        .strip_prefix(output)
+                        .expect("WalkDir entry under stale_dir is prefixed by output");
                     if !laid_out.contains_key(rel) {
                         stale_dir_files.push(path);
                     }
@@ -143,8 +158,9 @@ impl StubLayout {
         for stale_path in stale_file.iter().chain(stale_dir_files.iter()) {
             if is_protected_path(stale_path, protected_paths) {
                 bail!(
-                    "Cannot remove stale stub file `{}` because it is configured in `python-packages`. \
-                     Remove the entry from `python-packages` in pyproject.toml and re-run `maturin generate-stubs`.",
+                    "Cannot remove stale stub file `{}` because it is listed directly in `python-packages`, \
+                     so deleting it would break subsequent builds. Remove the entry from `python-packages` \
+                     in pyproject.toml and re-run `maturin generate-stubs`.",
                     stale_path.display()
                 );
             }
@@ -169,6 +185,41 @@ impl StubLayout {
         }
         Ok(())
     }
+
+    /// Reject writing a generated stub when the target file itself, or (for
+    /// files under `self.package_dir`) `self.package_dir` or any subdirectory
+    /// inside it, is a symlink. Ancestors above `self.package_dir` / the
+    /// target file (such as `output` or a symlinked monorepo package) are
+    /// intentionally allowed.
+    fn check_no_symlink_target(&self, output: &Path, rel_path: &Path) -> Result<()> {
+        let full_target = output.join(rel_path);
+        if let Ok(sub_rel) = rel_path.strip_prefix(&self.package_dir) {
+            let mut cursor = output.join(&self.package_dir);
+            reject_if_symlink(&cursor, &full_target)?;
+            for component in sub_rel.components() {
+                cursor.push(component);
+                reject_if_symlink(&cursor, &full_target)?;
+            }
+        } else {
+            reject_if_symlink(&full_target, &full_target)?;
+        }
+        Ok(())
+    }
+}
+
+fn reject_if_symlink(path: &Path, target: &Path) -> Result<()> {
+    if path
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        bail!(
+            "Refusing to write generated stub `{}` through symlink `{}`. \
+             Remove or replace the symlink before running `maturin generate-stubs`.",
+            target.display(),
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 fn is_protected_path(path: &Path, protected_paths: &[&Path]) -> bool {

@@ -1146,7 +1146,7 @@ fn write_stubs_preserves_unrelated_files_inside_extension_dir() {
 
 #[cfg(unix)]
 #[test]
-fn write_stubs_does_not_follow_directory_symlinks_during_cleanup() {
+fn write_stubs_does_not_follow_symlinks_during_cleanup_or_write() {
     use std::os::unix::fs::symlink;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -1168,7 +1168,8 @@ fn write_stubs_does_not_follow_directory_symlinks_during_cleanup() {
     let layout =
         ProjectLayout::resolve_from_pyproject(root, "my_pkg._native", Some(&pyproject)).unwrap();
 
-    // Single-file stub cleanup must not traverse into the symlinked directory.
+    // 1. Symlinked `<ext>/` dir + single-file output: cleanup skips the symlink,
+    //    leaves outside files untouched, and writes `my_pkg/_native.pyi`.
     layout
         .write_stubs(&py_dir, single_stub("x: int\n"))
         .unwrap();
@@ -1177,7 +1178,96 @@ fn write_stubs_does_not_follow_directory_symlinks_during_cleanup() {
         "KEEP: int\n"
     );
     assert!(py_dir.join("my_pkg/_native").is_symlink());
+    assert_eq!(
+        fs::read_to_string(py_dir.join("my_pkg/_native.pyi")).unwrap(),
+        "x: int\n"
+    );
+
+    // 2. Symlinked `<ext>/` dir + multi-file output: refuses before deleting
+    //    `my_pkg/_native.pyi` or writing through the symlink into `outside`.
+    let err = layout
+        .write_stubs(&py_dir, multi_stubs("sub.pyi"))
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("through symlink"),
+        "unexpected error: {err}"
+    );
+    assert!(!outside.join("__init__.pyi").exists());
+    assert!(!outside.join("sub.pyi").exists());
+    assert_eq!(
+        fs::read_to_string(outside.join("handwritten.pyi")).unwrap(),
+        "KEEP: int\n"
+    );
+    assert_eq!(
+        fs::read_to_string(py_dir.join("my_pkg/_native.pyi")).unwrap(),
+        "x: int\n"
+    );
+
+    // 3. Real `<ext>/` dir containing a symlinked `.pyi` file:
+    //    multi-file output refuses to overwrite through the file symlink and
+    //    leaves existing stale files untouched.
+    fs::remove_file(py_dir.join("my_pkg/_native")).unwrap();
+    fs::create_dir_all(py_dir.join("my_pkg/_native")).unwrap();
+    symlink(
+        outside.join("handwritten.pyi"),
+        py_dir.join("my_pkg/_native/__init__.pyi"),
+    )
+    .unwrap();
+    let err = layout
+        .write_stubs(&py_dir, multi_stubs("sub.pyi"))
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("through symlink"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        fs::read_to_string(outside.join("handwritten.pyi")).unwrap(),
+        "KEEP: int\n"
+    );
+    assert!(!py_dir.join("my_pkg/_native/sub.pyi").exists());
     assert!(py_dir.join("my_pkg/_native.pyi").is_file());
+
+    // 4. Symlinked `<ext>.pyi` file (pointing to an existing file):
+    //    - single-file output refuses to write through the symlink;
+    //    - multi-file output does not delete the symlink during cleanup.
+    fs::remove_dir_all(py_dir.join("my_pkg/_native")).unwrap();
+    fs::remove_file(py_dir.join("my_pkg/_native.pyi")).unwrap();
+    symlink(
+        outside.join("handwritten.pyi"),
+        py_dir.join("my_pkg/_native.pyi"),
+    )
+    .unwrap();
+    let err = layout
+        .write_stubs(&py_dir, single_stub("overwrite: int\n"))
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("through symlink"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        fs::read_to_string(outside.join("handwritten.pyi")).unwrap(),
+        "KEEP: int\n"
+    );
+    layout.write_stubs(&py_dir, multi_stubs("sub.pyi")).unwrap();
+    assert!(py_dir.join("my_pkg/_native.pyi").is_symlink());
+    assert!(py_dir.join("my_pkg/_native/__init__.pyi").is_file());
+    assert!(py_dir.join("my_pkg/_native/sub.pyi").is_file());
+
+    // 5. Dangling `<ext>.pyi` symlink + single-file output: refuses without
+    //    creating the dangling target or deleting existing multi-file stubs.
+    fs::remove_file(py_dir.join("my_pkg/_native.pyi")).unwrap();
+    let dangling_target = outside.join("dangling.pyi");
+    symlink(&dangling_target, py_dir.join("my_pkg/_native.pyi")).unwrap();
+    let err = layout
+        .write_stubs(&py_dir, single_stub("dangling: int\n"))
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("through symlink"),
+        "unexpected error: {err}"
+    );
+    assert!(!dangling_target.exists());
+    assert!(py_dir.join("my_pkg/_native/__init__.pyi").is_file());
+    assert!(py_dir.join("my_pkg/_native/sub.pyi").is_file());
 }
 
 #[test]

@@ -257,8 +257,10 @@ impl ProjectLayout {
     }
 
     /// Write introspected stub files to `output` according to this layout,
-    /// removing stale `.pyi` files while preserving unrelated files and paths
-    /// referenced by `python-packages`.
+    /// removing stale `.pyi` files while preserving unrelated files, symlinks,
+    /// and the exact paths listed in `python-packages` (so subsequent
+    /// `pyproject.toml` resolution stays valid; stale `.pyi` files inside a
+    /// listed stub directory are still cleaned).
     pub fn write_stubs(&self, output: &Path, stubs: HashMap<PathBuf, String>) -> Result<()> {
         let protected: Vec<&Path> = self
             .python
@@ -266,7 +268,6 @@ impl ProjectLayout {
             .map(|py| {
                 py.configured_packages()
                     .iter()
-                    .chain(py.package_dirs().iter())
                     .map(PathBuf::as_path)
                     .collect()
             })

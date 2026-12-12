@@ -256,11 +256,9 @@ impl ProjectLayout {
         StubLayout::from_placement(&self.placement, &self.extension_name)
     }
 
-    /// Write introspected stub files to `output` according to this layout,
-    /// removing stale `.pyi` files while preserving unrelated files, symlinks,
-    /// and the exact paths listed in `python-packages` (so subsequent
-    /// `pyproject.toml` resolution stays valid; stale `.pyi` files inside a
-    /// listed stub directory are still cleaned).
+    /// Write introspected stubs with a generated header to `output`. Requested
+    /// paths are replaced even without a header. Cleanup removes only obsolete
+    /// stubs with the header and preserves symlinks and `python-packages` paths.
     pub fn write_stubs(&self, output: &Path, stubs: HashMap<PathBuf, String>) -> Result<()> {
         let protected = self
             .python

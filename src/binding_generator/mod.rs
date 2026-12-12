@@ -76,15 +76,29 @@ impl ArtifactTarget {
 pub(crate) struct GeneratorOutput {
     /// The path, relative to the archive root, where the built artifact/module
     /// should be installed
-    pub(crate) artifact_target: ArtifactTarget,
+    artifact_target: ArtifactTarget,
 
     /// In some cases, the source path of the artifact is altered
     /// (e.g. when the build output is an archive which needs to be unpacked)
-    pub(crate) artifact_source_override: Option<PathBuf>,
+    artifact_source_override: Option<PathBuf>,
 
     /// Additional files to be installed (e.g. __init__.py)
     /// The provided PathBuf should be relative to the archive root
-    pub(crate) additional_files: HashMap<PathBuf, ArchiveSource>,
+    additional_files: HashMap<PathBuf, ArchiveSource>,
+}
+
+#[cfg(test)]
+impl GeneratorOutput {
+    pub(crate) fn for_test(
+        artifact_target: ArtifactTarget,
+        additional_files: HashMap<PathBuf, ArchiveSource>,
+    ) -> Self {
+        Self {
+            artifact_target,
+            artifact_source_override: None,
+            additional_files,
+        }
+    }
 }
 
 enum InstallDest<'writer, 'base, W: ModuleWriterInternal> {

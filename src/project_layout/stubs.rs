@@ -132,24 +132,39 @@ impl StubLayout {
             self.check_no_symlink_target(output, rel_path)?;
         }
 
-        let stale_file = self
-            .stale_file(&laid_out)
-            .map(|rel| output.join(rel))
-            .filter(|path| path.symlink_metadata().is_ok_and(|m| m.is_file()));
+        let mut stale_file = None;
+        let mut skipped_stale_symlinks = Vec::new();
+        if let Some(rel) = self.stale_file(&laid_out) {
+            let path = output.join(rel);
+            if let Ok(meta) = path.symlink_metadata() {
+                if meta.is_file() {
+                    stale_file = Some(path);
+                } else if meta.file_type().is_symlink() {
+                    skipped_stale_symlinks.push(path);
+                }
+            }
+        }
         let stale_dir = output.join(&self.package_dir);
         let mut stale_dir_files = Vec::new();
         if stale_dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
             for entry in walkdir::WalkDir::new(&stale_dir).follow_root_links(false) {
                 let entry = entry?;
-                if entry.file_type().is_file()
-                    && entry.path().extension().and_then(|e| e.to_str()) == Some("pyi")
-                {
-                    let path = entry.into_path();
-                    let rel = path
-                        .strip_prefix(output)
-                        .expect("WalkDir entry under stale_dir is prefixed by output");
-                    if !laid_out.contains_key(rel) {
+                if entry.path().extension().and_then(|e| e.to_str()) != Some("pyi") {
+                    continue;
+                }
+                let file_type = entry.file_type();
+                if !file_type.is_file() && !file_type.is_symlink() {
+                    continue;
+                }
+                let path = entry.into_path();
+                let rel = path
+                    .strip_prefix(output)
+                    .expect("WalkDir entry under stale_dir is prefixed by output");
+                if !laid_out.contains_key(rel) {
+                    if file_type.is_file() {
                         stale_dir_files.push(path);
+                    } else {
+                        skipped_stale_symlinks.push(path);
                     }
                 }
             }
@@ -164,6 +179,13 @@ impl StubLayout {
                     stale_path.display()
                 );
             }
+        }
+
+        for symlink_path in &skipped_stale_symlinks {
+            crate::ui::warning!(
+                "⚠️  Warning: Skipping symlink `{}` during stale stub cleanup; remove it manually if it is no longer needed",
+                symlink_path.display()
+            );
         }
 
         if let Some(stale_file) = stale_file {

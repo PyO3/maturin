@@ -625,9 +625,10 @@ fn find_android_api_level_with_env(
     }
 
     // 3. Check if running on Android (e.g. Termux), then use clang's default target triple
-    let is_android = PlatformInfo::new()
-        .map(|info| info.release().to_string_lossy().contains("android"))
-        .unwrap_or(false);
+    let is_android = cfg!(target_os = "android")
+        || PlatformInfo::new()
+            .map(|info| info.release().to_string_lossy().contains("android"))
+            .unwrap_or(false);
     if is_android
         && let Ok(target_triple) = clang_target_triple()
         && let Some(api_level) = extract_android_api_level(&target_triple)

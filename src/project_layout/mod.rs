@@ -101,6 +101,15 @@ impl PythonLayout {
     }
 }
 
+/// Where a build artifact or generated file should be installed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallLocation<'a> {
+    /// Install into the wheel archive.
+    Archive,
+    /// Install directly into the Python source tree on disk (editable builds).
+    SourceTree(&'a Path),
+}
+
 /// Resolved layout of a maturin project (pure Rust or mixed Python/Rust) and
 /// whether it has wheel data.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,13 +138,11 @@ impl ProjectLayout {
     // Path accessors — which one to use:
     // - `python_dir()`: root of the Python source tree (for `.pth`, copying
     //   `python_package_dirs()`, and sdist path computation).
-    // - `editable_extension_dir()`: on-disk target for compiled extensions and
-    //   generated bindings during editable installs (`InPackage` only; `None`
-    //   for `Wrapped` and `TopLevel` so they install into the editable wheel).
-    // - `editable_include_dir(target)`: on-disk target for an editable `OUT_DIR`
-    //   include (routes into `python_dir` for `InPackage`, and for `TopLevel`
-    //   only when `target` lands inside a listed `python-packages` directory;
-    //   everything else installs into the editable wheel).
+    // - `extension_install_location(editable)`: where compiled extensions and
+    //   generated bindings go (`SourceTree` only for editable `InPackage`).
+    // - `include_install_location(editable, target)`: where an `OUT_DIR`
+    //   include goes (`SourceTree` for editable `InPackage`, or editable
+    //   `TopLevel` when `target` lands inside a listed `python-packages` dir).
 
     /// Root directory for Python sources, if the project has Python packages.
     ///
@@ -160,47 +167,63 @@ impl ProjectLayout {
             .map_or(&[], PythonLayout::top_level_stubs)
     }
 
-    /// On-disk base directory for an editable `OUT_DIR` include whose wheel
-    /// destination is `target`.
+    /// Where an `OUT_DIR` include file targeting `target` (wheel-relative) is
+    /// installed for this build.
     ///
-    /// - [`ExtensionPlacement::InPackage`]: returns `Some(python_dir)`.
-    /// - [`ExtensionPlacement::TopLevel`]: returns `Some(python_dir)` only when
-    ///   `target` falls inside one of `python_package_dirs()` (which Python
-    ///   imports from disk via `.pth`); targets outside listed packages
-    ///   (including `<extension_name>/...`) return `None` so they go into the
-    ///   editable wheel archive and cannot create a directory under `python_dir`
-    ///   that flips layout on subsequent builds.
-    /// - [`ExtensionPlacement::Wrapped`]: returns `None` (install into the
-    ///   editable wheel archive).
-    pub fn editable_include_dir(&self, target: &Path) -> Option<&Path> {
-        let py = self.python.as_ref()?;
+    /// - Non-editable builds or [`ExtensionPlacement::Wrapped`]:
+    ///   [`InstallLocation::Archive`].
+    /// - Editable [`ExtensionPlacement::InPackage`]:
+    ///   [`InstallLocation::SourceTree`].
+    /// - Editable [`ExtensionPlacement::TopLevel`]:
+    ///   [`InstallLocation::SourceTree`] only when `target` falls inside one of
+    ///   `python_package_dirs()` (which Python imports from disk via `.pth`);
+    ///   targets outside listed packages (including `<extension_name>/...`)
+    ///   return [`InstallLocation::Archive`] so they cannot create a directory
+    ///   under `python_dir` that flips layout on subsequent builds.
+    pub fn include_install_location(&self, editable: bool, target: &Path) -> InstallLocation<'_> {
+        if !editable {
+            return InstallLocation::Archive;
+        }
+        let Some(py) = self.python.as_ref() else {
+            return InstallLocation::Archive;
+        };
         match &self.placement {
-            ExtensionPlacement::Wrapped => None,
-            ExtensionPlacement::InPackage(_) => Some(py.python_dir()),
+            ExtensionPlacement::Wrapped => InstallLocation::Archive,
+            ExtensionPlacement::InPackage(_) => InstallLocation::SourceTree(py.python_dir()),
             ExtensionPlacement::TopLevel => {
                 let candidate = normalize_lexical(&py.python_dir().join(target));
                 let inside_listed_pkg = py
                     .package_dirs()
                     .iter()
                     .any(|pkg| pkg.is_dir() && candidate.starts_with(pkg));
-                inside_listed_pkg.then_some(py.python_dir())
+                if inside_listed_pkg {
+                    InstallLocation::SourceTree(py.python_dir())
+                } else {
+                    InstallLocation::Archive
+                }
             }
         }
     }
 
-    /// Directory where compiled extension artifacts and generated binding files
-    /// are written during editable installs.
+    /// Where compiled extension artifacts and generated binding files are
+    /// installed for this build.
     ///
-    /// Returns `Some(python_dir)` only when the extension lives inside a Python
-    /// package ([`ExtensionPlacement::InPackage`]), so Python imports it from
-    /// the editable package directory. For [`ExtensionPlacement::Wrapped`] and
-    /// [`ExtensionPlacement::TopLevel`], returns `None` so the extension (and
-    /// any generated stubs / CFFI / UniFFI wrapper package) is installed into
-    /// the editable wheel archive without polluting `python_dir`.
-    pub fn editable_extension_dir(&self) -> Option<&Path> {
+    /// Returns [`InstallLocation::SourceTree`] only for editable builds where
+    /// the extension lives inside a Python package ([`ExtensionPlacement::InPackage`]),
+    /// so Python imports it from the editable package directory. Non-editable
+    /// builds, [`ExtensionPlacement::Wrapped`], and [`ExtensionPlacement::TopLevel`]
+    /// return [`InstallLocation::Archive`] so the extension (and any generated
+    /// stubs / CFFI / UniFFI wrapper package) goes into the wheel archive
+    /// without polluting `python_dir`.
+    pub fn extension_install_location(&self, editable: bool) -> InstallLocation<'_> {
+        if !editable {
+            return InstallLocation::Archive;
+        }
         match (&self.placement, &self.python) {
-            (ExtensionPlacement::InPackage(_), Some(py)) => Some(py.python_dir()),
-            _ => None,
+            (ExtensionPlacement::InPackage(_), Some(py)) => {
+                InstallLocation::SourceTree(py.python_dir())
+            }
+            _ => InstallLocation::Archive,
         }
     }
 

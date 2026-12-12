@@ -348,18 +348,28 @@ module-name = "_native"
     assert_eq!(layout.generated_package_dir(), Path::new("_native"));
     let norm_src = root.join("src").normalize().unwrap().into_path_buf();
     assert_eq!(layout.python_dir(), Some(norm_src.as_path()));
-    assert_eq!(layout.editable_extension_dir(), None);
+    assert_eq!(
+        layout.extension_install_location(true),
+        InstallLocation::Archive
+    );
     // Editable OUT_DIR includes: targets inside a listed package write to
     // `python_dir`, while targets under `<ext>/` or root go into the wheel.
     assert_eq!(
-        layout.editable_include_dir(Path::new("my_pkg/gen.py")),
-        Some(norm_src.as_path())
+        layout.include_install_location(true, Path::new("my_pkg/gen.py")),
+        InstallLocation::SourceTree(norm_src.as_path())
     );
     assert_eq!(
-        layout.editable_include_dir(Path::new("_native/gen.py")),
-        None
+        layout.include_install_location(false, Path::new("my_pkg/gen.py")),
+        InstallLocation::Archive
     );
-    assert_eq!(layout.editable_include_dir(Path::new("notice.txt")), None);
+    assert_eq!(
+        layout.include_install_location(true, Path::new("_native/gen.py")),
+        InstallLocation::Archive
+    );
+    assert_eq!(
+        layout.include_install_location(true, Path::new("notice.txt")),
+        InstallLocation::Archive
+    );
     assert_eq!(layout.python_package_dirs(), &[norm_src.join("my_pkg")]);
     assert_eq!(layout.top_level_stubs(), &[norm_src.join("_native.pyi")]);
 
@@ -388,14 +398,17 @@ module-name = "foo"
     assert_eq!(compat_layout.placement, ExtensionPlacement::Wrapped);
     assert!(compat_layout.has_python_packages());
     assert_eq!(
-        compat_layout.editable_include_dir(Path::new("foo/gen.py")),
-        None
+        compat_layout.include_install_location(true, Path::new("foo/gen.py")),
+        InstallLocation::Archive
     );
     assert_eq!(
-        compat_layout.editable_include_dir(Path::new("pkg_a/gen.py")),
-        None
+        compat_layout.include_install_location(true, Path::new("pkg_a/gen.py")),
+        InstallLocation::Archive
     );
-    assert_eq!(compat_layout.editable_extension_dir(), None);
+    assert_eq!(
+        compat_layout.extension_install_location(true),
+        InstallLocation::Archive
+    );
     assert_eq!(compat_layout.module_dir(), Path::new("foo"));
     assert_eq!(
         compat_layout.python_package_dirs(),
@@ -481,14 +494,20 @@ module-name = "_ext"
     assert!(nested_py_layout.has_python_packages());
     assert_eq!(nested_py_layout.placement, ExtensionPlacement::TopLevel);
     assert_eq!(nested_py_layout.module_dir(), Path::new(""));
-    assert_eq!(nested_py_layout.editable_extension_dir(), None);
+    assert_eq!(
+        nested_py_layout.extension_install_location(true),
+        InstallLocation::Archive
+    );
 
     // 4. Layout stays stable after multi-file stubs (even alongside `.DS_Store`
     //    or editor swap files) exist in `python_dir`; only the stub files are
     //    surfaced for packaging.
     let before_stubs =
         ProjectLayout::resolve_from_pyproject(root, "_native", Some(&pyproject)).unwrap();
-    assert_eq!(before_stubs.editable_extension_dir(), None);
+    assert_eq!(
+        before_stubs.extension_install_location(true),
+        InstallLocation::Archive
+    );
     fs::create_dir_all(root.join("src/_native")).unwrap();
     fs::write(
         root.join("src/_native/__init__.pyi"),

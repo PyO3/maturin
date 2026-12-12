@@ -169,8 +169,8 @@ include = [
     );
     assert_eq!(after_disk_stubs.module_dir(), before.module_dir());
     assert_eq!(
-        after_disk_stubs.editable_extension_dir(),
-        before.editable_extension_dir()
+        after_disk_stubs.extension_install_location(true),
+        before.extension_install_location(true)
     );
     assert_eq!(after_disk_stubs.top_level_stubs().len(), 2);
     let second_editable = project.build_editable_with_stubs("_native", sample_stub_files());

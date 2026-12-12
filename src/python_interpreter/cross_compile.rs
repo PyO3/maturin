@@ -595,8 +595,8 @@ mod tests {
 
         let arm_target = Target::from_resolved_target_triple("aarch64-unknown-linux-gnu").unwrap();
         assert_eq!(
-            find_sysconfigdata(dir.path(), &arm_target).unwrap(),
-            fs::canonicalize(&arm_file).unwrap()
+            dunce::canonicalize(find_sysconfigdata(dir.path(), &arm_target).unwrap()).unwrap(),
+            dunce::canonicalize(&arm_file).unwrap()
         );
 
         // Also test multi-arch disambiguation under lib/python3.12/
@@ -611,8 +611,8 @@ mod tests {
         let arm_file2 = lib_dir.join("_sysconfigdata__linux_aarch64-linux-gnu.py");
         fs::write(&arm_file2, "").unwrap();
         assert_eq!(
-            find_sysconfigdata(dir2.path(), &arm_target).unwrap(),
-            fs::canonicalize(&arm_file2).unwrap()
+            dunce::canonicalize(find_sysconfigdata(dir2.path(), &arm_target).unwrap()).unwrap(),
+            dunce::canonicalize(&arm_file2).unwrap()
         );
     }
 }

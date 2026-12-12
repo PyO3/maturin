@@ -126,7 +126,8 @@ mod tests {
             unpack_sdist_for_build(&mut build_options, Some(false)).unwrap();
         assert!(sdist_path.is_file());
         assert_eq!(build_options.output.out, Some(target_dir.join("wheels")));
-        let unpacked_manifest = build_options.cargo.manifest_path.as_ref().unwrap();
+        let unpacked_manifest =
+            dunce::canonicalize(build_options.cargo.manifest_path.as_ref().unwrap()).unwrap();
         let unpacked_root = dunce::canonicalize(unpacked._tmpdir.path()).unwrap();
         assert!(unpacked_manifest.starts_with(&unpacked_root));
     }

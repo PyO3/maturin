@@ -174,6 +174,10 @@ _my_project.cpython-312-x86_64-linux-gnu.so
 _my_project.pyi  # optional hand-written or generated stub
 ```
 
+> **Note**
+>
+> Type stubs for a top-level single-file module (`<ext>.pyi`) are outside PEP 561. Pyright uses them, but mypy ignores them for installed packages. If you need mypy support for your extension's type stubs, keep the extension inside a package (either `"in-package"` or `"wrapped"`).
+
 You can also set `extension-layout` to `"wrapped"` or `"in-package"` to enforce a layout explicitly instead of relying on `"auto"` inference (see [`extension-layout`](./config.md#extension-layout)).
 
 #### Import Rust as a submodule of your project

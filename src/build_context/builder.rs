@@ -1238,4 +1238,72 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn build_context_rejects_explicit_bin_bindings_with_non_auto_extension_layout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs_err::create_dir_all(root.join("src")).unwrap();
+        fs_err::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        fs_err::write(
+            root.join("Cargo.toml"),
+            r#"
+[package]
+name = "demo_bin"
+version = "0.1.0"
+edition = "2021"
+"#,
+        )
+        .unwrap();
+
+        let build_for_layout = |layout_val: &str| {
+            fs_err::write(
+                root.join("pyproject.toml"),
+                format!(
+                    r#"
+[build-system]
+requires = ["maturin"]
+build-backend = "maturin"
+[project]
+name = "demo_bin"
+version = "0.1.0"
+[tool.maturin]
+bindings = "bin"
+extension-layout = "{layout_val}"
+"#
+                ),
+            )
+            .unwrap();
+            BuildOptions {
+                cargo: crate::CargoOptions {
+                    manifest_path: Some(root.join("Cargo.toml")),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .into_build_context()
+            .sdist_only(true)
+            .build()
+        };
+
+        build_for_layout("auto").unwrap();
+        for layout_val in ["wrapped", "top-level"] {
+            let err = build_for_layout(layout_val).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("`extension-layout` cannot be set with `bin` bindings"),
+                "unexpected error for explicit bindings = \"bin\" + {layout_val}: {err:#}"
+            );
+        }
+
+        // Also cover `in-package` with explicit `bindings = "bin"` when a Python package exists.
+        fs_err::create_dir_all(root.join("demo_bin")).unwrap();
+        fs_err::write(root.join("demo_bin/__init__.py"), "").unwrap();
+        let err = build_for_layout("in-package").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("`extension-layout` cannot be set with `bin` bindings"),
+            "unexpected error for explicit bindings = \"bin\" + in-package: {err:#}"
+        );
+    }
 }

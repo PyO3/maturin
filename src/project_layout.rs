@@ -1,5 +1,5 @@
 use crate::cargo_options::CargoOptions;
-use crate::pyproject_toml::{Bindings, ExtensionLayout};
+use crate::pyproject_toml::ExtensionLayout;
 use crate::util::normalize_lexical;
 use crate::{CargoToml, Metadata24, PyProjectToml};
 use anyhow::{Context, Result, bail, format_err};
@@ -763,13 +763,6 @@ impl ProjectLayout {
         });
         let custom_python_source = pyproject.and_then(|x| x.python_source()).is_some();
         let extension_layout = pyproject.map(|x| x.extension_layout()).unwrap_or_default();
-        if pyproject.and_then(|x| x.bindings()) == Some(Bindings::Bin)
-            && extension_layout != ExtensionLayout::Auto
-        {
-            bail!(
-                "`extension-layout` cannot be set with `bin` bindings (only `\"auto\"` is supported)"
-            );
-        }
         Self::determine(
             project_root,
             module_name,
@@ -885,6 +878,14 @@ impl ProjectLayout {
                          module-name, got `{module_name}`."
                     );
                 }
+                if module_pkg_path.join("__init__.py").is_file() {
+                    bail!(
+                        "extension-layout = \"top-level\" conflicts with existing Python package \
+                         at `{}` (contains `__init__.py`, which would shadow the top-level \
+                         extension).",
+                        module_pkg_path.display()
+                    );
+                }
                 (ExtensionPlacement::TopLevel, false)
             }
             ExtensionLayout::Wrapped => {
@@ -942,15 +943,23 @@ impl ProjectLayout {
         let package_dirs = deduplicate_package_dirs(raw_package_dirs);
 
         let top_level_stubs = if placement.is_top_level() {
-            // Reject clashes with a top-level `<extension_name>.py` module
-            // (paths are already normalized, so `./_native.py` is caught
-            // while nested `my_pkg/_native.py` is allowed).
+            // Reject clashes with a top-level `<extension_name>.py` module or
+            // `<extension_name>/` directory listed in `python-packages`
+            // (paths are already normalized, so `./_native.py` and `./_native`
+            // are caught while nested `my_pkg/_native.py` is allowed).
             let top_level_py = normalize_lexical(&python_root.join(format!("{extension_name}.py")));
             for pkg_path in &package_dirs {
                 if pkg_path == &top_level_py && pkg_path.is_file() {
                     let rel = pkg_path.strip_prefix(&python_root).unwrap_or(pkg_path);
                     bail!(
                         "module-name `{extension_name}` conflicts with Python module `{}` in `python-packages`",
+                        rel.display()
+                    );
+                }
+                if pkg_path == &module_pkg_path && pkg_path.is_dir() {
+                    let rel = pkg_path.strip_prefix(&python_root).unwrap_or(pkg_path);
+                    bail!(
+                        "module-name `{extension_name}` conflicts with directory `{}` in `python-packages`",
                         rel.display()
                     );
                 }
@@ -1634,16 +1643,59 @@ module-name = "_native"
             &[normalize_lexical(&pure_top.path().join("_native.pyi"))]
         );
 
-        // Stray `<ext>/` directory with `.py`, `__init__.py`, and `.DS_Store` cannot flip `top-level`
-        // into `in-package` and is not added to `python_package_dirs`.
+        // Stray `<ext>/` directory without `__init__.py` (containing `.py` and `.DS_Store`)
+        // cannot flip `top-level` into `in-package` and is not added to `python_package_dirs`.
         fs::create_dir_all(pure_top.path().join("_native")).unwrap();
-        fs::write(pure_top.path().join("_native/__init__.py"), "STRAY = 1\n").unwrap();
         fs::write(pure_top.path().join("_native/helper.py"), "X = 2\n").unwrap();
         fs::write(pure_top.path().join("_native/.DS_Store"), b"junk").unwrap();
         let layout_with_stray =
             ProjectLayout::resolve_from_pyproject(pure_top.path(), "_native", Some(&pp)).unwrap();
         assert_eq!(layout_with_stray.placement, ExtensionPlacement::TopLevel);
         assert!(layout_with_stray.python_package_dirs().is_empty());
+
+        // Listing `<ext>/` in `python-packages` conflicts with `top-level` (even without `__init__.py`).
+        for dir_entry in ["_native", "./_native"] {
+            let pp_dir_clash = pyproject(&format!(
+                "python-packages = [\"{dir_entry}\"]\nmodule-name = \"_native\"\nextension-layout = \"top-level\""
+            ));
+            let err = ProjectLayout::resolve_from_pyproject(
+                pure_top.path(),
+                "_native",
+                Some(&pp_dir_clash),
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("conflicts with directory"),
+                "unexpected error for {dir_entry}: {err}"
+            );
+        }
+
+        // An existing `<ext>/__init__.py` package shadows a top-level extension and is rejected.
+        fs::write(pure_top.path().join("_native/__init__.py"), "SHADOW = 1\n").unwrap();
+        let err = ProjectLayout::resolve_from_pyproject(pure_top.path(), "_native", Some(&pp))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "extension-layout = \"top-level\" conflicts with existing Python package"
+            ),
+            "unexpected error: {err}"
+        );
+        // Same when also listed in `python-packages` under `python-source`.
+        let pkg_clash = tempfile::tempdir().unwrap();
+        fs::create_dir_all(pkg_clash.path().join("src/_native")).unwrap();
+        fs::write(pkg_clash.path().join("src/_native/__init__.py"), "").unwrap();
+        let pp_pkg_clash = pyproject(
+            "python-source = \"src\"\npython-packages = [\"_native\"]\nmodule-name = \"_native\"\nextension-layout = \"top-level\"",
+        );
+        let err =
+            ProjectLayout::resolve_from_pyproject(pkg_clash.path(), "_native", Some(&pp_pkg_clash))
+                .unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "extension-layout = \"top-level\" conflicts with existing Python package"
+            ),
+            "unexpected error: {err}"
+        );
 
         // 1b. Flat layout with `python-packages` (no `python-source` required when explicit).
         let flat_top = tempfile::tempdir().unwrap();
@@ -1850,25 +1902,5 @@ module-name = "_native"
             .placement,
             ExtensionPlacement::Wrapped
         );
-
-        // --- 5. `bin` bindings reject any explicit `extension-layout` other than `auto` ---
-        let pp_bin_auto = pyproject("bindings = \"bin\"\nextension-layout = \"auto\"");
-        assert!(
-            ProjectLayout::resolve_from_pyproject(pure_top.path(), "my_cli", Some(&pp_bin_auto))
-                .is_ok()
-        );
-        for layout_val in ["wrapped", "in-package", "top-level"] {
-            let pp_bin = pyproject(&format!(
-                "bindings = \"bin\"\nextension-layout = \"{layout_val}\""
-            ));
-            let err =
-                ProjectLayout::resolve_from_pyproject(pure_top.path(), "my_cli", Some(&pp_bin))
-                    .unwrap_err();
-            assert!(
-                err.to_string()
-                    .contains("`extension-layout` cannot be set with `bin` bindings"),
-                "unexpected error for bin + {layout_val}: {err}"
-            );
-        }
     }
 }

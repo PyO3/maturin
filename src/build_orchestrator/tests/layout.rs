@@ -49,7 +49,10 @@ include = [
     assert!(wheel.contains("notice.txt"));
 
     // Standalone `maturin generate-stubs` writing to project_root also preserves Wrapped.
-    write_disk_stubs(wheel.layout(), project.root());
+    wheel
+        .layout()
+        .write_stubs(project.root(), sample_stub_files())
+        .unwrap();
     assert_eq!(&project.resolve("_native"), wheel.layout());
 }
 
@@ -159,7 +162,9 @@ include = [
     // Standalone `maturin generate-stubs -o src` writes multi-file stubs into `src/_native/`;
     // placement and package dirs stay identical while stubs are surfaced for wheel packaging,
     // and a subsequent editable build keeps that resolved layout unchanged.
-    write_disk_stubs(before, &project.root().join("src"));
+    before
+        .write_stubs(&project.root().join("src"), sample_stub_files())
+        .unwrap();
     let after_disk_stubs = project.resolve("_native");
     assert_eq!(after_disk_stubs.placement, before.placement);
     assert_eq!(after_disk_stubs.python_dir(), before.python_dir());

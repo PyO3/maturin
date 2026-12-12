@@ -528,11 +528,7 @@ where
         // file is emitted to expose `python_dir` on `sys.path`).
         crate::ExtensionPlacement::TopLevel
             if !context.project.editable
-                || context
-                    .project
-                    .project_layout
-                    .python_package_dirs()
-                    .is_empty() =>
+                || !context.project.project_layout.has_python_packages() =>
         {
             if let Some(python_dir) = python_dir {
                 for stub_file in context.project.project_layout.top_level_stubs() {

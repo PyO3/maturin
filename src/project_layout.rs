@@ -626,10 +626,10 @@ impl ProjectResolver {
 }
 
 impl ProjectLayout {
-    /// Returns `true` if the project uses a mixed Python/Rust layout rather
-    /// than a generated pure-Rust wrapper package.
-    pub fn is_mixed(&self) -> bool {
-        !self.placement.is_wrapped()
+    /// Returns `true` if the project has Python packages to copy into wheels
+    /// (or expose via `.pth` in editable installs).
+    pub fn has_python_packages(&self) -> bool {
+        !self.python_package_dirs().is_empty()
     }
 
     // Path accessors — which one to use:
@@ -1161,7 +1161,8 @@ mod tests {
 
         let without_custom =
             ProjectLayout::resolve_from_pyproject(root, "my_module", None).unwrap();
-        assert!(!without_custom.is_mixed());
+        assert!(without_custom.placement.is_wrapped());
+        assert!(!without_custom.has_python_packages());
     }
 
     #[test]
@@ -1173,7 +1174,8 @@ mod tests {
         assert!(!has_python_src_layout(d1.path(), "my-pkg", &[]));
         let l1 = ProjectLayout::resolve_from_pyproject(d1.path(), "my_pkg", None).unwrap();
         assert_eq!(l1.python_dir(), None);
-        assert!(!l1.is_mixed());
+        assert!(l1.placement.is_wrapped());
+        assert!(!l1.has_python_packages());
 
         // 2. rust/Cargo.toml + src/my_pkg/mod.rs (no __init__.py) -> false
         fs::create_dir_all(d1.path().join("rust")).unwrap();
@@ -1373,7 +1375,7 @@ module-name = "_native"
         .unwrap();
         let layout =
             ProjectLayout::resolve_from_pyproject(root, "_native", Some(&pyproject)).unwrap();
-        assert!(layout.is_mixed());
+        assert!(layout.has_python_packages());
         assert_eq!(layout.placement, ExtensionPlacement::TopLevel);
         assert_eq!(layout.extension_name, "_native");
         assert_eq!(layout.module_dir(), Path::new(""));
@@ -1419,7 +1421,7 @@ module-name = "foo"
             ProjectLayout::resolve_from_pyproject(flat.path(), "foo", Some(&compat_flat_pyproject))
                 .unwrap();
         assert_eq!(compat_layout.placement, ExtensionPlacement::Wrapped);
-        assert!(!compat_layout.is_mixed());
+        assert!(compat_layout.has_python_packages());
         assert_eq!(
             compat_layout.editable_include_dir(Path::new("foo/gen.py")),
             None
@@ -1452,7 +1454,7 @@ module-name = "_ext"
         let flat_layout =
             ProjectLayout::resolve_from_pyproject(flat.path(), "_ext", Some(&flat_pyproject))
                 .unwrap();
-        assert!(flat_layout.is_mixed());
+        assert!(flat_layout.has_python_packages());
         assert_eq!(flat_layout.placement, ExtensionPlacement::TopLevel);
         assert_eq!(flat_layout.module_dir(), Path::new(""));
         assert_eq!(
@@ -1515,7 +1517,7 @@ module-name = "_ext"
         let nested_py_layout =
             ProjectLayout::resolve_from_pyproject(flat.path(), "_ext", Some(&nested_py_pyproject))
                 .unwrap();
-        assert!(nested_py_layout.is_mixed());
+        assert!(nested_py_layout.has_python_packages());
         assert_eq!(nested_py_layout.placement, ExtensionPlacement::TopLevel);
         assert_eq!(nested_py_layout.module_dir(), Path::new(""));
         assert_eq!(nested_py_layout.editable_extension_dir(), None);

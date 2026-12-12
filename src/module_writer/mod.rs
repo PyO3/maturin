@@ -193,13 +193,13 @@ fn build_dir_gitignore(dir: &Path, in_git_repo: bool) -> Option<ignore::gitignor
 fn is_preexisting_extension_stub(relative: &Path, project_layout: &ProjectLayout) -> bool {
     let module_dir = project_layout.module_dir();
     let is_pyi = relative.extension().and_then(|e| e.to_str()) == Some("pyi");
-    if project_layout.is_mixed() {
+    if project_layout.placement.is_wrapped() {
+        relative.starts_with(&module_dir) && (is_pyi || relative == module_dir.join("py.typed"))
+    } else {
         let ext_name = &project_layout.extension_name;
         is_pyi
             && (relative == module_dir.join(format!("{ext_name}.pyi"))
                 || relative.starts_with(module_dir.join(ext_name)))
-    } else {
-        relative.starts_with(&module_dir) && (is_pyi || relative == module_dir.join("py.typed"))
     }
 }
 
@@ -634,7 +634,7 @@ pub fn write_pth(
     project_layout: &ProjectLayout,
     metadata24: &Metadata24,
 ) -> Result<()> {
-    if !project_layout.python_package_dirs().is_empty()
+    if project_layout.has_python_packages()
         && let Some(python_dir) = project_layout.python_dir()
     {
         let absolute_path = python_dir

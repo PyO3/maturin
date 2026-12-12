@@ -26,7 +26,7 @@ pub fn generate_stubs(
 
     // When writing a stub directory (pure Rust package or multi-file mixed stubs),
     // clear any stale stub files in the target directory before writing.
-    let stale_dir = if !project_layout.is_mixed() {
+    let stale_dir = if project_layout.placement.is_wrapped() {
         Some(output.join(project_layout.module_dir()))
     } else if laid_out.len() > 1
         || laid_out.keys().next().is_some_and(|p| {

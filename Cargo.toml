@@ -102,7 +102,7 @@ clap_complete_command = { version = "0.6.1", optional = true }
 
 # cross compile
 cargo-zigbuild = { version = "0.24.0", default-features = false, optional = true }
-cargo-xwin = { version = "0.23.1", default-features = false, optional = true }
+cargo-xwin = { version = "0.25.0", default-features = false, optional = true }
 xz2 = { version = "0.1", optional = true }
 
 # log
@@ -125,12 +125,6 @@ ureq = { version = "3.2.0", features = [
     "socks-proxy",
     "multipart",
 ], default-features = false, optional = true }
-native-tls = { version = "0.2.8", optional = true }
-rustls = { version = "0.23", default-features = false, features = [
-    "logging",
-    "std",
-    "tls12",
-], optional = true }
 rustls-pki-types = { version = "1.14.0", optional = true }
 keyring = { version = "3.6.3", default-features = false, features = [
     "apple-native",
@@ -195,13 +189,11 @@ sbom = ["dep:cargo-cyclonedx", "dep:cyclonedx-bom", "dep:which"]
 password-storage = ["upload", "keyring"]
 
 rustls = [
-    "dep:rustls",
     "ureq?/rustls",
     "cargo-xwin?/rustls-tls",
     "dep:rustls-pki-types",
 ]
 native-tls = [
-    "dep:native-tls",
     "ureq?/native-tls",
     "cargo-xwin?/native-tls",
     "dep:rustls-pki-types",
@@ -241,3 +233,7 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.msi]
 opt-level = 3
+
+[package.metadata.cargo-shear]
+# `xz2` is a feature-unification dependency for `static = ["xz2/static"]` (liblzma via `cargo-xwin`)
+ignored = ["xz2"]

@@ -321,7 +321,7 @@ dependencies = [
  "cargo-config2",
  "cargo-options",
  "clap",
- "dirs 7.0.0",
+ "dirs",
  "fs-err",
  "humantime",
  "indicatif",
@@ -345,9 +345,9 @@ dependencies = [
 
 [[package]]
 name = "cargo-zigbuild"
-version = "0.24.0"
+version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cfd0dbe23ae1b71e74014ba62e3262d6b2fdf76251828644823bdfd21ce5d84e"
+checksum = "35e0d2acd61e53638f9397453cd24981324fce72485f3278d12d45453706145b"
 dependencies = [
  "anyhow",
  "cargo-config2",
@@ -355,7 +355,7 @@ dependencies = [
  "cargo_metadata",
  "clap",
  "crc",
- "dirs 6.0.0",
+ "dirs",
  "fs-err",
  "goblin",
  "libc",
@@ -835,15 +835,6 @@ dependencies = [
  "block-buffer 0.12.0",
  "const-oid",
  "crypto-common 0.2.1",
-]
-
-[[package]]
-name = "dirs"
-version = "6.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3e8aa94d75141228480295a7d0e7feb620b1a5ad9f12bc40be62411e38cce4e"
-dependencies = [
- "dirs-sys",
 ]
 
 [[package]]
@@ -1753,7 +1744,7 @@ dependencies = [
  "console",
  "cyclonedx-bom",
  "dialoguer",
- "dirs 6.0.0",
+ "dirs",
  "dunce",
  "expect-test",
  "fat-macho",

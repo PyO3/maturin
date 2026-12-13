@@ -1,4 +1,4 @@
-use crate::common::{errors, handle_result, test_python_implementation, test_python_version};
+use crate::common::{errors, handle_result, test_python_implementation};
 
 #[test]
 #[cfg_attr(
@@ -17,9 +17,7 @@ use crate::common::{errors, handle_result, test_python_implementation, test_pyth
     ignore
 )]
 fn pyo3_no_extension_module() {
-    if test_python_implementation().unwrap() == "cpython"
-        && test_python_version().unwrap() < (3, 15)
-    {
+    if test_python_implementation().unwrap() == "cpython" {
         handle_result(errors::pyo3_no_extension_module())
     }
 }

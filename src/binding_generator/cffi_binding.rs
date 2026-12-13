@@ -166,10 +166,76 @@ fn cffi_header(crate_dir: &Path, target_dir: &Path, tempdir: &TempDir) -> Result
             .context("Failed to run cbindgen")?;
 
         let header = tempdir.as_ref().join("header.h");
-        bindings.write_to_file(&header);
+        let mut raw = Vec::new();
+        bindings.write(&mut raw);
+        let raw = String::from_utf8(raw).context("cbindgen produced non-UTF-8 header")?;
+        let cleaned = strip_c23_conditionals(&raw);
+        fs::write(&header, cleaned)?;
         debug!("Generated header.h at {}", header.display());
         Ok(header)
     }
+}
+
+/// Strip `#if __STDC_VERSION__ >= 202311L` blocks emitted by `cbindgen` >= 0.29.4
+/// for sized C enums, keeping the pre-C23 `#else` fallback branch so Python's
+/// `cffi` (`pycparser`) can parse the header without a C preprocessor.
+fn strip_c23_conditionals(header: &str) -> String {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum State {
+        Outside,
+        InThen { nested: usize },
+        InElse { nested: usize },
+    }
+
+    let mut state = State::Outside;
+    let mut out = String::with_capacity(header.len());
+
+    for line in header.lines() {
+        let trimmed = line.trim();
+        match state {
+            State::Outside => {
+                if trimmed == "#if __STDC_VERSION__ >= 202311L" {
+                    state = State::InThen { nested: 0 };
+                } else {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+            State::InThen { nested } => {
+                if trimmed.starts_with("#if") {
+                    state = State::InThen { nested: nested + 1 };
+                } else if trimmed.starts_with("#endif") {
+                    if nested == 0 {
+                        state = State::Outside;
+                    } else {
+                        state = State::InThen { nested: nested - 1 };
+                    }
+                } else if nested == 0 && trimmed == "#else" {
+                    state = State::InElse { nested: 0 };
+                }
+            }
+            State::InElse { nested } => {
+                if trimmed.starts_with("#if") {
+                    state = State::InElse { nested: nested + 1 };
+                    out.push_str(line);
+                    out.push('\n');
+                } else if trimmed.starts_with("#endif") {
+                    if nested == 0 {
+                        state = State::Outside;
+                    } else {
+                        state = State::InElse { nested: nested - 1 };
+                        out.push_str(line);
+                        out.push('\n');
+                    }
+                } else {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+        }
+    }
+
+    out
 }
 
 /// Returns the content of what will become ffi.py by invoking cbindgen and cffi
@@ -295,8 +361,9 @@ fn handle_cffi_call_result(python: &Path, ffi_py: &Path, output: &Output) -> Res
 
 #[cfg(test)]
 mod tests {
-    use super::cffi_header;
+    use super::{cffi_header, strip_c23_conditionals};
     use fs_err as fs;
+    use std::path::Path;
     use tempfile::TempDir;
 
     #[test]
@@ -312,5 +379,52 @@ mod tests {
         let scratch = TempDir::new().unwrap();
         let found = cffi_header(&crate_dir, &target_dir, &scratch).unwrap();
         assert_eq!(found, custom_header);
+    }
+
+    #[test]
+    fn strip_c23_conditionals_keeps_pre_c23_enum_fallback() {
+        let input = "\
+enum Foo
+#if __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // __STDC_VERSION__ >= 202311L
+ {
+  A = 1,
+  B,
+  C,
+};
+#if __STDC_VERSION__ >= 202311L
+typedef enum Foo Foo;
+#else
+typedef uint32_t Foo;
+#endif // __STDC_VERSION__ >= 202311L
+";
+        let expected = "\
+enum Foo
+ {
+  A = 1,
+  B,
+  C,
+};
+typedef uint32_t Foo;
+";
+        assert_eq!(strip_c23_conditionals(input), expected);
+    }
+
+    #[test]
+    fn cffi_header_strips_c23_conditionals_for_sized_enums() {
+        let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("test-crates/cffi-pure");
+        let empty_target = TempDir::new().unwrap();
+        let scratch = TempDir::new().unwrap();
+        let header_path = cffi_header(&crate_dir, empty_target.path(), &scratch).unwrap();
+        let header = fs::read_to_string(&header_path).unwrap();
+        assert!(
+            !header.contains("#if"),
+            "generated cffi header must not contain preprocessor #if directives:\n{header}"
+        );
+        assert!(
+            header.contains("typedef uint32_t Foo;"),
+            "expected pre-C23 enum typedef fallback in header:\n{header}"
+        );
     }
 }

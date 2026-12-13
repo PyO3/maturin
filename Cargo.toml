@@ -39,7 +39,7 @@ name = "maturin"
 
 [dependencies]
 anyhow = "1.0.80"
-base64 = "0.22.0"
+base64 = "0.23.0"
 glob = "0.3.0"
 cargo-config2 = "0.1.24"
 cargo-lock = "11.1.0"
@@ -78,7 +78,7 @@ pyo3-introspection = "0.30"
 python-pkginfo = "0.7.0"
 textwrap = "0.16.1"
 ignore = "0.4.20"
-itertools = "0.14.0"
+itertools = "0.15.0"
 lddtree = "0.5.0"
 cc = "1.0.88"
 dunce = "1.0.2"
@@ -101,8 +101,8 @@ clap = { version = "4.0.0", features = [
 clap_complete_command = { version = "0.6.1", optional = true }
 
 # cross compile
-cargo-zigbuild = { version = "0.24.0", default-features = false, optional = true }
-cargo-xwin = { version = "0.23.1", default-features = false, optional = true }
+cargo-zigbuild = { version = "0.25.0", default-features = false, optional = true }
+cargo-xwin = { version = "0.25.0", default-features = false, optional = true }
 xz2 = { version = "0.1", optional = true }
 
 # log
@@ -113,30 +113,20 @@ walkdir = "2.5.0"
 # project scaffolding, maturin new/init/generate-ci
 dialoguer = { version = "0.12.0", default-features = false, optional = true }
 console = { version = "0.16.0", optional = true }
-minijinja = { version = "2.5.0", optional = true }
+minijinja = { version = "3.1.0", optional = true }
 
 # upload
 bytesize = { version = "2.2.0", optional = true }
 configparser = { version = "3.0.3", optional = true }
-dirs = { version = "6.0.0", optional = true }
+dirs = { version = "7.0.0", optional = true }
 ureq = { version = "3.2.0", features = [
     "gzip",
     "json",
     "socks-proxy",
     "multipart",
 ], default-features = false, optional = true }
-native-tls = { version = "0.2.8", optional = true }
-rustls = { version = "0.23", default-features = false, features = [
-    "logging",
-    "std",
-    "tls12",
-], optional = true }
 rustls-pki-types = { version = "1.14.0", optional = true }
-keyring = { version = "3.6.3", default-features = false, features = [
-    "apple-native",
-    "windows-native",
-    "linux-native",
-], optional = true }
+keyring-core = { version = "1.1.0", optional = true }
 wild = { version = "2.1.0", optional = true }
 
 # JSON schema
@@ -156,14 +146,13 @@ arwen = { version = "0.0.5", optional = true }
 
 [dev-dependencies]
 expect-test = "1.4.1"
-fs4 = { version = "0.13.1", features = ["fs-err3"] }
 indoc = "2.0.3"
-nix = { version = "0.31.1", default-features = false, features = ["user"] }
+nix = { version = "0.32.0", default-features = false, features = ["user"] }
 insta = "1.34.0"
 pretty_assertions = "1.3.0"
 rstest = "0.29.0"
 rustversion = "1.0.9"
-serial_test = { version = "3.2.0", default-features = false }
+serial_test = { version = "4.0.1", default-features = false }
 time = { version = "0.3.34", features = ["macros"] }
 trycmd = "1.2.0"
 which = "8.0.0"
@@ -193,15 +182,19 @@ sbom = ["dep:cargo-cyclonedx", "dep:cyclonedx-bom", "dep:which"]
 # we only enable keyring's native macOS/Windows/Linux backends (no BSD backend),
 # so it's not enabled in `full` by default
 password-storage = ["upload", "keyring"]
+keyring = [
+    "dep:keyring-core",
+    "dep:apple-native-keyring-store",
+    "dep:windows-native-keyring-store",
+    "dep:linux-keyutils-keyring-store",
+]
 
 rustls = [
-    "dep:rustls",
     "ureq?/rustls",
     "cargo-xwin?/rustls-tls",
     "dep:rustls-pki-types",
 ]
 native-tls = [
-    "dep:native-tls",
     "ureq?/native-tls",
     "cargo-xwin?/native-tls",
     "dep:rustls-pki-types",
@@ -229,6 +222,15 @@ log = []
 # Pure-Rust ad-hoc codesigning, only needed for cross-compilation from non-macOS
 arwen-codesign = { version = "0.0.1-alpha.1", optional = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1", default-features = false, features = ["keychain"], optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-native-keyring-store = { version = "1", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+linux-keyutils-keyring-store = { version = "1", optional = true }
+
 [profile.profiling]
 inherits = "release"
 debug = true
@@ -241,3 +243,7 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.msi]
 opt-level = 3
+
+[package.metadata.cargo-shear]
+# `xz2` is a feature-unification dependency for `static = ["xz2/static"]` (liblzma via `cargo-xwin`)
+ignored = ["xz2"]

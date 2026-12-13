@@ -68,6 +68,7 @@ feature-depth = 1
 # More documentation for the advisories section can be found here:
 # https://embarkstudios.github.io/cargo-deny/checks/advisories/cfg.html
 [advisories]
+unmaintained = "all"
 # The path where the advisory databases are cloned/fetched into
 #db-path = "$CARGO_HOME/advisory-dbs"
 # The url(s) of the advisory databases to use
@@ -78,19 +79,8 @@ ignore = [
     # paste unmaintained
     "RUSTSEC-2024-0436",
     { id = "RUSTSEC-2026-0344", reason = "ruzstd 0.8 comes in through object 0.38, which arwen pins, so the fixed 0.9.1 is out of reach until arwen updates object. maturin only uses arwen to rewrite the Mach-O load commands of libraries it is repairing, not to decompress untrusted zstd data" },
-    # zip >=9 fixes these, but xwin 0.10.0 still requires zip ^8.
-    # xwin copies VSIX members with ZipArchive::by_index and does not call
-    # the affected ZipArchive::extract / ZipStreamReader::extract APIs.
-    { id = "RUSTSEC-2026-0367", reason = "xwin 0.10.0 requires zip ^8. It copies VSIX members with ZipArchive::by_index, not the affected ZipArchive::extract or ZipStreamReader::extract APIs" },
-    { id = "RUSTSEC-2026-0368", reason = "xwin 0.10.0 requires zip ^8. It copies VSIX members with ZipArchive::by_index, not the affected ZipArchive::extract or ZipStreamReader::extract APIs" },
-    { id = "RUSTSEC-2026-0369", reason = "xwin 0.10.0 requires zip ^8. It copies VSIX members with ZipArchive::by_index, not the affected ZipArchive::extract or ZipStreamReader::extract APIs" },
-    { id = "RUSTSEC-2026-0429", reason = "xwin 0.10.0 requires zip ^8. It streams VSIX members with ZipArchive::by_index and std::io::copy, not the affected ZipArchive::extract symlink-target allocation" },
-    { id = "RUSTSEC-2026-0545", reason = "xwin 0.10.0 requires zip ^8. It only enables zip's deflate-flate2 feature, not aes-crypto, so WinZip AES entries are never decrypted" },
-    { id = "RUSTSEC-2026-0546", reason = "xwin 0.10.0 requires zip ^8. It copies VSIX members with ZipArchive::by_index, not the affected ZipArchive::extract API" },
-    { id = "RUSTSEC-2026-0547", reason = "xwin 0.10.0 requires zip ^8. It does not enable zip's legacy-zip feature, so the affected Shrink, Reduce and Implode decoders are not compiled" },
-    { id = "RUSTSEC-2026-0548", reason = "xwin 0.10.0 requires zip ^8. It reads VSIX members through ZipArchive and the central directory, not the affected ZipStreamReader" },
     # humantime unmaintained
-    { id = "RUSTSEC-2026-0542", reason = "humantime comes in through cargo-xwin (still required by the latest 0.24.1) and the trycmd dev-dependency; no maintained release is available to upgrade to" },
+    { id = "RUSTSEC-2026-0542", reason = "humantime comes in through cargo-xwin (0.25.0) and the trycmd dev-dependency; no maintained release is available to upgrade to" },
     #{ id = "RUSTSEC-0000-0000", reason = "you can specify a reason the advisory is ignored" },
     #"a-crate-that-is-yanked@0.1.1", # you can also ignore yanked crate versions if you wish
     #{ crate = "a-crate-that-is-yanked@0.1.1", reason = "you can specify why you are ignoring the yanked crate" },
@@ -117,10 +107,10 @@ allow = [
     "CDLA-Permissive-2.0",
     "ISC",
     "0BSD",
+    "BSD-2-Clause",
     "BSD-3-Clause",
     "CC0-1.0",
     "Unicode-3.0",
-    "BSL-1.0",
     "MPL-2.0",
     "Zlib",
 ]
@@ -136,11 +126,8 @@ exceptions = [
     # list
     #{ allow = ["Zlib"], crate = "adler32" },
     { allow = ["ISC", "MIT", "OpenSSL"], name = "ring" },
-    { allow = ["MPL-2.0"], name = "webpki-roots" },
     { allow = ["MPL-2.0"], name = "cbindgen" },
     { allow = ["MPL-2.0"], name = "option-ext" },
-    { allow = ["Unicode-DFS-2016"], name = "unicode-ident" },
-    { allow = ["MIT", "LGPL-3.0"], name = "configparser" },
 ]
 
 # Some crates don't have (easily) machine readable licensing information,

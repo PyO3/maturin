@@ -322,18 +322,37 @@ fn keyring_service(registry_url: &str) -> String {
 }
 
 #[cfg(feature = "keyring")]
+fn keyring_entry(service: &str, username: &str) -> keyring_core::Result<keyring_core::Entry> {
+    #[cfg(target_os = "macos")]
+    let store: std::sync::Arc<keyring_core::CredentialStore> =
+        apple_native_keyring_store::keychain::Store::new()?;
+    #[cfg(target_os = "windows")]
+    let store: std::sync::Arc<keyring_core::CredentialStore> =
+        windows_native_keyring_store::Store::new()?;
+    #[cfg(target_os = "linux")]
+    let store: std::sync::Arc<keyring_core::CredentialStore> =
+        linux_keyutils_keyring_store::Store::new()?;
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = (service, username);
+        return Err(keyring_core::Error::NoDefaultStore);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    keyring_core::Entry::new_in_store(&store, service, username)
+}
+
+#[cfg(feature = "keyring")]
 fn get_password_from_keyring(registry_url: &str, username: &str) -> Option<String> {
     let service = keyring_service(registry_url);
-    if let Ok(password) =
-        keyring::Entry::new(&service, username).and_then(|entry| entry.get_password())
-    {
+    if let Ok(password) = keyring_entry(&service, username).and_then(|entry| entry.get_password()) {
         return Some(password);
     }
     // Fall back read-only to the legacy unscoped `"maturin"` entry for default PyPI
     // so existing keyring users don't lose stored credentials on upgrade, without
     // risking sending a PyPI token to TestPyPI or another custom registry.
     if registry_url.trim_end_matches('/') == PublishOpt::DEFAULT_REPOSITORY_URL {
-        return keyring::Entry::new(env!("CARGO_PKG_NAME"), username)
+        return keyring_entry(env!("CARGO_PKG_NAME"), username)
             .and_then(|entry| entry.get_password())
             .ok();
     }
@@ -941,11 +960,13 @@ fn auth_error_summary(msg: &str) -> &str {
 }
 
 #[cfg(feature = "keyring")]
-fn is_ignorable_keyring_error(err: &keyring::Error, ignore_no_entry: bool) -> bool {
+fn is_ignorable_keyring_error(err: &keyring_core::Error, ignore_no_entry: bool) -> bool {
     matches!(
         err,
-        keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_)
-    ) || (ignore_no_entry && matches!(err, keyring::Error::NoEntry))
+        keyring_core::Error::NoStorageAccess(_)
+            | keyring_core::Error::PlatformFailure(_)
+            | keyring_core::Error::NoDefaultStore
+    ) || (ignore_no_entry && matches!(err, keyring_core::Error::NoEntry))
 }
 
 /// Handles authentication and keyring integration for uploading packages
@@ -967,7 +988,7 @@ pub fn upload_ui(items: &[PathBuf], publish: &PublishOpt) -> Result<()> {
                 if cred_source == CredentialSource::Keyring {
                     // Only delete from keyring if the failing credential came from the keyring
                     let service = keyring_service(&registry.url);
-                    match keyring::Entry::new(&service, &registry.username)
+                    match keyring_entry(&service, &registry.username)
                         .and_then(|keyring| keyring.delete_credential())
                     {
                         Ok(()) => {
@@ -1004,7 +1025,7 @@ pub fn upload_ui(items: &[PathBuf], publish: &PublishOpt) -> Result<()> {
     if cred_source == CredentialSource::Prompt {
         // Only persist interactively entered credentials, scoped to the registry URL
         let service = keyring_service(&registry.url);
-        match keyring::Entry::new(&service, &registry.username)
+        match keyring_entry(&service, &registry.username)
             .and_then(|keyring| keyring.set_password(&registry.password))
         {
             Ok(()) => {}
@@ -1520,18 +1541,51 @@ mod tests {
     #[test]
     fn is_ignorable_keyring_error_ignores_platform_failure() {
         let platform_err =
-            keyring::Error::PlatformFailure(Box::new(io::Error::other("no secret service")));
+            keyring_core::Error::PlatformFailure(Box::new(io::Error::other("no secret service")));
         let storage_err =
-            keyring::Error::NoStorageAccess(Box::new(io::Error::other("locked keychain")));
+            keyring_core::Error::NoStorageAccess(Box::new(io::Error::other("locked keychain")));
         assert!(is_ignorable_keyring_error(&platform_err, true));
         assert!(is_ignorable_keyring_error(&platform_err, false));
         assert!(is_ignorable_keyring_error(&storage_err, true));
         assert!(is_ignorable_keyring_error(&storage_err, false));
-        assert!(is_ignorable_keyring_error(&keyring::Error::NoEntry, true));
-        assert!(!is_ignorable_keyring_error(&keyring::Error::NoEntry, false));
-        assert!(!is_ignorable_keyring_error(
-            &keyring::Error::TooLong("pw".to_string(), 10),
+        assert!(is_ignorable_keyring_error(
+            &keyring_core::Error::NoDefaultStore,
             true
         ));
+        assert!(is_ignorable_keyring_error(
+            &keyring_core::Error::NoDefaultStore,
+            false
+        ));
+        assert!(is_ignorable_keyring_error(
+            &keyring_core::Error::NoEntry,
+            true
+        ));
+        assert!(!is_ignorable_keyring_error(
+            &keyring_core::Error::NoEntry,
+            false
+        ));
+        assert!(!is_ignorable_keyring_error(
+            &keyring_core::Error::TooLong("pw".to_string(), 10),
+            true
+        ));
+    }
+
+    #[cfg(all(
+        feature = "keyring",
+        any(target_os = "macos", target_os = "windows", target_os = "linux")
+    ))]
+    #[test]
+    fn keyring_entry_creates_specifier_on_supported_platforms() {
+        let service = keyring_service(PublishOpt::DEFAULT_REPOSITORY_URL);
+        match keyring_entry(&service, "__token__") {
+            Ok(entry) => assert_eq!(
+                entry.get_specifiers(),
+                Some((service, "__token__".to_string()))
+            ),
+            // Docker's default seccomp profile blocks `keyctl` on Linux, causing
+            // `linux-keyutils-keyring-store` to return `NoStorageAccess`.
+            Err(keyring_core::Error::NoStorageAccess(_)) if cfg!(target_os = "linux") => {}
+            Err(err) => panic!("unexpected keyring_entry error: {err:?}"),
+        }
     }
 }

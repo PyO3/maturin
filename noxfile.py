@@ -42,7 +42,7 @@ def update_pyo3(session: nox.Session):
 
     crates = ["pyo3", "pyo3-ffi", "pyo3-build-config"]
     # Update test crates and root Cargo.toml
-    cargo_tomls = [p for p in Path(".").glob("**/Cargo.toml") if "pyo3-no-extension-module" not in str(p)]
+    cargo_tomls = list(Path(".").glob("**/Cargo.toml"))
     # Update templates
     templates = list(Path("src/templates").glob("*.j2"))
 
@@ -78,8 +78,6 @@ def update_pyo3(session: nox.Session):
     test_crate_dir = Path("./test-crates").resolve()
     crates_to_update = ["pyo3", "pyo3-ffi", "python3-dll-a"]
     for root, _, files in os.walk(test_crate_dir):
-        if "pyo3-no-extension-module" in root:
-            continue
         if "Cargo.lock" in files:
             cargo_lock_path = Path(root) / "Cargo.lock"
             with open(cargo_lock_path, "r") as lock_file:

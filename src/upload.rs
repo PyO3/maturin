@@ -1577,10 +1577,15 @@ mod tests {
     #[test]
     fn keyring_entry_creates_specifier_on_supported_platforms() {
         let service = keyring_service(PublishOpt::DEFAULT_REPOSITORY_URL);
-        let entry = keyring_entry(&service, "__token__").unwrap();
-        assert_eq!(
-            entry.get_specifiers(),
-            Some((service, "__token__".to_string()))
-        );
+        match keyring_entry(&service, "__token__") {
+            Ok(entry) => assert_eq!(
+                entry.get_specifiers(),
+                Some((service, "__token__".to_string()))
+            ),
+            // Docker's default seccomp profile blocks `keyctl` on Linux, causing
+            // `linux-keyutils-keyring-store` to return `NoStorageAccess`.
+            Err(keyring_core::Error::NoStorageAccess(_)) if cfg!(target_os = "linux") => {}
+            Err(err) => panic!("unexpected keyring_entry error: {err:?}"),
+        }
     }
 }

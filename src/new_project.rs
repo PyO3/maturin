@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 use console::style;
 use dialoguer::{Select, theme::ColorfulTheme};
 use fs_err as fs;
-use minijinja::{Environment, context};
+use minijinja::{Environment, context, syntax::SyntaxConfig};
 use semver::Version;
 use std::path::Path;
 
@@ -35,7 +35,11 @@ impl ProjectGenerator<'_> {
     ) -> Result<Self> {
         let crate_name = project_name.replace('-', "_");
         let mut env = Environment::new();
-        env.set_keep_trailing_newline(true);
+        env.set_syntax(
+            SyntaxConfig::builder()
+                .keep_trailing_newline(true)
+                .build()?,
+        );
         env.add_template(".gitignore", include_str!("templates/.gitignore.j2"))?;
         env.add_template("Cargo.toml", include_str!("templates/Cargo.toml.j2"))?;
         env.add_template(
@@ -133,9 +137,9 @@ impl ProjectGenerator<'_> {
         let version_minor: usize = env!("CARGO_PKG_VERSION_MINOR").parse().unwrap();
         let tmpl = self.env.get_template(tmpl_name)?;
         let out = tmpl.render(context!(
-            name => self.project_name,
-            crate_name => self.crate_name,
-            bindings => self.bindings,
+            name => self.project_name.as_str(),
+            crate_name => self.crate_name.as_str(),
+            bindings => self.bindings.as_str(),
             mixed_non_src => matches!(self.layout, ProjectLayout::Mixed { src: false }),
             version_major => version_major,
             version_minor => version_minor

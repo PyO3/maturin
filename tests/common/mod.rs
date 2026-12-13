@@ -334,13 +334,11 @@ pub struct FixtureLock {
 }
 
 fn lock_fixture_name(fixture: &str) -> Result<FixtureLock> {
-    use fs4::fs_err3::FileExt as _;
-
     let locks_dir = repo_test_crates_dir().join("targets").join("locks");
     fs::create_dir_all(&locks_dir)?;
     let lock_path = locks_dir.join(format!("{fixture}.lock"));
     let file = fs::File::create(&lock_path)?;
-    file.lock_exclusive()?;
+    file.file().lock()?;
     Ok(FixtureLock { _file: file })
 }
 
@@ -674,8 +672,6 @@ pub fn create_named_virtualenv(
 }
 
 pub fn ensure_cffi_provider_python() -> Result<PathBuf> {
-    use fs4::fs_err3::FileExt as _;
-
     let venvs_dir = repo_test_crates_dir()
         .normalize()?
         .into_path_buf()
@@ -685,7 +681,7 @@ pub fn ensure_cffi_provider_python() -> Result<PathBuf> {
     let cffi_venv = venvs_dir.join(cffi_provider);
 
     let file = fs::File::create(venvs_dir.join("cffi-provider.lock"))?;
-    file.lock_exclusive()?;
+    file.file().lock()?;
 
     let target_triple = Target::from_target_triple(None)?;
     let mut python = target_triple.get_venv_python(&cffi_venv);

@@ -96,8 +96,16 @@ Options:
           Print help (see a summary with '-h')
 ```
 
-The above process can be achieved by running `maturin new -b pyo3 guessing_game`
-then edit `Cargo.toml` to add `abi3-py38` feature.
+Run `maturin new -b pyo3 guessing-game` to create the project. The generated
+`Cargo.toml` already includes `pyo3`, but the guessing game also needs `rand`.
+Replace the generated `[dependencies]` section with the following to add `rand`
+and enable the same stable ABI as above:
+
+```toml
+[dependencies]
+rand = "0.9.0"
+pyo3 = { version = "0.29.0", features = ["abi3-py38"] }
+```
 
 ## Install and configure maturin (in a virtual environment)
 

@@ -647,7 +647,7 @@ fn emit_pytest_steps(
         Platform::ManyLinux => {
             emit_manylinux_pytest(y, project_name, chdir, min_python_minor, native)
         }
-        Platform::Musllinux => emit_musllinux_pytest(y, project_name, chdir),
+        Platform::Musllinux => emit_musllinux_pytest(y, project_name, chdir, native),
         Platform::Windows => {
             emit_uv_pytest(
                 y,
@@ -743,9 +743,12 @@ fn emit_manylinux_pytest(
 }
 
 /// Emit pytest steps for musllinux: docker (x86_64) + QEMU cross-arch.
-fn emit_musllinux_pytest(y: &mut Yaml, project_name: &str, chdir: &str) {
-    let if_x86_64 = gha_expr(&format!("startsWith({MATRIX_TARGET}, 'x86_64')"));
-    let if_not_x86 = gha_expr(&format!("!startsWith({MATRIX_TARGET}, 'x86')"));
+fn emit_musllinux_pytest(y: &mut Yaml, project_name: &str, chdir: &str, native: Option<&str>) {
+    let (if_x86_64, if_not_x86) = pytest_conditions(
+        &format!("startsWith({MATRIX_TARGET}, 'x86_64')"),
+        &format!("!startsWith({MATRIX_TARGET}, 'x86')"),
+        native,
+    );
 
     y.line("- name: pytest")
         .indent()

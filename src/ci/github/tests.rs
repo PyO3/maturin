@@ -754,7 +754,11 @@ fn test_generate_github_extra_runner_native_pytest() {
         pytest: Some(true),
         linux: Some(PlatformCIConfig {
             // Without an explicit `runner`, the target is cross-compiled.
-            extra_runner: Some(vec![riscv64, target("loongarch64")]),
+            extra_runner: Some(vec![riscv64.clone(), target("loongarch64")]),
+            ..Default::default()
+        }),
+        musllinux: Some(PlatformCIConfig {
+            extra_runner: Some(vec![riscv64]),
             ..Default::default()
         }),
         ..Default::default()
@@ -766,11 +770,15 @@ fn test_generate_github_extra_runner_native_pytest() {
         &pyo3_bridge(None),
         false,
     );
-    assert_eq!(conf.matches("native: true").count(), 1);
+    assert_eq!(conf.matches("native: true").count(), 2);
     assert!(conf.contains(
         "if: ${{ startsWith(matrix.platform.target, 'x86_64') || matrix.platform.native }}"
     ));
     assert!(conf.contains(
         "if: ${{ !startsWith(matrix.platform.target, 'x86') && matrix.platform.target != 'ppc64' && !matrix.platform.native }}"
+    ));
+    // musllinux QEMU step
+    assert!(conf.contains(
+        "if: ${{ !startsWith(matrix.platform.target, 'x86') && !matrix.platform.native }}"
     ));
 }

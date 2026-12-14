@@ -745,3 +745,32 @@ fn test_generate_github_pyproject_extra_runner_keeps_platforms() {
         [Platform::ManyLinux, Platform::Android]
     );
 }
+
+#[test]
+fn test_generate_github_extra_runner_native_pytest() {
+    let mut riscv64 = target("riscv64");
+    riscv64.overrides.runner = Some("ubuntu-24.04-riscv".to_string());
+    let github_config = GitHubCIConfig {
+        pytest: Some(true),
+        linux: Some(PlatformCIConfig {
+            // Without an explicit `runner`, the target is cross-compiled.
+            extra_runner: Some(vec![riscv64, target("loongarch64")]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let conf = render_with_config(
+        &GenerateCI::default(),
+        Some(&github_config),
+        &pyo3_bridge(None),
+        false,
+    );
+    assert_eq!(conf.matches("native: true").count(), 1);
+    assert!(conf.contains(
+        "if: ${{ startsWith(matrix.platform.target, 'x86_64') || matrix.platform.native }}"
+    ));
+    assert!(conf.contains(
+        "if: ${{ !startsWith(matrix.platform.target, 'x86') && matrix.platform.target != 'ppc64' && !matrix.platform.native }}"
+    ));
+}

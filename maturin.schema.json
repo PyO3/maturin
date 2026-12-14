@@ -705,6 +705,16 @@
             "null"
           ]
         },
+        "extra-runner": {
+          "description": "Targets built on extra runners, appended to the default, `targets` or\n`target` list (e.g. a riscv64 target on a native RISC-V runner)",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/TargetCIConfig"
+          }
+        },
         "manylinux": {
           "description": "Manylinux version (e.g. \"auto\", \"2_28\", \"musllinux_1_2\")",
           "type": [

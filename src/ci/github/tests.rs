@@ -640,3 +640,108 @@ fn test_workflow_header_rewrites_new_and_init_commands() {
     );
     assert!(from_generate_ci.contains("#    maturin generate-ci github --pytest\n"));
 }
+
+#[test]
+fn test_generate_github_pyproject_extra_runner() {
+    let mut riscv64 = target("riscv64gc-unknown-linux-gnu");
+    riscv64.overrides.runner = Some("ubuntu-24.04-riscv".to_string());
+    let github_config = GitHubCIConfig {
+        linux: Some(PlatformCIConfig {
+            extra_runner: Some(vec![riscv64]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let resolved = resolve_config(
+        &GenerateCI::default(),
+        Some(&github_config),
+        &pyo3_bridge(None),
+    )
+    .unwrap();
+    let targets = &resolved.platform_targets[&Platform::ManyLinux];
+    let arches: Vec<_> = targets.iter().map(|t| t.target.as_str()).collect();
+    // The default matrix is kept, with the extra runner target appended.
+    let mut expected = Platform::ManyLinux.default_targets().to_vec();
+    expected.push("riscv64gc-unknown-linux-gnu");
+    assert_eq!(arches, expected);
+    let last = targets.last().unwrap();
+    assert_eq!(last.runner, "ubuntu-24.04-riscv");
+    assert_eq!(last.manylinux.as_deref(), Some("auto"));
+}
+
+#[test]
+fn test_generate_github_pyproject_extra_runner_with_targets() {
+    let mut riscv64 = target("riscv64gc-unknown-linux-musl");
+    riscv64.overrides.runner = Some("ubuntu-24.04-riscv".to_string());
+    riscv64.overrides.manylinux = Some("auto".to_string());
+    let github_config = GitHubCIConfig {
+        musllinux: Some(PlatformCIConfig {
+            targets: Some(vec!["x86_64".to_string()]),
+            extra_runner: Some(vec![riscv64]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let resolved = resolve_config(
+        &GenerateCI::default(),
+        Some(&github_config),
+        &pyo3_bridge(None),
+    )
+    .unwrap();
+    let targets = &resolved.platform_targets[&Platform::Musllinux];
+    assert_eq!(targets.len(), 2);
+    assert_eq!(targets[0].target, "x86_64");
+    assert_eq!(targets[0].manylinux.as_deref(), Some("musllinux_1_2"));
+    assert_eq!(targets[1].target, "riscv64gc-unknown-linux-musl");
+    assert_eq!(targets[1].runner, "ubuntu-24.04-riscv");
+    assert_eq!(targets[1].manylinux.as_deref(), Some("auto"));
+}
+
+#[test]
+fn test_generate_github_pyproject_extra_runner_keeps_platforms() {
+    let extra = |arch: &str| PlatformCIConfig {
+        extra_runner: Some(vec![target(arch)]),
+        ..Default::default()
+    };
+    let platforms = |github_config: &GitHubCIConfig| {
+        resolve_config(
+            &GenerateCI::default(),
+            Some(github_config),
+            &pyo3_bridge(None),
+        )
+        .unwrap()
+        .platform_targets
+        .into_keys()
+        .collect::<Vec<_>>()
+    };
+
+    // Only `extra-runner` tables: all default platforms are kept.
+    let github_config = GitHubCIConfig {
+        linux: Some(extra("riscv64gc-unknown-linux-gnu")),
+        ..Default::default()
+    };
+    assert_eq!(platforms(&github_config), Platform::defaults());
+
+    // An empty `extra-runner` list is a plain platform table.
+    let github_config = GitHubCIConfig {
+        linux: Some(PlatformCIConfig {
+            extra_runner: Some(vec![]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert_eq!(platforms(&github_config), [Platform::ManyLinux]);
+
+    // Other platform tables still select platforms; `extra-runner` adds one.
+    let github_config = GitHubCIConfig {
+        linux: Some(PlatformCIConfig::default()),
+        android: Some(extra("armv7-linux-androideabi")),
+        ..Default::default()
+    };
+    assert_eq!(
+        platforms(&github_config),
+        [Platform::ManyLinux, Platform::Android]
+    );
+}

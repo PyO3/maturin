@@ -771,6 +771,10 @@ fn test_generate_github_extra_runner_native_pytest() {
         false,
     );
     assert_eq!(conf.matches("native: true").count(), 2);
+    assert_eq!(
+        conf.matches("if: ${{ !matrix.platform.native }}").count(),
+        2
+    );
     assert!(conf.contains(
         "if: ${{ startsWith(matrix.platform.target, 'x86_64') || matrix.platform.native }}"
     ));

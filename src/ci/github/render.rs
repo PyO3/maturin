@@ -196,6 +196,7 @@ fn emit_platform_job(
         platform,
         context.setup_python,
         context.min_python_minor,
+        targets.iter().any(|t| t.native),
     );
 
     let maturin_args = build_maturin_args(
@@ -307,11 +308,12 @@ fn emit_platform_setup(
     platform: Platform,
     setup_python: bool,
     min_python_minor: Option<u8>,
+    has_native: bool,
 ) {
     match platform {
         Platform::Emscripten => emit_emscripten_setup(y),
         Platform::Android => {}
-        _ if setup_python => emit_python_setup(y, platform, min_python_minor),
+        _ if setup_python => emit_python_setup(y, platform, min_python_minor, has_native),
         _ => {}
     }
 }
@@ -360,7 +362,12 @@ fn emit_emscripten_setup(y: &mut Yaml) {
         .line("- run: pip install pyodide-build");
 }
 
-fn emit_python_setup(y: &mut Yaml, platform: Platform, min_python_minor: Option<u8>) {
+fn emit_python_setup(
+    y: &mut Yaml,
+    platform: Platform,
+    min_python_minor: Option<u8>,
+    has_native: bool,
+) {
     let python_version = match (platform, min_python_minor) {
         (Platform::Windows, Some(minor)) if minor >= 13 => format!("3.{minor}"),
         (Platform::Windows, _) => "3.13".to_string(),
@@ -368,9 +375,13 @@ fn emit_python_setup(y: &mut Yaml, platform: Platform, min_python_minor: Option<
         _ => "3.x".to_string(),
     };
 
-    y.line("- uses: actions/setup-python@v6")
-        .indent()
-        .line("with:")
+    y.line("- uses: actions/setup-python@v6").indent();
+    // setup-python has no builds for some native runner arches (e.g.
+    // riscv64); Linux builds run in containers and uv brings its own Python.
+    if has_native {
+        y.line("if: ${{ !matrix.platform.native }}");
+    }
+    y.line("with:")
         .indent()
         .line(format!("python-version: \"{python_version}\""));
     if matches!(platform, Platform::Windows) {

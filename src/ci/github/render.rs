@@ -745,7 +745,7 @@ fn emit_musllinux_pytest(y: &mut Yaml, project_name: &str, chdir: &str) {
         "docker run --rm -v {}:/io -w /io alpine:latest sh -c '",
         gha_expr(GITHUB_WORKSPACE)
     ));
-    y.line("  apk add py3-pip py3-virtualenv");
+    y.line("  apk add py3-pip py3-virtualenv py3-packaging");
     y.line("  python3 -m virtualenv .venv");
     y.line("  source .venv/bin/activate");
     y.line(format!(
@@ -768,7 +768,7 @@ fn emit_musllinux_pytest(y: &mut Yaml, project_name: &str, chdir: &str) {
     y.line(format!("githubToken: {}", gha_expr(GITHUB_TOKEN)));
     y.line("install: |");
     y.indent();
-    y.line("apk add py3-virtualenv");
+    y.line("apk add py3-virtualenv py3-packaging");
     y.dedent();
     y.line("run: |");
     y.indent();

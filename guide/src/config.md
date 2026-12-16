@@ -267,9 +267,9 @@ targets = ["aarch64"]
 # before-script-linux = "yum install -y openssl-devel"
 
 # Extra runners: targets appended to the platform's default, `targets` or
-# `target` list, e.g. riscv64 on a RISE native RISC-V runner. A platform table 
-# holding only `extra-runner` adds that platform without dropping the other ones. 
-# Assumes project maintainers have already handled any required infrastructure, 
+# `target` list, e.g. riscv64 on a RISE native RISC-V runner. A platform table
+# holding only `extra-runner` adds that platform without dropping the other ones.
+# Assumes project maintainers have already handled any required infrastructure,
 # e.g. enabling a GitHub App to expose runners with nonstandard labels.
 # Entries that set `runner` are assumed native to their arch, so with `pytest`
 # their wheels are tested on the runner itself instead of under QEMU.

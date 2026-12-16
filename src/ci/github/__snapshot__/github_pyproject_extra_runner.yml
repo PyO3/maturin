@@ -1,0 +1,211 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - '*'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ${{ matrix.platform.runner }}
+    strategy:
+      matrix:
+        platform:
+          - runner: ubuntu-22.04
+            target: x86_64
+          - runner: ubuntu-22.04
+            target: aarch64
+          - runner: ubuntu-24.04-riscv
+            target: riscv64
+            native: true
+          - runner: ubuntu-22.04
+            target: loongarch64
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        if: ${{ !matrix.platform.native }}
+        with:
+          python-version: "3.x"
+      - name: Build wheels
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.platform.target }}
+          args: --release --out dist --find-interpreter
+          sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+          manylinux: auto
+      - name: Upload wheels
+        uses: actions/upload-artifact@v6
+        with:
+          name: wheels-linux-${{ matrix.platform.target }}
+          path: dist
+      - uses: astral-sh/setup-uv@v7
+        if: ${{ startsWith(matrix.platform.target, 'x86_64') || matrix.platform.native }}
+      - name: pytest
+        if: ${{ startsWith(matrix.platform.target, 'x86_64') || matrix.platform.native }}
+        shell: bash
+        run: |
+          set -e
+          uv venv .venv
+          source .venv/bin/activate
+          uv pip install example --no-index --no-deps --find-links dist --reinstall
+          uv pip install example pytest
+          pytest
+      - name: pytest
+        if: ${{ !startsWith(matrix.platform.target, 'x86') && matrix.platform.target != 'ppc64' && !matrix.platform.native }}
+        uses: uraimo/run-on-arch-action@v3
+        with:
+          arch: ${{ matrix.platform.target }}
+          distro: ubuntu24.04
+          githubToken: ${{ github.token }}
+          install: |
+            apt-get update
+            apt-get install -y --no-install-recommends python3 python3-venv
+          run: |
+            set -e
+            python3 -m venv .venv
+            source .venv/bin/activate
+            pip install pytest
+            pip install example --no-index --no-deps --find-links dist --force-reinstall
+            pip install example
+            pytest
+
+  musllinux:
+    runs-on: ${{ matrix.platform.runner }}
+    strategy:
+      matrix:
+        platform:
+          - runner: ubuntu-22.04
+            target: x86_64
+            manylinux: musllinux_1_2
+          - runner: ubuntu-22.04
+            target: x86
+            manylinux: musllinux_1_2
+          - runner: ubuntu-22.04
+            target: aarch64
+            manylinux: musllinux_1_2
+          - runner: ubuntu-22.04
+            target: armv7
+            manylinux: musllinux_1_2
+          - runner: ubuntu-24.04-riscv
+            target: riscv64gc-unknown-linux-musl
+            native: true
+            manylinux: auto
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        if: ${{ !matrix.platform.native }}
+        with:
+          python-version: "3.x"
+      - name: Build wheels
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.platform.target }}
+          args: --release --out dist --find-interpreter
+          sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+          manylinux: ${{ matrix.platform.manylinux }}
+      - name: Upload wheels
+        uses: actions/upload-artifact@v6
+        with:
+          name: wheels-musllinux-${{ matrix.platform.target }}
+          path: dist
+      - name: pytest
+        if: ${{ startsWith(matrix.platform.target, 'x86_64') || matrix.platform.native }}
+        run: |
+          set -e
+          docker run --rm -v ${{ github.workspace }}:/io -w /io alpine:latest sh -c '
+            apk add py3-pip py3-virtualenv py3-packaging
+            python3 -m virtualenv .venv
+            source .venv/bin/activate
+            pip install example --no-index --no-deps --find-links dist --force-reinstall
+            pip install example pytest
+            pytest
+          '
+      - name: pytest
+        if: ${{ !startsWith(matrix.platform.target, 'x86') && !matrix.platform.native }}
+        uses: uraimo/run-on-arch-action@v3
+        with:
+          arch: ${{ matrix.platform.target }}
+          distro: alpine_latest
+          githubToken: ${{ github.token }}
+          install: |
+            apk add py3-virtualenv py3-packaging
+          run: |
+            set -e
+            python3 -m virtualenv .venv
+            source .venv/bin/activate
+            pip install example --no-index --no-deps --find-links dist --force-reinstall
+            pip install example pytest
+            pytest
+
+  macos:
+    runs-on: ${{ matrix.platform.runner }}
+    strategy:
+      matrix:
+        platform:
+          - runner: macos-15-intel
+            target: x86_64
+            artifact_name: x86_64
+          - runner: macos-latest
+            target: aarch64
+            artifact_name: aarch64-1
+          - runner: macos-15
+            target: aarch64
+            artifact_name: aarch64-2
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.x"
+      - name: Build wheels
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.platform.target }}
+          args: --release --out dist --find-interpreter
+          sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+      - name: Upload wheels
+        uses: actions/upload-artifact@v6
+        with:
+          name: wheels-macos-${{ matrix.platform.artifact_name }}
+          path: dist
+      - uses: astral-sh/setup-uv@v7
+      - name: pytest
+        run: |
+          set -e
+          uv venv .venv
+          source .venv/bin/activate
+          uv pip install example --no-index --no-deps --find-links dist --reinstall
+          uv pip install example pytest
+          pytest
+
+  release:
+    name: Release
+    runs-on: ubuntu-latest
+    if: ${{ startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}
+    needs: [linux, musllinux, macos]
+    permissions:
+      # Used to sign the release artifacts and/or publish via OIDC
+      id-token: write
+      # Used to generate artifact attestation
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v7
+      - name: Generate artifact attestation
+        uses: actions/attest@v4
+        with:
+          subject-path: 'wheels-*/*'
+      - name: Install uv
+        if: ${{ startsWith(github.ref, 'refs/tags/') }}
+        uses: astral-sh/setup-uv@v7
+      - name: Publish to PyPI
+        if: ${{ startsWith(github.ref, 'refs/tags/') }}
+        run: uv publish 'wheels-*/*'
+        env:
+          UV_PUBLISH_TOKEN: ${{ secrets.PYPI_API_TOKEN }}

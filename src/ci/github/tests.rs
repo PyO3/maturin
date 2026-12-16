@@ -36,6 +36,9 @@ fn assert_snapshot(output: &str, snapshot: &str) {
         "github_pyproject_detailed_targets.yml" => {
             expect_file!["__snapshot__/github_pyproject_detailed_targets.yml"].assert_eq(&conf)
         }
+        "github_pyproject_extra_runner.yml" => {
+            expect_file!["__snapshot__/github_pyproject_extra_runner.yml"].assert_eq(&conf)
+        }
         "github_emscripten.yml" => {
             expect_file!["__snapshot__/github_emscripten.yml"].assert_eq(&conf);
         }
@@ -785,4 +788,47 @@ fn test_generate_github_extra_runner_native_pytest() {
     assert!(conf.contains(
         "if: ${{ !startsWith(matrix.platform.target, 'x86') && !matrix.platform.native }}"
     ));
+}
+
+#[test]
+fn test_generate_github_pyproject_extra_runner_snapshot() {
+    let on = |arch: &str, runner: &str| {
+        let mut target = target(arch);
+        target.overrides.runner = Some(runner.to_string());
+        target
+    };
+    let mut riscv64_musl = on("riscv64gc-unknown-linux-musl", "ubuntu-24.04-riscv");
+    riscv64_musl.overrides.manylinux = Some("auto".to_string());
+    let github_config = GitHubCIConfig {
+        pytest: Some(true),
+        // `[[target]]` plus `extra-runner`: a native riscv64 runner and a
+        // cross-compiled target without a `runner`.
+        linux: Some(PlatformCIConfig {
+            target: Some(vec![target("x86_64"), target("aarch64")]),
+            extra_runner: Some(vec![
+                on("riscv64", "ubuntu-24.04-riscv"),
+                target("loongarch64"),
+            ]),
+            ..Default::default()
+        }),
+        // `extra-runner` only tables add their platform.
+        musllinux: Some(PlatformCIConfig {
+            extra_runner: Some(vec![riscv64_musl]),
+            ..Default::default()
+        }),
+        // Not native: macOS has no QEMU path.
+        macos: Some(PlatformCIConfig {
+            extra_runner: Some(vec![on("aarch64", "macos-15")]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let conf = render_with_config(
+        &GenerateCI::default(),
+        Some(&github_config),
+        &pyo3_bridge(None),
+        false,
+    );
+    assert_snapshot(&conf, "github_pyproject_extra_runner.yml");
 }

@@ -457,6 +457,7 @@ where
         write_python_packages(
             writer,
             &context.project.project_layout,
+            context.project.lib_target_name(),
             &context.project.target_dir,
             context.artifact.generate_stubs,
         )

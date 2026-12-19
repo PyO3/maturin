@@ -14,10 +14,19 @@ use std::fmt::Write as _;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
-/// PyPy's ABI tag for a Python version.
-/// PyPy 3.12 was first released with PyPy 8.0, older versions with PyPy 7.3.
+/// PyPy's ABI tags for a Python version, oldest first.
+/// PyPy 7.3 ships Python 3.11 and older, PyPy 8.0 ships 3.11 and 3.12, PyPy 8.1 ships 3.12.
+fn pypy_abi_tags(minor: usize) -> &'static [&'static str] {
+    match minor {
+        ..=10 => &["pp73"],
+        11 => &["pp73", "pp80"],
+        _ => &["pp80", "pp81"],
+    }
+}
+
+/// PyPy's ABI tag for a Python version when none is given: the oldest one.
 fn pypy_abi_tag(minor: usize) -> &'static str {
-    if minor >= 12 { "pp80" } else { "pp73" }
+    pypy_abi_tags(minor)[0]
 }
 
 fn graalpy_version_for_python_version(major: usize, minor: usize) -> Option<(usize, usize)> {
@@ -318,6 +327,18 @@ impl TargetPythonAbi {
         })
     }
 
+    /// Lookup a wellknown sysconfig for PyPy with the given ABI tag, e.g. `pp80`
+    pub fn lookup_pypy(
+        target: &Target,
+        python_version: (usize, usize),
+        abi_tag: &str,
+    ) -> Option<Self> {
+        let mut config = Self::lookup_one(target, InterpreterKind::PyPy, python_version, "")?;
+        config.ext_suffix =
+            synthesize_ext_suffix(target, InterpreterKind::PyPy, python_version, abi_tag)?;
+        Some(config)
+    }
+
     /// Lookup wellknown sysconfigs for a given target
     pub fn lookup_target(target: &Target) -> Vec<Self> {
         let mut configs = Vec::new();
@@ -334,7 +355,13 @@ impl TargetPythonAbi {
             ),
         ] {
             for minor in min_minor_ver..=max_minor_ver {
-                if let Some(config) = Self::lookup_one(target, python_impl, (3, minor), "") {
+                if python_impl == InterpreterKind::PyPy {
+                    configs.extend(
+                        pypy_abi_tags(minor)
+                            .iter()
+                            .filter_map(|abi_tag| Self::lookup_pypy(target, (3, minor), abi_tag)),
+                    );
+                } else if let Some(config) = Self::lookup_one(target, python_impl, (3, minor), "") {
                     configs.push(config);
                 }
             }

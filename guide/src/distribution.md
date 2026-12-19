@@ -240,6 +240,10 @@ include = [{ path = "path/**/*", format = "sdist" }]
 Maturin has decent cross compilation support for `pyo3` and `bin` bindings,
 other kind of bindings may work but aren't tested regularly.
 
+Without an interpreter for the target, maturin uses its bundled sysconfig, so `-i` takes a version such as `-i 3.13` or `-i pypy3.11`.
+PyPy 3.11 has the `pp73` and `pp80` ABIs and PyPy 3.12 has `pp80` and `pp81`. `-i pypy3.11` builds for the older one;
+to pick one, pass its wheel ABI tag, e.g. `-i pypy311_pp80`. `--find-interpreter` builds for all of them.
+
 ### Cross-compile to Linux/macOS
 
 #### Use Docker

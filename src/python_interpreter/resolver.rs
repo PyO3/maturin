@@ -88,13 +88,15 @@ type DiscoveryResult = (Vec<Candidate>, Option<PythonInterpreter>);
 
 /// A parsed interpreter specification from a user-provided string.
 ///
-/// Handles formats like `"python3.14t"`, `"pypy3.11"`, `"graalpy-3.10"`, `"3.9"`.
+/// Handles formats like `"python3.14t"`, `"pypy3.11"`, `"pypy311_pp80"`, `"graalpy-3.10"`, `"3.9"`.
 #[derive(Debug, Clone)]
 struct InterpreterSpec {
     kind: InterpreterKind,
     major: usize,
     minor: usize,
     abiflags: String,
+    /// PyPy ABI tag such as `pp80`, when the spec names one
+    abi_tag: Option<String>,
 }
 
 impl InterpreterSpec {
@@ -102,6 +104,7 @@ impl InterpreterSpec {
     ///
     /// Accepts:
     /// - `pypy3.11` or `pypy-3.11`
+    /// - `pypy311_pp80` (a PyPy ABI tag as in wheel filenames)
     /// - `graalpy3.10` or `graalpy-3.10`
     /// - `python3.14t` or `python-3.14t`
     /// - `3.9` or `3.14t` (bare version, assumes CPython)
@@ -140,6 +143,27 @@ impl InterpreterSpec {
             return Ok(None);
         }
 
+        // A PyPy ABI tag as in wheel filenames, e.g. `pypy311_pp80`
+        if kind == InterpreterKind::PyPy
+            && let Some((version, abi_tag)) = ver_str.split_once('_')
+        {
+            let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+            if version.len() < 2
+                || !is_digits(version)
+                || !abi_tag.strip_prefix("pp").is_some_and(is_digits)
+            {
+                return Ok(None);
+            }
+            let (major, minor) = version.split_at(1);
+            return Ok(Some(InterpreterSpec {
+                kind,
+                major: major.parse()?,
+                minor: minor.parse()?,
+                abiflags: String::new(),
+                abi_tag: Some(abi_tag.to_string()),
+            }));
+        }
+
         let (ver_str, abiflags) = if let Some(v) = ver_str.strip_suffix('t') {
             (v, "t")
         } else {
@@ -174,6 +198,7 @@ impl InterpreterSpec {
             major,
             minor,
             abiflags: abiflags.to_string(),
+            abi_tag: None,
         }))
     }
 
@@ -939,12 +964,17 @@ impl<'a> InterpreterResolver<'a> {
                     continue;
                 }
             };
-            let sysconfig = TargetPythonAbi::lookup_one(
-                self.target,
-                spec.kind,
-                (spec.major, spec.minor),
-                &spec.abiflags,
-            )
+            let sysconfig = match &spec.abi_tag {
+                Some(abi_tag) => {
+                    TargetPythonAbi::lookup_pypy(self.target, (spec.major, spec.minor), abi_tag)
+                }
+                None => TargetPythonAbi::lookup_one(
+                    self.target,
+                    spec.kind,
+                    (spec.major, spec.minor),
+                    &spec.abiflags,
+                ),
+            }
             .with_context(|| {
                 format!(
                     "Failed to find a {} {}.{} interpreter in known sysconfig",
@@ -1237,6 +1267,66 @@ mod tests {
         assert_eq!(spec.kind, InterpreterKind::PyPy);
         assert_eq!(spec.major, 3);
         assert_eq!(spec.minor, 10);
+    }
+
+    #[test]
+    fn test_interpreter_spec_pypy_abi_tag() {
+        let spec = InterpreterSpec::parse("pypy311_pp80").unwrap().unwrap();
+        assert_eq!(spec.kind, InterpreterKind::PyPy);
+        assert_eq!((spec.major, spec.minor), (3, 11));
+        assert_eq!(spec.abi_tag.as_deref(), Some("pp80"));
+        assert_eq!(
+            InterpreterSpec::parse("pypy3.11").unwrap().unwrap().abi_tag,
+            None
+        );
+
+        for name in [
+            "pypy3_pp80",
+            "pypy3.11_pp80",
+            "pypy311_80",
+            "pypy311_pp",
+            "pypy311_",
+        ] {
+            assert!(InterpreterSpec::parse(name).unwrap().is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn test_find_in_sysconfig_pypy_abi_tags() {
+        let mut target = Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
+        target.set_cross_compiling(true);
+        let bridge = pyo3_bridge(None);
+        let ext_suffixes = |interpreters: &[PathBuf], find_interpreter: bool| {
+            InterpreterResolver::new(&target, &bridge, None, interpreters, find_interpreter, true)
+                .find_in_sysconfig(interpreters)
+                .unwrap()
+                .into_iter()
+                .filter(|interp| interp.interpreter_kind == InterpreterKind::PyPy)
+                .map(|interp| interp.ext_suffix.clone())
+                .collect::<Vec<_>>()
+        };
+
+        let named = ["pypy3.11", "pypy311_pp80", "pypy312_pp81"].map(PathBuf::from);
+        assert_eq!(
+            ext_suffixes(&named, false),
+            [
+                ".pypy311-pp73-x86_64-linux-gnu.so",
+                ".pypy311-pp80-x86_64-linux-gnu.so",
+                ".pypy312-pp81-x86_64-linux-gnu.so",
+            ]
+        );
+        let found = ext_suffixes(&[], true);
+        for ext_suffix in [
+            ".pypy311-pp73-x86_64-linux-gnu.so",
+            ".pypy311-pp80-x86_64-linux-gnu.so",
+            ".pypy312-pp80-x86_64-linux-gnu.so",
+            ".pypy312-pp81-x86_64-linux-gnu.so",
+        ] {
+            assert!(
+                found.iter().any(|s| s == ext_suffix),
+                "{ext_suffix}: {found:?}"
+            );
+        }
     }
 
     #[test]

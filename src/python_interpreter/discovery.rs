@@ -898,10 +898,11 @@ mod tests {
     #[case::pyo3_029(8, 15, 11, 11, &[
         "CPython 3.8", "CPython 3.9", "CPython 3.10", "CPython 3.11",
         "CPython 3.12", "CPython 3.13", "CPython 3.14", "CPython 3.15",
-        "CPython 3.14t", "CPython 3.15t", "PyPy 3.11",
+        "CPython 3.14t", "CPython 3.15t", "PyPy 3.11", "PyPy 3.11",
     ])]
     #[case::limited_cpython(13, 14, 11, 12, &[
-        "CPython 3.13", "CPython 3.14", "CPython 3.14t", "PyPy 3.11", "PyPy 3.12",
+        "CPython 3.13", "CPython 3.14", "CPython 3.14t", "PyPy 3.11", "PyPy 3.11", "PyPy 3.12",
+        "PyPy 3.12",
     ])]
     fn test_lookup_target_respects_binding_version_ranges(
         #[case] cpython_min: usize,
@@ -955,6 +956,8 @@ mod tests {
                 "PyPy 3.9",
                 "PyPy 3.10",
                 "PyPy 3.11",
+                "PyPy 3.11",
+                "PyPy 3.12",
                 "PyPy 3.12",
             ]
         "#]];
@@ -990,6 +993,8 @@ mod tests {
                 "PyPy 3.9",
                 "PyPy 3.10",
                 "PyPy 3.11",
+                "PyPy 3.11",
+                "PyPy 3.12",
                 "PyPy 3.12",
             ]
         "#]];
@@ -1017,6 +1022,8 @@ mod tests {
                 "PyPy 3.9",
                 "PyPy 3.10",
                 "PyPy 3.11",
+                "PyPy 3.11",
+                "PyPy 3.12",
                 "PyPy 3.12",
             ]
         "#]];
@@ -1040,6 +1047,8 @@ mod tests {
                 "CPython 3.15",
                 "PyPy 3.10",
                 "PyPy 3.11",
+                "PyPy 3.11",
+                "PyPy 3.12",
                 "PyPy 3.12",
             ]
         "#]];
@@ -1074,6 +1083,8 @@ mod tests {
                 "PyPy 3.9",
                 "PyPy 3.10",
                 "PyPy 3.11",
+                "PyPy 3.11",
+                "PyPy 3.12",
                 "PyPy 3.12",
             ]
         "#]];

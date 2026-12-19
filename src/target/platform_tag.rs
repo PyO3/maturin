@@ -1183,6 +1183,7 @@ mod tests {
         for (triple, expected) in [
             ("aarch64-linux-android", "android_24_arm64_v8a"),
             ("armv7-linux-androideabi", "android_24_armeabi_v7a"),
+            ("thumbv7neon-linux-androideabi", "android_24_armeabi_v7a"),
             ("i686-linux-android", "android_24_x86"),
             ("x86_64-linux-android", "android_24_x86_64"),
         ] {

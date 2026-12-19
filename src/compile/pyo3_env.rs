@@ -117,7 +117,8 @@ pub(super) fn configure_pyo3_env(
         ) {
             let pyo3_config =
                 interpreter.pyo3_config_file_with_platform(target, stable_abi, use_target_abi);
-            let config_file = if let Some(cache_dir) = env::var_os("MATURIN_PYO3_CONFIG_CACHE_DIR")
+            let config_file = if let Some(cache_dir) =
+                env::var_os("MATURIN_PYO3_CONFIG_CACHE_DIR").filter(|value| !value.is_empty())
             {
                 cached_pyo3_config_path(Path::new(&cache_dir), &pyo3_config)?
             } else {

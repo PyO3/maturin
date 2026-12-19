@@ -48,7 +48,7 @@ Config-settings take priority over `MATURIN_PEP517_ARGS`; the environment variab
 * `MATURIN_PYO3_CONFIG_CACHE_DIR`: Absolute path to a directory for **generated** PyO3
   configs. Set it to the same directory outside your worktrees to reuse Cargo build
   artifacts after copying a worktree with its target directory. Configs with different
-  contents use different filenames. If unset, configs remain in the build target
+  contents use different filenames. If unset or empty, configs remain in the build target
   directory. An explicit `PYO3_CONFIG_FILE` takes precedence.
 
 ## Networking environment variables

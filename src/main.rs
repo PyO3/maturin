@@ -132,6 +132,9 @@ enum Command {
         /// directory in the project's target directory
         #[arg(short, long)]
         out: Option<PathBuf>,
+        /// Bundle Rust dependencies for offline builds using `cargo vendor`
+        #[arg(long)]
+        vendor: bool,
     },
     /// Create a new cargo project in an existing directory
     #[cfg(feature = "scaffolding")]
@@ -263,7 +266,11 @@ fn run() -> Result<()> {
         } => commands::publish::publish(build, publish, debug, no_strip, no_sdist, pgo)?,
         Command::ListPython { target } => commands::list_python(target)?,
         Command::Develop(develop_options) => commands::develop::develop_cmd(develop_options)?,
-        Command::SDist { manifest_path, out } => commands::sdist::sdist(manifest_path, out)?,
+        Command::SDist {
+            manifest_path,
+            out,
+            vendor,
+        } => commands::sdist::sdist(manifest_path, out, vendor)?,
         Command::Pep517(subcommand) => commands::pep517::pep517(subcommand)?,
         #[cfg(feature = "scaffolding")]
         Command::InitProject { path, options } => commands::init_project(path, options)?,

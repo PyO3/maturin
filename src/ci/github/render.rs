@@ -196,6 +196,7 @@ fn emit_platform_job(
         platform,
         context.setup_python,
         context.min_python_minor,
+        targets.iter().any(|t| t.native),
     );
 
     let maturin_args = build_maturin_args(
@@ -241,6 +242,7 @@ fn emit_platform_job(
             context.project_name,
             &chdir,
             context.min_python_minor,
+            targets,
         );
     }
 }
@@ -292,6 +294,9 @@ fn emit_target_matrix(y: &mut Yaml, targets: &[ResolvedTarget]) {
         if let Some(python_arch) = &target.python_arch {
             y.field("python_arch", python_arch);
         }
+        if target.native {
+            y.line("native: true");
+        }
         emit_varying_matrix_fields(y, targets, target);
         y.dedent();
     }
@@ -303,11 +308,12 @@ fn emit_platform_setup(
     platform: Platform,
     setup_python: bool,
     min_python_minor: Option<u8>,
+    has_native: bool,
 ) {
     match platform {
         Platform::Emscripten => emit_emscripten_setup(y),
         Platform::Android => {}
-        _ if setup_python => emit_python_setup(y, platform, min_python_minor),
+        _ if setup_python => emit_python_setup(y, platform, min_python_minor, has_native),
         _ => {}
     }
 }
@@ -356,7 +362,12 @@ fn emit_emscripten_setup(y: &mut Yaml) {
         .line("- run: pip install pyodide-build");
 }
 
-fn emit_python_setup(y: &mut Yaml, platform: Platform, min_python_minor: Option<u8>) {
+fn emit_python_setup(
+    y: &mut Yaml,
+    platform: Platform,
+    min_python_minor: Option<u8>,
+    has_native: bool,
+) {
     let python_version = match (platform, min_python_minor) {
         (Platform::Windows, Some(minor)) if minor >= 13 => format!("3.{minor}"),
         (Platform::Windows, _) => "3.13".to_string(),
@@ -364,9 +375,13 @@ fn emit_python_setup(y: &mut Yaml, platform: Platform, min_python_minor: Option<
         _ => "3.x".to_string(),
     };
 
-    y.line("- uses: actions/setup-python@v6")
-        .indent()
-        .line("with:")
+    y.line("- uses: actions/setup-python@v6").indent();
+    // setup-python has no builds for some native runner arches (e.g.
+    // riscv64); Linux builds run in containers and uv brings its own Python.
+    if has_native {
+        y.line("if: ${{ !matrix.platform.native }}");
+    }
+    y.line("with:")
         .indent()
         .line(format!("python-version: \"{python_version}\""));
     if matches!(platform, Platform::Windows) {
@@ -631,11 +646,19 @@ fn emit_pytest_steps(
     project_name: &str,
     chdir: &str,
     min_python_minor: Option<u8>,
+    targets: &[ResolvedTarget],
 ) {
+    // Targets on native runners test the wheel on the host instead of QEMU.
+    let native = targets
+        .iter()
+        .any(|t| t.native)
+        .then_some("matrix.platform.native");
     match platform {
         Platform::All | Platform::Android => {}
-        Platform::ManyLinux => emit_manylinux_pytest(y, project_name, chdir, min_python_minor),
-        Platform::Musllinux => emit_musllinux_pytest(y, project_name, chdir),
+        Platform::ManyLinux => {
+            emit_manylinux_pytest(y, project_name, chdir, min_python_minor, native)
+        }
+        Platform::Musllinux => emit_musllinux_pytest(y, project_name, chdir, native),
         Platform::Windows => {
             emit_uv_pytest(
                 y,
@@ -662,12 +685,17 @@ fn emit_manylinux_pytest(
     project_name: &str,
     chdir: &str,
     min_python_minor: Option<u8>,
+    native: Option<&str>,
 ) {
-    let if_x86_64 = gha_expr(&format!("startsWith({MATRIX_TARGET}, 'x86_64')"));
+    let (if_host, if_qemu) = pytest_conditions(
+        &format!("startsWith({MATRIX_TARGET}, 'x86_64')"),
+        &format!("!startsWith({MATRIX_TARGET}, 'x86') && {MATRIX_TARGET} != 'ppc64'"),
+        native,
+    );
 
     y.line("- uses: astral-sh/setup-uv@v7")
         .indent()
-        .line(format!("if: {if_x86_64}"))
+        .line(format!("if: {if_host}"))
         .dedent();
 
     emit_uv_pytest(
@@ -675,7 +703,7 @@ fn emit_manylinux_pytest(
         project_name,
         chdir,
         ".venv/bin/activate",
-        Some(&if_x86_64),
+        Some(&if_host),
         Some("bash"),
     );
 
@@ -684,12 +712,7 @@ fn emit_manylinux_pytest(
 
     y.line("- name: pytest")
         .indent()
-        .line(format!(
-            "if: {}",
-            gha_expr(&format!(
-                "!startsWith({MATRIX_TARGET}, 'x86') && {MATRIX_TARGET} != 'ppc64'"
-            ))
-        ))
+        .line(format!("if: {if_qemu}"))
         .line("uses: uraimo/run-on-arch-action@v3")
         .line("with:")
         .indent();
@@ -731,9 +754,12 @@ fn emit_manylinux_pytest(
 }
 
 /// Emit pytest steps for musllinux: docker (x86_64) + QEMU cross-arch.
-fn emit_musllinux_pytest(y: &mut Yaml, project_name: &str, chdir: &str) {
-    let if_x86_64 = gha_expr(&format!("startsWith({MATRIX_TARGET}, 'x86_64')"));
-    let if_not_x86 = gha_expr(&format!("!startsWith({MATRIX_TARGET}, 'x86')"));
+fn emit_musllinux_pytest(y: &mut Yaml, project_name: &str, chdir: &str, native: Option<&str>) {
+    let (if_x86_64, if_not_x86) = pytest_conditions(
+        &format!("startsWith({MATRIX_TARGET}, 'x86_64')"),
+        &format!("!startsWith({MATRIX_TARGET}, 'x86')"),
+        native,
+    );
 
     y.line("- name: pytest")
         .indent()
@@ -745,7 +771,7 @@ fn emit_musllinux_pytest(y: &mut Yaml, project_name: &str, chdir: &str) {
         "docker run --rm -v {}:/io -w /io alpine:latest sh -c '",
         gha_expr(GITHUB_WORKSPACE)
     ));
-    y.line("  apk add py3-pip py3-virtualenv");
+    y.line("  apk add py3-pip py3-virtualenv py3-packaging");
     y.line("  python3 -m virtualenv .venv");
     y.line("  source .venv/bin/activate");
     y.line(format!(
@@ -768,7 +794,7 @@ fn emit_musllinux_pytest(y: &mut Yaml, project_name: &str, chdir: &str) {
     y.line(format!("githubToken: {}", gha_expr(GITHUB_TOKEN)));
     y.line("install: |");
     y.indent();
-    y.line("apk add py3-virtualenv");
+    y.line("apk add py3-virtualenv py3-packaging");
     y.dedent();
     y.line("run: |");
     y.indent();
@@ -781,6 +807,18 @@ fn emit_musllinux_pytest(y: &mut Yaml, project_name: &str, chdir: &str) {
     y.line(format!("pip install {project_name} pytest"));
     y.line(format!("{chdir}pytest"));
     y.dedent_by(3);
+}
+
+/// Build the `if:` expressions for the host and QEMU pytest steps,
+/// moving targets matched by the `native` condition from QEMU to the host.
+fn pytest_conditions(host: &str, qemu: &str, native: Option<&str>) -> (String, String) {
+    match native {
+        None => (gha_expr(host), gha_expr(qemu)),
+        Some(native) => (
+            gha_expr(&format!("{host} || {native}")),
+            gha_expr(&format!("{qemu} && !{native}")),
+        ),
+    }
 }
 
 /// Emit uv-based pytest steps (shared by manylinux host, windows, macos).

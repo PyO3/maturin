@@ -154,6 +154,10 @@ pub(crate) struct ResolvedTarget {
     pub rustup_components: Option<String>,
     pub before_script_linux: Option<String>,
     pub extra_args: Option<String>,
+    /// Built on a runner native to its arch (a manylinux or musllinux
+    /// `extra-runner` entry with an explicit `runner`), so its wheel is
+    /// tested on the host, not under QEMU
+    pub native: bool,
 }
 
 /// Resolved CI configuration after merging CLI args with pyproject.toml

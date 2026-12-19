@@ -45,7 +45,7 @@ pub struct GitHubCIConfig {
 
 /// Shared CI configuration overrides used by both platform-level and
 /// per-target CI configuration.
-#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct CIConfigOverrides {
@@ -76,6 +76,9 @@ pub struct PlatformCIConfig {
     pub targets: Option<Vec<String>>,
     /// Detailed per-target configuration (mutually exclusive with `targets`)
     pub target: Option<Vec<TargetCIConfig>>,
+    /// Targets built on extra runners, appended to the default, `targets` or
+    /// `target` list (e.g. a riscv64 target on a native RISC-V runner)
+    pub extra_runner: Option<Vec<TargetCIConfig>>,
     /// Platform-level overrides
     #[serde(flatten)]
     pub overrides: CIConfigOverrides,

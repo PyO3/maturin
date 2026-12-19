@@ -265,6 +265,25 @@ targets = ["aarch64"]
 # arch = "aarch64"
 # runner = "self-hosted-arm64"
 # before-script-linux = "yum install -y openssl-devel"
+
+# Extra runners: targets appended to the platform's default, `targets` or
+# `target` list, e.g. riscv64 on a RISE native RISC-V runner. A platform table
+# holding only `extra-runner` adds that platform without dropping the other ones.
+# Assumes project maintainers have already handled any required infrastructure,
+# e.g. enabling a GitHub App to expose runners with nonstandard labels.
+# Entries that set `runner` are assumed native to their arch, so with `pytest`
+# their wheels are tested on the runner itself instead of under QEMU.
+# Note that musllinux riscv64 needs a maturin-action release which includes the
+# right container images in its manifest.
+# [[tool.maturin.generate-ci.github.linux.extra-runner]]
+# arch = "riscv64"
+# runner = "ubuntu-24.04-riscv"
+#
+# [[tool.maturin.generate-ci.github.musllinux.extra-runner]]
+# arch = "riscv64gc-unknown-linux-musl"
+# runner = "ubuntu-24.04-riscv"
+# # maturin-action has no riscv64 container for `musllinux_1_2`; `auto` picks one
+# manylinux = "auto"
 ```
 
 Supported platform tables under `[tool.maturin.generate-ci.github]` are

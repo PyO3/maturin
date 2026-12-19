@@ -66,6 +66,15 @@ fn configured_platforms(
     platforms
 }
 
+/// Whether a platform table only adds `extra-runner` targets. An empty
+/// `extra-runner` list counts as absent.
+fn is_extra_runner_only(config: &PlatformCIConfig) -> bool {
+    config.extra_runner.as_ref().is_some_and(|t| !t.is_empty())
+        && config.targets.is_none()
+        && config.target.is_none()
+        && config.overrides == CIConfigOverrides::default()
+}
+
 fn platform_config_for(
     github_config: Option<&GitHubCIConfig>,
     platform: Platform,
@@ -92,7 +101,7 @@ pub(crate) fn resolve_platform_targets(
         validate_platform_config(&platform_name, config)?;
     }
 
-    let target_entries: Vec<(String, Option<&TargetCIConfig>)> = match platform_config {
+    let mut target_entries: Vec<(String, Option<&TargetCIConfig>)> = match platform_config {
         Some(config) if config.target.is_some() => config
             .target
             .as_ref()
@@ -113,9 +122,13 @@ pub(crate) fn resolve_platform_targets(
             .map(|target| ((*target).to_string(), None))
             .collect(),
     };
+    let native_from = target_entries.len();
+    if let Some(extra_runners) = platform_config.and_then(|config| config.extra_runner.as_ref()) {
+        target_entries.extend(extra_runners.iter().map(|t| (t.arch.clone(), Some(t))));
+    }
 
     let mut resolved = Vec::with_capacity(target_entries.len());
-    for (arch, per_target) in target_entries {
+    for (index, (arch, per_target)) in target_entries.into_iter().enumerate() {
         let python_arch = platform.default_python_arch(&arch);
 
         let pt = |field: fn(&CIConfigOverrides) -> &Option<String>| {
@@ -143,6 +156,10 @@ pub(crate) fn resolve_platform_targets(
                 pl(|o| &o.args),
                 github_config.and_then(|config| config.args.as_deref()),
             ),
+            // Only the Linux jobs have a QEMU path to skip.
+            native: index >= native_from
+                && pt(|o| &o.runner).is_some()
+                && matches!(platform, Platform::ManyLinux | Platform::Musllinux),
         });
     }
 
@@ -188,12 +205,19 @@ pub(crate) fn resolve_config(
             .copied()
             .collect()
     } else if let Some(config) = github_config {
-        let platforms = configured_platforms(config, bridge_model);
+        // Tables with only `extra-runner` add their platform instead of
+        // narrowing the generated platforms down to the configured ones.
+        let (extra_only, mut platforms): (BTreeSet<_>, BTreeSet<_>) =
+            configured_platforms(config, bridge_model)
+                .into_iter()
+                .partition(|&platform| {
+                    platform_config_for(github_config, platform).is_some_and(is_extra_runner_only)
+                });
         if platforms.is_empty() {
-            Platform::defaults().iter().copied().collect()
-        } else {
-            platforms
+            platforms.extend(Platform::defaults());
         }
+        platforms.extend(extra_only);
+        platforms
     } else {
         Platform::defaults().iter().copied().collect()
     };

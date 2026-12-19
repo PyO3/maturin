@@ -33,6 +33,7 @@ use self::pyproject::{
 };
 pub use self::unpack::{UnpackedSdist, unpack_sdist};
 use self::utils::{common_path_prefix, is_compiled_artifact, normalize_path};
+pub(crate) use self::vendor::is_vendored_sdist;
 
 /// A file (readme or license) referenced by a Cargo.toml manifest field that
 /// has been resolved to an absolute path and is ready to be added to the sdist.

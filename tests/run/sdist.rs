@@ -3242,6 +3242,55 @@ fn sdist_vendor_offline(#[values(false, true)] workspace: bool) {
     }
 }
 
+#[test]
+fn sdist_vendor_preserves_wheel_includes() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let project = vendor_project(tmp.path());
+    fs_err::create_dir_all(project.join("python/probe"))?;
+    fs_err::write(project.join("python/probe/__init__.py"), "")?;
+    fs_err::create_dir_all(project.join("python/share/en"))?;
+    fs_err::write(project.join("python/share/en/messages.json"), "{}")?;
+    // Cargo's vendor/itoa/.cargo-checksum.json also matches the first pattern.
+    fs_err::OpenOptions::new()
+        .append(true)
+        .open(project.join("pyproject.toml"))?
+        .write_all(
+            b"python-source = \"python\"\ninclude = [\"*/*/*.json\", \".cargo/config.toml\"]\n",
+        )?;
+
+    let output = vendor_command(&project, tmp.path())
+        .arg("--vendor")
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let unpacked = unpack_sdist(&tmp.path().join("probe-0.1.0.tar.gz"))?;
+    let wheels = tmp.path().join("wheels");
+    let output = Command::new(env!("CARGO_BIN_EXE_maturin"))
+        .current_dir(unpacked.pyproject_toml.parent().unwrap())
+        .env("CARGO_HOME", tmp.path().join("home"))
+        .env("CARGO_TARGET_DIR", tmp.path().join("target"))
+        .args(["build", "--offline", "--locked", "-j1", "--out"])
+        .arg(&wheels)
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let path = fs_err::read_dir(wheels)?
+        .next()
+        .expect("expected a wheel")?
+        .path();
+    let mut wheel = zip::ZipArchive::new(fs_err::File::open(path)?)?;
+    assert!(wheel.by_name("share/en/messages.json").is_ok());
+    assert!(wheel.by_name("vendor/itoa/.cargo-checksum.json").is_err());
+    assert!(wheel.by_name(".cargo/config.toml").is_err());
+    Ok(())
+}
+
 #[rstest::rstest]
 #[case(".cargo/config")]
 #[case(".cargo/config.toml")]

@@ -234,7 +234,7 @@ def _extract_manifest_path_args(args: list[str]) -> list[str]:
                 extracted.extend(["--manifest-path", args[idx + 1]])
                 idx += 2
                 continue
-        elif arg.startswith("--manifest-path="):
+        elif arg.startswith(("--manifest-path=", "-m=")):
             extracted.append(arg)
         elif arg.startswith("-m") and len(arg) > 2:
             extracted.extend(["--manifest-path", arg[2:]])

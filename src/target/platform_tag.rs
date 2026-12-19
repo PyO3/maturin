@@ -210,6 +210,12 @@ fn get_platform_tag_with_env(
         }
         // AIX
         (Os::Aix, _) => aix_platform_tag(target)?,
+        // Solaris / illumos when cross compiling: every release Rust supports
+        // reports `uname -r` 5.11, and `uname -m` is `i86pc` on x86_64 and `sun4v` on SPARC
+        (Os::Solaris | Os::Illumos, _) if target.cross_compiling() => {
+            let machine = if target.target_arch() == Arch::X86_64 { "i86pc" } else { "sun4v" };
+            posix_fallback_platform_tag(target.target_os(), "5.11", machine)?
+        }
         // osname_release_machine fallback for any POSIX system
         (_, _) => {
             let info = PlatformInfo::new()
@@ -1262,6 +1268,25 @@ mod tests {
             posix_fallback_platform_tag(Os::Illumos, "5.11", "i86pc").unwrap(),
             "solaris_2_11_i86pc_64bit"
         );
+        for (triple, expected) in [
+            ("x86_64-unknown-illumos", "solaris_2_11_i86pc_64bit"),
+            ("x86_64-pc-solaris", "solaris_2_11_i86pc_64bit"),
+            ("sparcv9-sun-solaris", "solaris_2_11_sun4v_64bit"),
+        ] {
+            let mut target = Target::from_resolved_target_triple(triple).unwrap();
+            target.set_cross_compiling(true);
+            let tags = super::get_platform_tag_with_env(
+                &target,
+                &[],
+                false,
+                MacosDeploymentTargets::default(),
+                Path::new("."),
+                false,
+                |_| None,
+            )
+            .unwrap();
+            assert_eq!(tags, BTreeSet::from([expected.to_string()]), "{triple}");
+        }
         assert_eq!(parse_emcc_version("3.1.58-git\n"), "3.1.58");
         assert_eq!(parse_emcc_version("3.1.58\n"), "3.1.58");
     }

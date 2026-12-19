@@ -4,6 +4,7 @@ mod path_deps;
 mod pyproject;
 mod unpack;
 mod utils;
+mod vendor;
 
 use crate::pyproject_toml::SdistGenerator;
 use crate::{Metadata24, ModuleWriter, PyProjectToml, SDistWriter, VirtualWriter};
@@ -1068,13 +1069,13 @@ fn add_workspace_manifest(
 /// 4. Workspace manifest
 /// 5. pyproject.toml
 /// 6. Python sources
-fn add_cargo_package_files_to_sdist(
-    project: &crate::ProjectContext,
+fn add_cargo_package_files_to_sdist<'a>(
+    project: &'a crate::ProjectContext,
     pyproject: &PyProjectToml,
     pyproject_toml_path: &Path,
     writer: &mut VirtualWriter<SDistWriter>,
-    root_dir: &Path,
-) -> Result<Option<SdistCargoLock>> {
+    root_dir: &'a Path,
+) -> Result<(Option<SdistCargoLock>, SdistContext<'a>)> {
     let ctx = SdistContext::new(project, pyproject_toml_path, root_dir)?;
     let workspace_root = project.cargo_metadata.workspace_root.as_std_path();
     let normalized_pyproject_dir = ctx.pyproject_dir.normalize()?.into_path_buf();
@@ -1110,7 +1111,7 @@ fn add_cargo_package_files_to_sdist(
     // 7. Add python source files
     add_python_sources(writer, &ctx)?;
 
-    Ok(cargo_lock)
+    Ok((cargo_lock, ctx))
 }
 
 /// Add every license file recorded in `PKG-INFO` at its `License-File` path.
@@ -1170,6 +1171,7 @@ pub fn source_distribution(
     artifact: &crate::ArtifactContext,
     pyproject: &PyProjectToml,
     excludes: Override,
+    vendor: bool,
 ) -> Result<PathBuf> {
     let pyproject_toml_path = project
         .pyproject_toml_path
@@ -1194,18 +1196,24 @@ pub fn source_distribution(
     ));
 
     let pyproject_dir = pyproject_toml_path.parent().unwrap();
-    let cargo_lock = match pyproject.sdist_generator() {
-        SdistGenerator::Cargo => add_cargo_package_files_to_sdist(
-            project,
-            pyproject,
-            &pyproject_toml_path,
-            &mut writer,
-            &root_dir,
-        )?,
+    let (cargo_lock, vendor_ctx) = match pyproject.sdist_generator() {
+        SdistGenerator::Cargo => {
+            let (lock, ctx) = add_cargo_package_files_to_sdist(
+                project,
+                pyproject,
+                &pyproject_toml_path,
+                &mut writer,
+                &root_dir,
+            )?;
+            (lock, vendor.then_some(ctx))
+        }
         SdistGenerator::Git => {
+            if vendor {
+                bail!("`--vendor` requires the Cargo sdist generator");
+            }
             reject_parent_relative_metadata_paths(pyproject)?;
             add_git_tracked_files_to_sdist(&pyproject_toml_path, &mut writer, &root_dir)?;
-            None
+            (None, None)
         }
     };
 
@@ -1223,6 +1231,10 @@ pub fn source_distribution(
 
     if let Some(cargo_lock) = cargo_lock {
         cargo_lock.update(&mut writer, &project.cargo_options)?;
+    }
+
+    if let Some(ctx) = vendor_ctx {
+        vendor::add_dependencies(&mut writer, &ctx)?;
     }
 
     let pkg_info = root_dir.join("PKG-INFO");

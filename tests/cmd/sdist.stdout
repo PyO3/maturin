@@ -23,5 +23,8 @@ Options:
           The directory to store the built wheels in. Defaults to a new "wheels" directory in the
           project's target directory
 
+      --vendor
+          Bundle Rust dependencies for offline builds using `cargo vendor`
+
   -h, --help
           Print help (see a summary with '-h')

@@ -1,10 +1,12 @@
 use super::ensure_target_maturin_dir;
 use crate::target::rustc_macosx_target_version;
 use crate::{BridgeModel, BuildContext, PythonInterpreter, Target};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use fs_err as fs;
 use normpath::PathExt;
+use sha2::{Digest, Sha256};
 use std::env;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use tracing::debug;
 
@@ -115,16 +117,22 @@ pub(super) fn configure_pyo3_env(
         ) {
             let pyo3_config =
                 interpreter.pyo3_config_file_with_platform(target, stable_abi, use_target_abi);
-            let maturin_target_dir = ensure_target_maturin_dir(&context.project.target_dir)?;
-            let config_file = maturin_target_dir.join(format!(
-                "pyo3-config-{}-{}.{}{}.txt",
-                target_triple,
-                interpreter.major,
-                interpreter.minor,
-                stable_abi
-                    .map(|stable_abi| format!("-{}", stable_abi.kind))
-                    .unwrap_or_default()
-            ));
+            let config_file = if let Some(cache_dir) =
+                env::var_os("MATURIN_PYO3_CONFIG_CACHE_DIR").filter(|value| !value.is_empty())
+            {
+                cached_pyo3_config_path(Path::new(&cache_dir), &pyo3_config)?
+            } else {
+                let maturin_target_dir = ensure_target_maturin_dir(&context.project.target_dir)?;
+                maturin_target_dir.join(format!(
+                    "pyo3-config-{}-{}.{}{}.txt",
+                    target_triple,
+                    interpreter.major,
+                    interpreter.minor,
+                    stable_abi
+                        .map(|stable_abi| format!("-{}", stable_abi.kind))
+                        .unwrap_or_default()
+                ))
+            };
             // We don't want to rewrite the file every time as that will make cargo
             // trigger a rebuild of the project every time
             write_file_if_changed(&config_file, &pyo3_config)?;
@@ -148,7 +156,20 @@ pub(super) fn configure_pyo3_env(
     Ok(())
 }
 
-pub(super) fn write_file_if_changed(config_file: &std::path::Path, content: &str) -> Result<()> {
+/// A stable filename lets Cargo reuse copied build artifacts, while changes to
+/// the generated config still change the environment value Cargo fingerprints.
+fn cached_pyo3_config_path(cache_dir: &Path, content: &str) -> Result<PathBuf> {
+    ensure!(
+        cache_dir.is_absolute(),
+        "MATURIN_PYO3_CONFIG_CACHE_DIR must be an absolute path"
+    );
+    fs::create_dir_all(cache_dir)?;
+    let digest = Sha256::digest(content.as_bytes());
+    let hash = crate::util::sha256_hex(&digest);
+    Ok(cache_dir.join(format!("pyo3-config-{hash}.txt")))
+}
+
+pub(super) fn write_file_if_changed(config_file: &Path, content: &str) -> Result<()> {
     let existing = fs::read_to_string(config_file).unwrap_or_default();
     if content != existing {
         // Write via a per-process temp file and rename so concurrent maturin builds
@@ -202,4 +223,38 @@ pub(super) fn macos_deployment_target_with_env(
     }
     let (major, minor) = rustc_macosx_target_version(target_triple);
     (format!("{major}.{minor}"), "default")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_generated_configs_share_paths_only_when_contents_match() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache with spaces");
+        let cpython = "implementation=CPython\nversion=3.9\n";
+        let alternative = "implementation=CPython\nversion=3.10\n";
+        let first = cached_pyo3_config_path(&cache, cpython).unwrap();
+        let same = cached_pyo3_config_path(&cache, cpython).unwrap();
+        let different = cached_pyo3_config_path(&cache, alternative).unwrap();
+
+        assert_eq!(first, same);
+        assert_ne!(first, different);
+        assert_eq!(first.parent(), Some(cache.as_path()));
+
+        write_file_if_changed(&first, cpython).unwrap();
+        write_file_if_changed(&different, alternative).unwrap();
+        assert_eq!(fs::read_to_string(&first).unwrap(), cpython);
+        assert_eq!(fs::read_to_string(&different).unwrap(), alternative);
+    }
+
+    #[test]
+    fn cached_generated_config_rejects_relative_directory() {
+        let error = cached_pyo3_config_path(Path::new("target/cache"), "config").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "MATURIN_PYO3_CONFIG_CACHE_DIR must be an absolute path"
+        );
+    }
 }

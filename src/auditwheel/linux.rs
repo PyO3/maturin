@@ -16,6 +16,7 @@ use crate::artifact::BuildArtifact;
 use crate::target::{Arch, Target};
 use anyhow::{Context, Result, bail};
 use fs_err::File;
+use goblin::elf::header::EM_ARM;
 use goblin::elf::{Elf, sym::STB_WEAK, sym::STT_FUNC};
 use lddtree::Library;
 use once_cell::sync::Lazy;
@@ -303,6 +304,21 @@ fn policy_is_satisfied(
     }
 }
 
+/// Returns the ABI of an ELF file that manylinux and musllinux don't cover,
+/// like auditwheel: 32-bit Arm needs EABI version 5 with hard-float.
+fn unsupported_elf_abi(elf: &Elf) -> Option<&'static str> {
+    const EF_ARM_EABIMASK: u32 = 0xff00_0000;
+    const EF_ARM_EABI_VER5: u32 = 0x0500_0000;
+    const EF_ARM_ABI_FLOAT_HARD: u32 = 0x400;
+
+    let flags = elf.header.e_flags;
+    match elf.header.e_machine {
+        EM_ARM if flags & EF_ARM_EABIMASK != EF_ARM_EABI_VER5 => Some("not EABI version 5"),
+        EM_ARM if flags & EF_ARM_ABI_FLOAT_HARD == 0 => Some("soft-float"),
+        _ => None,
+    }
+}
+
 fn get_default_platform_policies(target: &Target) -> Vec<Policy> {
     if target.is_musl_libc() {
         let (major, minor) = host_musl_version().unwrap_or((1, 2));
@@ -338,12 +354,16 @@ fn auditwheel_rs(
         return Ok((Policy::default(), false));
     }
     let path = &artifact.path;
-    let arch = target.target_arch().to_string();
     let mut file = File::open(path).map_err(AuditWheelError::IoError)?;
     let mut buffer = Vec::new();
     file.read_to_end(&mut buffer)
         .map_err(AuditWheelError::IoError)?;
     let elf = Elf::parse(&buffer).map_err(AuditWheelError::GoblinError)?;
+    // No policy lists an ABI that manylinux and musllinux don't cover
+    let arch = match unsupported_elf_abi(&elf) {
+        Some(abi) => format!("{} ({abi})", target.target_arch()),
+        None => target.target_arch().to_string(),
+    };
     // This returns essentially the same as ldd
     let deps: Vec<String> = elf.libraries.iter().map(ToString::to_string).collect();
     let versioned_libraries = find_versioned_libraries(&elf);
@@ -1294,6 +1314,35 @@ edition = "2021"
         }
         for non_py in ["libpython3.so", "libfoo.so.1", "my_libpython3.12.so.1.0"] {
             assert!(!super::IS_LIBPYTHON.is_match(non_py), "{non_py}");
+        }
+    }
+
+    #[test]
+    fn test_unsupported_elf_abi() {
+        // A bare little-endian ELF32 header
+        let elf32 = |machine: u16, flags: u32| {
+            let mut buf = vec![0x7f, b'E', b'L', b'F', 1, 1, 1];
+            buf.resize(16, 0);
+            for half in [3u16, machine] {
+                buf.extend_from_slice(&half.to_le_bytes());
+            }
+            for word in [1u32, 0, 0, 0, flags] {
+                buf.extend_from_slice(&word.to_le_bytes());
+            }
+            for half in [52u16, 32, 0, 40, 0, 0] {
+                buf.extend_from_slice(&half.to_le_bytes());
+            }
+            buf
+        };
+        for (bytes, expected) in [
+            (elf32(40, 0x0500_0400), None),
+            (elf32(40, 0x0500_0200), Some("soft-float")),
+            (elf32(40, 0x0400_0400), Some("not EABI version 5")),
+            (elf32(3, 0), None),
+            (build_synthetic_elf64(false, 62, &[], &[], false), None),
+        ] {
+            let elf = goblin::elf::Elf::parse(&bytes).unwrap();
+            assert_eq!(super::unsupported_elf_abi(&elf), expected);
         }
     }
 

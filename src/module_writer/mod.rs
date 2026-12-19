@@ -191,6 +191,7 @@ fn build_dir_gitignore(dir: &Path, in_git_repo: bool) -> Option<ignore::gitignor
 pub(crate) fn write_python_packages(
     writer: &mut impl ModuleWriter,
     project_layout: &ProjectLayout,
+    lib_name: Option<&str>,
     target_dir: &Path,
     generate_stubs: bool,
 ) -> Result<()> {
@@ -299,7 +300,7 @@ pub(crate) fn write_python_packages(
                     python_dir.display()
                 )
             })?;
-            if is_develop_build_artifact(relative, &project_layout.extension_name) {
+            if is_develop_build_artifact(relative, &project_layout.extension_name, lib_name) {
                 debug!("Ignoring develop build artifact {}", relative.display());
                 continue;
             }
@@ -664,8 +665,9 @@ pub fn write_pth(
 /// - **UniFFI**: `lib{ext_name}.so`, `lib{ext_name}.dylib` (Unix), `{ext_name}.dll` (Windows)
 ///
 /// Debug info files (`.pdb`, `.dwp`, or files inside `.dSYM` bundles) are also excluded
-/// when their name matches the extension name, since they are re-added from the fresh
-/// build output when appropriate.
+/// when their name matches the extension name or the cargo lib target name (rustc names
+/// them after the lib target, which can differ from the module name), since they are
+/// re-added from the fresh build output when appropriate.
 fn matches_extension_stem(name: &str, extension_name: &str) -> bool {
     let check = |stem: &str| {
         stem == extension_name
@@ -676,11 +678,19 @@ fn matches_extension_stem(name: &str, extension_name: &str) -> bool {
     check(name) || name.strip_prefix("lib").is_some_and(check)
 }
 
-pub(crate) fn is_develop_build_artifact(relative_path: &Path, extension_name: &str) -> bool {
+pub(crate) fn is_develop_build_artifact(
+    relative_path: &Path,
+    extension_name: &str,
+    lib_name: Option<&str>,
+) -> bool {
     let Some(file_name) = relative_path.file_name() else {
         return false;
     };
     let file_name = file_name.to_string_lossy();
+    let matches_debuginfo_stem = |name: &str| {
+        matches_extension_stem(name, extension_name)
+            || lib_name.is_some_and(|lib_name| matches_extension_stem(name, lib_name))
+    };
 
     // Files inside a .dSYM bundle (macOS debug info directory) — match on the
     // bundle directory name rather than the leaf filename (which can be
@@ -691,7 +701,7 @@ pub(crate) fn is_develop_build_artifact(relative_path: &Path, extension_name: &s
         .find(|c| c.ends_with(".dSYM"));
     if let Some(bundle) = dsym_bundle {
         let bundle = bundle.strip_suffix(".dSYM").unwrap_or(&bundle);
-        return matches_extension_stem(bundle, extension_name);
+        return matches_debuginfo_stem(bundle);
     }
 
     let is_native_ext = file_name.ends_with(".so")
@@ -700,8 +710,8 @@ pub(crate) fn is_develop_build_artifact(relative_path: &Path, extension_name: &s
         || file_name.ends_with(".dylib");
     let is_import_lib = file_name.ends_with(".dll.lib") || file_name.ends_with(".dll.a");
     let is_debuginfo = file_name.ends_with(".pdb") || file_name.ends_with(".dwp");
-    (is_native_ext || is_import_lib || is_debuginfo)
-        && matches_extension_stem(&file_name, extension_name)
+    ((is_native_ext || is_import_lib) && matches_extension_stem(&file_name, extension_name))
+        || (is_debuginfo && matches_debuginfo_stem(&file_name))
 }
 
 fn wheel_file(tags: &[WheelTag]) -> Result<String> {
@@ -969,7 +979,7 @@ Tag: cp315-abi3t-manylinux_2_17_x86_64
             SimpleFileOptions::default(),
         )?;
         let mut writer = VirtualWriter::new(wheel_writer, Override::empty());
-        write_python_packages(&mut writer, &layout, &target_dir, false)?;
+        write_python_packages(&mut writer, &layout, None, &target_dir, false)?;
         let wheel_path = writer.finish(
             &metadata,
             &project_root,
@@ -1070,7 +1080,7 @@ Tag: cp315-abi3t-manylinux_2_17_x86_64
             SimpleFileOptions::default(),
         )?;
         let mut writer = VirtualWriter::new(wheel_writer, Override::empty());
-        write_python_packages(&mut writer, &layout, &target_dir, false)?;
+        write_python_packages(&mut writer, &layout, None, &target_dir, false)?;
         let wheel_path = writer.finish(
             &metadata,
             &project_root,
@@ -1124,7 +1134,7 @@ Tag: cp315-abi3t-manylinux_2_17_x86_64
             "pkg/libmy_ext.dylib.dSYM/Contents/Info.plist",
         ] {
             assert!(
-                is_develop_build_artifact(Path::new(skipped), "my_ext"),
+                is_develop_build_artifact(Path::new(skipped), "my_ext", None),
                 "expected {skipped} to be ignored"
             );
         }
@@ -1135,7 +1145,7 @@ Tag: cp315-abi3t-manylinux_2_17_x86_64
             "pkg/my_ext.py",
         ] {
             assert!(
-                !is_develop_build_artifact(Path::new(kept), "my_ext"),
+                !is_develop_build_artifact(Path::new(kept), "my_ext", None),
                 "expected {kept} to be kept"
             );
         }
@@ -1193,7 +1203,13 @@ include = [
             SimpleFileOptions::default(),
         )?;
         let mut writer = VirtualWriter::new(wheel_writer, Override::empty());
-        write_python_packages(&mut writer, &layout, &temp_dir.path().join("target"), false)?;
+        write_python_packages(
+            &mut writer,
+            &layout,
+            None,
+            &temp_dir.path().join("target"),
+            false,
+        )?;
         write_included_files(&mut writer, &layout, Some(&pyproject))?;
         let wheel_path = writer.finish(
             &metadata,
@@ -1218,6 +1234,40 @@ include = [
         assert!(wheel.by_name("both.txt").is_ok());
         assert!(wheel.by_name("sdist_only.txt").is_err());
         Ok(())
+    }
+
+    #[test]
+    fn test_is_develop_build_artifact_debuginfo_named_after_lib_target() {
+        use super::is_develop_build_artifact;
+        use std::path::Path;
+
+        // `module-name = "pkg._core"` with `[lib] name = "pkg_py"`: the debug info
+        // left by `maturin develop` is named after the lib target (#3411)
+        for skipped in [
+            "pkg/pkg_py.pdb",
+            "pkg/libpkg_py.so.dwp",
+            "pkg/libpkg_py.dylib.dSYM/Contents/Info.plist",
+            "pkg/_core.pdb",
+            "pkg/_core.pyd",
+        ] {
+            assert!(
+                is_develop_build_artifact(Path::new(skipped), "_core", Some("pkg_py")),
+                "expected {skipped} to be ignored"
+            );
+        }
+        for kept in [
+            "pkg/pkg_py.pyd",
+            "pkg/pkg_py.so",
+            "pkg/libpkg_py.so",
+            "pkg/pkg_py.dll",
+            "pkg/pkg_py_helper.pdb",
+            "pkg/vendor.pdb",
+        ] {
+            assert!(
+                !is_develop_build_artifact(Path::new(kept), "_core", Some("pkg_py")),
+                "expected {kept} to be kept"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -1277,7 +1327,13 @@ include = [
             SimpleFileOptions::default(),
         )?;
         let mut writer = VirtualWriter::new(wheel_writer, Override::empty());
-        write_python_packages(&mut writer, &layout, &temp_dir.path().join("target"), false)?;
+        write_python_packages(
+            &mut writer,
+            &layout,
+            None,
+            &temp_dir.path().join("target"),
+            false,
+        )?;
         write_included_files(&mut writer, &layout, Some(&pyproject))?;
         add_data(&mut writer, &metadata, layout.data.as_deref())?;
         let wheel_path = writer.finish(
@@ -1349,7 +1405,13 @@ include = [{ path = "notice.txt", format = "wheel" }]
             SimpleFileOptions::default(),
         )?;
         let mut writer = VirtualWriter::new(wheel_writer, Override::empty());
-        write_python_packages(&mut writer, &layout, &temp_dir.path().join("target"), false)?;
+        write_python_packages(
+            &mut writer,
+            &layout,
+            None,
+            &temp_dir.path().join("target"),
+            false,
+        )?;
         write_included_files(&mut writer, &layout, Some(&pyproject))?;
         let wheel_path = writer.finish(
             &metadata,
@@ -1411,7 +1473,13 @@ module-name = "_native"
             SimpleFileOptions::default(),
         )?;
         let mut writer = VirtualWriter::new(wheel_writer, Override::empty());
-        write_python_packages(&mut writer, &layout, &project_root.join("target"), false)?;
+        write_python_packages(
+            &mut writer,
+            &layout,
+            None,
+            &project_root.join("target"),
+            false,
+        )?;
         let wheel_path = writer.finish(
             &metadata,
             &project_root,

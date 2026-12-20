@@ -76,6 +76,7 @@ pub use crate::python_interpreter::{
 pub use crate::source_distribution::{UnpackedSdist, find_path_deps, unpack_sdist};
 #[cfg(feature = "upload")]
 pub use crate::upload::{PublishOpt, Registry, UploadError, upload, upload_ui};
+pub use anyhow::Error;
 pub use target::{AuditWheelMode, CompatibilityTag, PlatformTag, Target, WheelTag};
 
 mod archive_source;

@@ -304,14 +304,14 @@ impl GenerateCI {
         match self.ci {
             Provider::GitHub => {
                 let resolved = github::resolve_config(self, github_config, &bridge)?;
-                github::generate_github(
+                Ok(github::generate_github(
                     self,
                     &resolved,
                     project_name,
                     &bridge,
                     sdist,
                     min_python_minor,
-                )
+                ))
             }
         }
     }

@@ -69,7 +69,7 @@ fn render_with_config(
     sdist: bool,
 ) -> String {
     let resolved = resolve_config(cli, github_config, bridge).unwrap();
-    generate_github(cli, &resolved, PROJECT_NAME, bridge, sdist, None).unwrap()
+    generate_github(cli, &resolved, PROJECT_NAME, bridge, sdist, None)
 }
 
 #[test]
@@ -369,7 +369,7 @@ fn test_generate_github_pyproject_uniform_manylinux() {
     let cli = GenerateCI::default();
     let bridge = pyo3_bridge(None);
     let resolved = resolve_config(&cli, Some(&github_config), &bridge).unwrap();
-    let conf = generate_github(&cli, &resolved, PROJECT_NAME, &bridge, false, None).unwrap();
+    let conf = generate_github(&cli, &resolved, PROJECT_NAME, &bridge, false, None);
 
     assert!(conf.contains("          manylinux: 2_28\n"));
     assert!(!conf.contains("matrix.platform.manylinux"));
@@ -430,7 +430,7 @@ fn test_generate_github_trusted_publishing_no_environment() {
     assert!(resolved.trusted_publishing);
     assert!(resolved.publishing_environment.is_none());
 
-    let conf = generate_github(&cli, &resolved, PROJECT_NAME, &bridge, true, None).unwrap();
+    let conf = generate_github(&cli, &resolved, PROJECT_NAME, &bridge, true, None);
     assert!(!conf.contains("environment:"));
     assert!(conf.contains("uv publish --trusted-publishing always 'wheels-*/*'"));
     assert!(!conf.contains("UV_PUBLISH_TOKEN"));
@@ -443,14 +443,13 @@ fn test_generate_github_min_python_minor() {
     let resolved = resolve_config(&cli, None, &bridge).unwrap();
 
     // Test with min_python_minor = 14
-    let conf = generate_github(&cli, &resolved, PROJECT_NAME, &bridge, false, Some(14)).unwrap();
+    let conf = generate_github(&cli, &resolved, PROJECT_NAME, &bridge, false, Some(14));
     assert!(conf.contains("python-version: \"3.14\""));
     // Since 14 <= 14, free-threaded remains 3.14t if it was abi3
     // But this bridge is NOT abi3, so no free-threaded wheels.
 
     let abi3_bridge = pyo3_bridge(Some(StableAbi::from_abi3_version(3, 7)));
-    let conf_abi3 =
-        generate_github(&cli, &resolved, PROJECT_NAME, &abi3_bridge, false, Some(15)).unwrap();
+    let conf_abi3 = generate_github(&cli, &resolved, PROJECT_NAME, &abi3_bridge, false, Some(15));
     assert!(conf_abi3.contains("python-version: \"3.15\""));
     assert!(conf_abi3.contains("python-version: \"3.15t\""));
     assert!(conf_abi3.contains("-i python3.15t"));

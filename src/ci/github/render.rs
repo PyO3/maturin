@@ -64,7 +64,14 @@ pub(crate) fn generate_github_from_cli(
     sdist: bool,
 ) -> Result<String> {
     let resolved = resolve_config(cli, None, bridge_model)?;
-    generate_github(cli, &resolved, project_name, bridge_model, sdist, None)
+    Ok(generate_github(
+        cli,
+        &resolved,
+        project_name,
+        bridge_model,
+        sdist,
+        None,
+    ))
 }
 
 struct RenderContext<'a> {
@@ -86,7 +93,7 @@ pub(crate) fn generate_github(
     bridge_model: &BridgeModel,
     sdist: bool,
     min_python_minor: Option<u8>,
-) -> Result<String> {
+) -> String {
     let is_abi3 = bridge_model.has_stable_abi();
     let is_bin = bridge_model.is_bin();
     let setup_python = resolved.pytest
@@ -124,7 +131,7 @@ pub(crate) fn generate_github(
     }
 
     emit_release_job(&mut conf, resolved, &needs);
-    Ok(conf)
+    conf
 }
 
 fn workflow_header() -> String {

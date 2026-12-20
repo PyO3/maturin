@@ -74,7 +74,7 @@ fn get_platform_tag_with_env(
         (Os::Windows, Arch::Aarch64) => "win_arm64".to_string(),
         // Android
         (Os::Android, _) => {
-            let arch = target.get_platform_arch()?;
+            let arch = target.get_platform_arch();
             let android_arch = match arch.as_str() {
                 "armv7l" => "armeabi_v7a",
                 "aarch64" => "arm64_v8a",
@@ -88,7 +88,7 @@ fn get_platform_tag_with_env(
         }
         // Linux
         (Os::Linux, _) => {
-            let arch = target.get_platform_arch()?;
+            let arch = target.get_platform_arch();
             let mut tags = BTreeSet::new();
             for platform_tag in platform_tags {
                 tags.insert(format!("{platform_tag}_{arch}"));

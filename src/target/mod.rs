@@ -49,31 +49,31 @@ impl FromStr for TargetTriple {
 
 /// Returns whether building for `target` constitutes cross-compilation relative
 /// to the host toolchain.
-pub fn is_cross_compiling(target: &Target) -> Result<bool> {
+fn is_cross_compiling(target: &Target) -> bool {
     let target_triple = target.target_triple();
     let host = target.host_triple();
     if target_triple == host {
         // Not cross-compiling
-        return Ok(false);
+        return false;
     }
 
     if target_triple == "x86_64-apple-darwin" && host == "aarch64-apple-darwin" {
         // Not cross-compiling to compile for x86-64 Python from macOS arm64
-        return Ok(false);
+        return false;
     }
     if target_triple == "aarch64-apple-darwin" && host == "x86_64-apple-darwin" {
         // Not cross-compiling to compile for arm64 Python from macOS x86_64
-        return Ok(false);
+        return false;
     }
 
     if target_triple.starts_with("i686-pc-windows") && host.starts_with("x86_64-pc-windows") {
         // Not cross-compiling to compile for 32-bit Python from windows 64-bit
-        return Ok(false);
+        return false;
     }
     if target_triple.starts_with("x86_64-pc-windows") && host.starts_with("aarch64-pc-windows") {
         // Not cross-compiling to compile for x86-64 Python from Windows arm64,
         // Windows arm64 can run x86-64 binaries natively
-        return Ok(false);
+        return false;
     }
     if (target_triple.ends_with("windows-gnu") || target_triple.ends_with("windows-gnullvm"))
         && (host.ends_with("windows-msvc")
@@ -82,17 +82,17 @@ pub fn is_cross_compiling(target: &Target) -> Result<bool> {
         && target_triple.split('-').next() == host.split('-').next()
     {
         // Not cross-compiling to compile for Windows GNU/GNU-LLVM from a same-arch Windows host
-        return Ok(false);
+        return false;
     }
 
     if target.target_os() == Os::Ios {
         // Not cross-compiling to compile for iOS. There's no on-device compilation,
         // so compilation will always be in a "fake" cross-platform venv with a
         // working python/sysconfig that can interrogated.
-        return Ok(false);
+        return false;
     }
 
-    Ok(true)
+    true
 }
 
 pub(crate) const RUST_1_64_0: semver::Version = semver::Version::new(1, 64, 0);
@@ -429,24 +429,23 @@ impl Target {
             user_specified,
             cross_compiling: false,
         };
-        target.cross_compiling = is_cross_compiling(&target)?;
+        target.cross_compiling = is_cross_compiling(&target);
         Ok(target)
     }
 
     /// Returns the platform architecture
-    pub fn get_platform_arch(&self) -> Result<String> {
+    pub fn get_platform_arch(&self) -> String {
         if self.cross_compiling || self.target_triple() != self.host_triple() {
-            return Ok(self.arch.to_string());
+            return self.arch.to_string();
         }
         let machine = PlatformInfo::new().map(|info| info.machine().to_string_lossy().into_owned());
-        let arch = match machine {
+        match machine {
             Ok(machine) => resolve_platform_arch(self.arch, &machine),
             Err(err) => {
                 error!("Failed to get machine architecture: {}", err);
                 self.arch.to_string()
             }
-        };
-        Ok(arch)
+        }
     }
 
     /// Returns the platform release

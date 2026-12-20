@@ -878,7 +878,7 @@ impl SdistCargoLock {
             command
                 .args(["metadata", "--format-version", "1", "--manifest-path"])
                 .arg(directory.join(&self.manifest_path))
-                .args(resolve_options.cargo_metadata_args()?)
+                .args(resolve_options.cargo_metadata_args())
                 .stdout(std::process::Stdio::null());
             Ok(command)
         };

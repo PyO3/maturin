@@ -408,7 +408,7 @@ impl ProjectResolver {
         cargo_options: &CargoOptions,
     ) -> Result<Metadata> {
         debug!("Resolving cargo metadata from {:?}", manifest_path);
-        let cargo_metadata_extra_args = cargo_options.cargo_metadata_args()?;
+        let cargo_metadata_extra_args = cargo_options.cargo_metadata_args();
         let result = MetadataCommand::new()
             // Force resolving metadata using cargo instead of instead of $CARGO env var
             // to avoid getting wrong file path like target directory, for example `cross` would

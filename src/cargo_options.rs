@@ -1,6 +1,5 @@
 use crate::pyproject_toml::{FeatureSpec, ToolMaturin};
 pub use crate::target::TargetTriple;
-use anyhow::Result;
 use cargo_options::heading;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -131,7 +130,7 @@ impl CargoOptions {
     }
 
     /// Extract `cargo metadata` extra arguments from the cargo options.
-    pub fn cargo_metadata_args(&self) -> Result<Vec<String>> {
+    pub fn cargo_metadata_args(&self) -> Vec<String> {
         let platform_args = match &self.target {
             Some(TargetTriple::Universal2) => vec![
                 "--filter-platform".to_string(),
@@ -144,7 +143,7 @@ impl CargoOptions {
             }
             None => vec![],
         };
-        Ok(self.resolve_args(platform_args))
+        self.resolve_args(platform_args)
     }
 
     /// Extract `cargo tree` extra arguments from the cargo options.
@@ -332,7 +331,7 @@ mod tests {
             )),
             ..Default::default()
         };
-        let cargo_metadata_extra_args = cargo_extra_args.cargo_metadata_args().unwrap();
+        let cargo_metadata_extra_args = cargo_extra_args.cargo_metadata_args();
         assert_eq!(
             cargo_metadata_extra_args,
             vec![
@@ -379,7 +378,7 @@ mod tests {
             "net.offline=true",
         ];
 
-        assert_eq!(args.cargo_metadata_args().unwrap(), expected);
+        assert_eq!(args.cargo_metadata_args(), expected);
     }
 
     #[test]
@@ -389,7 +388,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            args.cargo_metadata_args().unwrap(),
+            args.cargo_metadata_args(),
             vec![
                 "--filter-platform",
                 "aarch64-apple-darwin",

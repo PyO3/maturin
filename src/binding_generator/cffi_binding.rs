@@ -33,11 +33,11 @@ pub struct CffiBindingGenerator<'a> {
 }
 
 impl<'a> CffiBindingGenerator<'a> {
-    pub fn new(interpreter: &'a PythonInterpreter, tempdir: Rc<TempDir>) -> Result<Self> {
-        Ok(Self {
+    pub fn new(interpreter: &'a PythonInterpreter, tempdir: Rc<TempDir>) -> Self {
+        Self {
             interpreter,
             tempdir,
-        })
+        }
     }
 }
 

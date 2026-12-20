@@ -479,7 +479,7 @@ impl<'a> BuildOrchestrator<'a> {
         out_dirs: &HashMap<String, PathBuf>,
     ) -> Result<PathBuf>
     where
-        F: FnOnce(Rc<tempfile::TempDir>) -> Result<G>,
+        F: FnOnce(Rc<tempfile::TempDir>) -> G,
         G: BindingGenerator,
     {
         let file_options = self
@@ -506,7 +506,7 @@ impl<'a> BuildOrchestrator<'a> {
         )?;
 
         let temp_dir = writer.temp_dir()?;
-        let mut generator = make_generator(temp_dir)?;
+        let mut generator = make_generator(temp_dir);
         generate_binding(&mut writer, &mut generator, self.context, audited, out_dirs)
             .context("Failed to add the files to the wheel")?;
 
@@ -546,7 +546,7 @@ impl<'a> BuildOrchestrator<'a> {
         out_dirs: &HashMap<String, PathBuf>,
     ) -> Result<PathBuf>
     where
-        F: FnOnce(Rc<tempfile::TempDir>) -> Result<G>,
+        F: FnOnce(Rc<tempfile::TempDir>) -> G,
         G: BindingGenerator,
     {
         self.write_wheel_inner(
@@ -583,12 +583,12 @@ impl<'a> BuildOrchestrator<'a> {
             audited,
             python_interpreter,
             |temp_dir| {
-                Ok(Pyo3BindingGenerator::new_stable_abi(
+                Pyo3BindingGenerator::new_stable_abi(
                     stable_abi.kind,
                     (major, min_minor),
                     python_interpreter,
                     temp_dir,
-                ))
+                )
             },
             sbom_data,
             out_dirs,
@@ -657,12 +657,7 @@ impl<'a> BuildOrchestrator<'a> {
             &tag,
             audited,
             Some(python_interpreter),
-            |temp_dir| {
-                Ok(Pyo3BindingGenerator::new_version_specific(
-                    python_interpreter,
-                    temp_dir,
-                ))
-            },
+            |temp_dir| Pyo3BindingGenerator::new_version_specific(python_interpreter, temp_dir),
             sbom_data,
             out_dirs,
         )?;
@@ -776,7 +771,7 @@ impl<'a> BuildOrchestrator<'a> {
         sbom_data: &Option<SbomData>,
     ) -> Result<(PathBuf, HashMap<String, PathBuf>)>
     where
-        F: FnOnce(Rc<tempfile::TempDir>) -> Result<G>,
+        F: FnOnce(Rc<tempfile::TempDir>) -> G,
         G: BindingGenerator,
     {
         let (audited_artifact, policy, out_dirs) = self.compile_and_audit(None, None)?;
@@ -801,10 +796,7 @@ impl<'a> BuildOrchestrator<'a> {
             anyhow!("A python interpreter is required for cffi builds but one was not provided")
         })?;
         let (wheel_path, _) = self.build_cdylib_wheel(
-            |temp_dir| {
-                CffiBindingGenerator::new(interpreter, temp_dir)
-                    .context("Failed to initialize Cffi binding generator")
-            },
+            |temp_dir| CffiBindingGenerator::new(interpreter, temp_dir),
             sbom_data,
         )?;
 
@@ -833,7 +825,7 @@ impl<'a> BuildOrchestrator<'a> {
     #[instrument(skip_all)]
     fn build_uniffi_wheel(&self, sbom_data: &Option<SbomData>) -> Result<BuiltWheel> {
         let (wheel_path, _) =
-            self.build_cdylib_wheel(|_temp_dir| Ok(UniFfiBindingGenerator::default()), sbom_data)?;
+            self.build_cdylib_wheel(|_temp_dir| UniFfiBindingGenerator::default(), sbom_data)?;
 
         ui::status!("📦 Built wheel to {}", wheel_path.display());
         Ok(BuiltWheel {
@@ -897,7 +889,7 @@ impl<'a> BuildOrchestrator<'a> {
             audited,
             use_shim,
             python_interpreter,
-            |_temp_dir| Ok(BinBindingGenerator::new(&metadata24, use_shim)),
+            |_temp_dir| BinBindingGenerator::new(&metadata24, use_shim),
             sbom_data,
             out_dirs,
         )?;

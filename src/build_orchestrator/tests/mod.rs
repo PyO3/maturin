@@ -290,7 +290,7 @@ impl TestProject<'_> {
         make_generator: F,
     ) -> BuiltTestWheel
     where
-        F: FnOnce(std::rc::Rc<tempfile::TempDir>) -> anyhow::Result<G>,
+        F: FnOnce(std::rc::Rc<tempfile::TempDir>) -> G,
         G: crate::binding_generator::BindingGenerator,
     {
         let pyproject = crate::PyProjectToml::new(&self.pyproject_path).unwrap();
@@ -376,10 +376,7 @@ impl TestProject<'_> {
 
     fn build(&self, module_name: &str) -> BuiltTestWheel {
         self.run_build(module_name, None, false, false, |td| {
-            Ok(Pyo3BindingGenerator::new_version_specific(
-                &self.harness.interp,
-                td,
-            ))
+            Pyo3BindingGenerator::new_version_specific(&self.harness.interp, td)
         })
     }
 
@@ -389,19 +386,14 @@ impl TestProject<'_> {
         stubs: HashMap<PathBuf, String>,
     ) -> BuiltTestWheel {
         self.run_build(module_name, None, false, true, |td| {
-            Ok(
-                Pyo3BindingGenerator::new_version_specific(&self.harness.interp, td)
-                    .with_stub_files(stubs),
-            )
+            Pyo3BindingGenerator::new_version_specific(&self.harness.interp, td)
+                .with_stub_files(stubs)
         })
     }
 
     fn build_editable(&self, module_name: &str) -> BuiltTestWheel {
         self.run_build(module_name, None, true, false, |td| {
-            Ok(Pyo3BindingGenerator::new_version_specific(
-                &self.harness.interp,
-                td,
-            ))
+            Pyo3BindingGenerator::new_version_specific(&self.harness.interp, td)
         })
     }
 
@@ -411,18 +403,16 @@ impl TestProject<'_> {
         stubs: HashMap<PathBuf, String>,
     ) -> BuiltTestWheel {
         self.run_build(module_name, None, true, true, |td| {
-            Ok(
-                Pyo3BindingGenerator::new_version_specific(&self.harness.interp, td)
-                    .with_stub_files(stubs),
-            )
+            Pyo3BindingGenerator::new_version_specific(&self.harness.interp, td)
+                .with_stub_files(stubs)
         })
     }
 
     fn build_editable_cffi_style(&self, module_name: &str) -> BuiltTestWheel {
         self.run_build(module_name, Some(BridgeModel::Cffi), true, false, |_| {
-            Ok(CffiStylePackageGenerator {
+            CffiStylePackageGenerator {
                 interpreter: &self.harness.interp,
-            })
+            }
         })
     }
 }

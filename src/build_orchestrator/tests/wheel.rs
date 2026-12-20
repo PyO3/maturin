@@ -356,7 +356,7 @@ fn mixed_project_wheel_include_exclude_and_out_dir_files() {
                 &tag,
                 &mut audited,
                 Some(&interp),
-                |td| Ok(Pyo3BindingGenerator::new_version_specific(&interp, td)),
+                |td| Pyo3BindingGenerator::new_version_specific(&interp, td),
                 &None,
                 &out_dirs,
             )

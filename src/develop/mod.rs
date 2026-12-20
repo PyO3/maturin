@@ -328,8 +328,7 @@ fn configure_as_editable(
     debug!("running {:?}", cmd);
     let output = cmd.output()?;
     ensure!(output.status.success(), "failed to list package files");
-    if let Some(direct_url_path) = parse_direct_url_path(&String::from_utf8_lossy(&output.stdout))?
-    {
+    if let Some(direct_url_path) = parse_direct_url_path(&String::from_utf8_lossy(&output.stdout)) {
         let project_dir = build_context
             .project
             .pyproject_toml_path
@@ -348,19 +347,13 @@ fn configure_as_editable(
     Ok(())
 }
 
-fn parse_direct_url_path(pip_show_output: &str) -> Result<Option<PathBuf>> {
+fn parse_direct_url_path(pip_show_output: &str) -> Option<PathBuf> {
     static LOCATION_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"Location: ([^\r\n]*)").unwrap());
     static DIRECT_URL_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"  (.*direct_url.json)").unwrap());
 
-    if let Some(Some(location)) = LOCATION_RE.captures(pip_show_output).map(|c| c.get(1))
-        && let Some(Some(direct_url_path)) =
-            DIRECT_URL_RE.captures(pip_show_output).map(|c| c.get(1))
-    {
-        return Ok(Some(
-            PathBuf::from(location.as_str()).join(direct_url_path.as_str()),
-        ));
-    }
-    Ok(None)
+    let location = LOCATION_RE.captures(pip_show_output)?.get(1)?;
+    let path = DIRECT_URL_RE.captures(pip_show_output)?.get(1)?;
+    Some(PathBuf::from(location.as_str()).join(path.as_str()))
 }
 
 fn default_develop_include_debuginfo(strip: bool, target: &Target) -> bool {
@@ -673,7 +666,7 @@ Files:
             "/foo bar/venv/lib/pythonABC/site-packages/my_project-0.1.0+abc123de.dist-info/direct_url.json",
         );
         assert_eq!(
-            parse_direct_url_path(example_with_direct_url).unwrap(),
+            parse_direct_url_path(example_with_direct_url),
             Some(expected_path)
         );
 
@@ -691,10 +684,7 @@ Files:
   my_project.pth
 ";
 
-        assert_eq!(
-            parse_direct_url_path(example_without_direct_url).unwrap(),
-            None
-        );
+        assert_eq!(parse_direct_url_path(example_without_direct_url), None);
     }
 
     #[test]
@@ -719,7 +709,7 @@ Files:\r
             "C:\\foo bar\\venv\\Lib\\site-packages\\my_project-0.1.0+abc123de.dist-info\\direct_url.json",
         );
         assert_eq!(
-            parse_direct_url_path(example_with_direct_url_windows).unwrap(),
+            parse_direct_url_path(example_with_direct_url_windows),
             Some(expected_path)
         );
     }

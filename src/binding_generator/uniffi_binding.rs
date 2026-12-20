@@ -111,10 +111,7 @@ struct UniFfiBindings {
     path: PathBuf,
 }
 
-fn uniffi_bindgen_command(
-    crate_dir: &Path,
-    cargo_metadata: &cargo_metadata::Metadata,
-) -> Result<Command> {
+fn uniffi_bindgen_command(crate_dir: &Path, cargo_metadata: &cargo_metadata::Metadata) -> Command {
     let manifest_path = crate_dir.join("Cargo.toml");
     let root_pkg = match cargo_metadata.root_package() {
         Some(pkg) => Some(pkg),
@@ -140,7 +137,7 @@ fn uniffi_bindgen_command(
                     .map(|target| (pkg, target))
             });
 
-    let command = if let Some(target) = uniffi_bindgen_target {
+    if let Some(target) = uniffi_bindgen_target {
         let mut command = Command::new("cargo");
         command
             .args(["run", "--bin", "uniffi-bindgen", "--manifest-path"])
@@ -167,8 +164,7 @@ fn uniffi_bindgen_command(
         let mut command = Command::new("uniffi-bindgen");
         command.current_dir(crate_dir);
         command
-    };
-    Ok(command)
+    }
 }
 
 fn generate_uniffi_bindings(
@@ -190,7 +186,7 @@ fn generate_uniffi_bindings(
         &binding_dir,
         config_file.as_deref(),
         artifact,
-    )?;
+    );
 
     debug!("Running {:?}", cmd);
     let mut child = cmd.spawn().context(
@@ -253,8 +249,8 @@ fn build_uniffi_generate_command(
     binding_dir: &Path,
     config_file: Option<&Path>,
     artifact: &Path,
-) -> Result<Command> {
-    let mut cmd = uniffi_bindgen_command(crate_dir, cargo_metadata)?;
+) -> Command {
+    let mut cmd = uniffi_bindgen_command(crate_dir, cargo_metadata);
     cmd.args([
         "generate",
         "--no-format",
@@ -269,7 +265,7 @@ fn build_uniffi_generate_command(
     }
     cmd.arg("--library");
     cmd.arg(artifact);
-    Ok(cmd)
+    cmd
 }
 
 fn resolve_uniffi_cdylib_name(
@@ -395,8 +391,7 @@ mod tests {
             &dir_a_clean,
             cfg_path.as_deref(),
             &artifact,
-        )
-        .unwrap();
+        );
         assert_eq!(cmd.get_program(), "uniffi-bindgen");
         let args: Vec<String> = cmd
             .get_args()
@@ -434,7 +429,7 @@ mod tests {
             }]),
             vec![bindgen_id],
         );
-        let cmd_sibling = uniffi_bindgen_command(&crate_dir, &meta_sibling).unwrap();
+        let cmd_sibling = uniffi_bindgen_command(&crate_dir, &meta_sibling);
         assert_eq!(cmd_sibling.get_program(), "cargo");
         let sib_args: Vec<String> = cmd_sibling
             .get_args()

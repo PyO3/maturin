@@ -107,8 +107,11 @@ pub(super) fn configure_platform_linker_args(
                 "Generated .def file at {} for zig windows-gnu export workaround",
                 def_path.display()
             );
-            rustflags.push("-C");
-            rustflags.push(format!("link-arg={}", def_path.display()));
+            // Only the extension exports PyInit. Global rustflags would require
+            // dependency cdylibs to export the same symbol.
+            cargo_rustc
+                .args
+                .extend(["-C".to_string(), format!("link-arg={}", def_path.display())]);
         }
     }
     Ok(())

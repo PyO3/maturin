@@ -45,6 +45,11 @@ Config-settings take priority over `MATURIN_PEP517_ARGS`; the environment variab
 * `PYO3_CROSS_PYTHON_VERSION`: Python version to use for cross compilation
 * `PYO3_CROSS_LIB_DIR`: This variable can be set to the directory containing the target's libpython DSO and the associated `_sysconfigdata*.py` file for Unix-like targets, or the Python DLL import libraries for the Windows target.
 * `PYO3_CONFIG_FILE`: Path to a [pyo3 config file](https://pyo3.rs/latest/building-and-distribution.html#advanced-config-files)
+* `MATURIN_PYO3_CONFIG_CACHE_DIR`: Absolute path to a directory for **generated** PyO3
+  configs. Set it to the same directory outside your worktrees to reuse Cargo build
+  artifacts after copying a worktree with its target directory. Configs with different
+  contents use different filenames. If unset or empty, configs remain in the build target
+  directory. An explicit `PYO3_CONFIG_FILE` takes precedence.
 
 ## Networking environment variables
 

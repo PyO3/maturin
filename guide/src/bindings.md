@@ -93,9 +93,6 @@ Maturin uses the cbindgen-generated header to create a module that exposes `ffi`
 for more information on using these `ffi`/`lib` objects to call the Rust code
 from Python.
 
-> **Note**: Maturin _does not_ automatically detect `cffi` bindings. You _must_
-> specify them via either command line with `-b cffi` or in `pyproject.toml`.
-
 Maturin automatically detect `cffi` bindings, but only if there is no pyo3
 dependency. You can specify `cffi` explicitly via either command line with
 `-b cffi` or in `pyproject.toml`.

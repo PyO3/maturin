@@ -67,9 +67,8 @@ python -m maturin_import_hook --help
     active environment.
   * `install` options:
     * `--force`: Whether to overwrite any existing managed import hook installation.
-    * `--(no-)-project-importer`: Whether to enable the project importer.
-    * `--(no-)-rs-file-importer`: Whether to enable the rs file importer.
-    * `--(no-)-detect-uv`: Whether to automatically detect and use the `--uv` flag.
+    * `--(no-)project-importer`: Whether to enable the project importer.
+    * `--(no-)rs-file-importer`: Whether to enable the rs file importer.
     * `--args`: The arguments to pass to `maturin`.
     * `--user`: whether to install into `usercustomize.py` instead of `sitecustomize.py`.
 * `cache (info | clear)`
@@ -279,7 +278,7 @@ show_warnings: whether to show compilation warnings
 file_searcher: an object used to find source and installed project files that are used to determine whether
     a project has changed and needs to be rebuilt
 
-enable_automatic_install: whether to install detected packages using the import hook even if they
+enable_automatic_installation: whether to install detected packages using the import hook even if they
     are not already installed into the virtual environment or are installed in non-editable mode.
 """
 ```
@@ -332,7 +331,7 @@ class CustomFileSearcher(ProjectFileSearcher):
 install(file_searcher=CustomFileSearcher())
 ```
 
-See `maturin_import_hook.project.DefaultProjectFileSearcher` for the default list of include/exclude criteria.
+See `maturin_import_hook.project_importer.DefaultProjectFileSearcher` for the default list of include/exclude criteria.
 
 The class variables of `DefaultProjectFileSearcher` can be edited **before** calling `install()` to make simple
 customizations.

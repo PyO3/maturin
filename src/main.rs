@@ -86,7 +86,10 @@ enum Command {
     },
     #[cfg(feature = "upload")]
     #[command(name = "publish")]
-    /// Build and publish the crate as python packages to pypi
+    /// DEPRECATED. Build and publish the crate as python packages to pypi
+    ///
+    /// Migrate to `uv publish` instead: https://docs.astral.sh/uv/guides/package/#publishing-your-package
+    /// For more information see: https://github.com/PyO3/maturin/issues/2334
     Publish {
         /// Do not pass --release to cargo
         #[arg(long, conflicts_with = "profile")]

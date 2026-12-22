@@ -304,6 +304,7 @@ pub(super) fn add_python_sources(
     add_python_sources_from_layout(
         writer,
         &ctx.project.project_layout,
+        ctx.project.lib_target_name(),
         &ctx.project.target_dir,
         &ctx.pyproject_dir,
         &ctx.project_root,
@@ -314,6 +315,7 @@ pub(super) fn add_python_sources(
 pub(super) fn add_python_sources_from_layout(
     writer: &mut VirtualWriter<SDistWriter>,
     project_layout: &crate::ProjectLayout,
+    lib_name: Option<&str>,
     target_dir: &Path,
     pyproject_dir: &Path,
     project_root: &Path,
@@ -336,6 +338,7 @@ pub(super) fn add_python_sources_from_layout(
                 || crate::module_writer::is_develop_build_artifact(
                     &source,
                     &project_layout.extension_name,
+                    lib_name,
                 )
             {
                 debug!("Ignoring {}", source.display());
@@ -619,6 +622,7 @@ mod tests {
         add_python_sources_from_layout(
             &mut writer,
             &layout,
+            None,
             &target_dir,
             &project_root,
             &project_root,
@@ -846,6 +850,7 @@ mod tests {
         add_python_sources_from_layout(
             &mut writer,
             &layout,
+            None,
             &target_dir,
             &project_root,
             &project_root,

@@ -1,5 +1,59 @@
 # Changelog
 
+## 1.17.0
+
+### Notable changes
+
+* Set `extension-layout = "top-level"` in `[tool.maturin]` to ship an extension module at the wheel root without a Python wrapper package ([#3397](https://github.com/pyo3/maturin/pull/3397), [#3398](https://github.com/pyo3/maturin/pull/3398)).
+* Declare `project.import-names` and `project.import-namespaces` in `pyproject.toml` to include PEP 794 import metadata in wheels and sdists ([#3390](https://github.com/pyo3/maturin/pull/3390)).
+* Configure extra GitHub Actions runners in `generate-ci`, for example to build and test wheels on native RISC-V runners ([#3408](https://github.com/pyo3/maturin/pull/3408)).
+* `--find-interpreter` now skips prerelease Python versions by default. Pass `--allow-prereleases` to include them. Explicit `-i` selections are unaffected ([#3276](https://github.com/pyo3/maturin/pull/3276)).
+
+### All changes
+
+* Fix: restore cargo-deny and stable CI checks ([#3362](https://github.com/pyo3/maturin/pull/3362))
+* Ci: fix PyPy cross-builds and Windows ARM64 compilation ([#3364](https://github.com/pyo3/maturin/pull/3364))
+* Update cargo-cyclonedx from 0.5.9 to 0.5.10 ([#3360](https://github.com/pyo3/maturin/pull/3360))
+* Ci: Correct Windows CI config, and bump dependencies ([#3369](https://github.com/pyo3/maturin/pull/3369))
+* Fix: set `@rpath` install name for iOS PyO3 extension modules ([#3368](https://github.com/pyo3/maturin/pull/3368))
+* Fix: link libpython correctly for iOS abi3 PyO3 builds ([#3366](https://github.com/pyo3/maturin/pull/3366))
+* Fix: Correct test case collision in recent changes. ([#3371](https://github.com/pyo3/maturin/pull/3371))
+* Update rstest to 0.29.0 ([#3370](https://github.com/pyo3/maturin/pull/3370))
+* Fix(tests): gate Unix-only module-writer imports on Windows ([#3357](https://github.com/pyo3/maturin/pull/3357))
+* Update manylinux/musllinux policies to the latest main ([#3373](https://github.com/pyo3/maturin/pull/3373))
+* Fix Android abi3 libpython linkage ([#3380](https://github.com/pyo3/maturin/pull/3380))
+* Preserve Cargo's cache tag when building wheels ([#3383](https://github.com/pyo3/maturin/pull/3383))
+* Fix(pgo): clear build-time .profraw files before running pgo-command ([#3379](https://github.com/pyo3/maturin/pull/3379))
+* Skip an explicit `license-files` entry already in the sdist with the same content ([#3378](https://github.com/pyo3/maturin/pull/3378))
+* Explain conflicting `license-files` entries in the sdist error
+* Fix: select host Python when cross-compiling ([#3356](https://github.com/pyo3/maturin/pull/3356))
+* Fix spurious cross-compilation metadata warnings ([#3296](https://github.com/pyo3/maturin/pull/3296))
+* Gate the wasm host-only dependency test to platforms with `wasm32-wasip1`
+* Fix: package hidden files in python source directories into sdists ([#3358](https://github.com/pyo3/maturin/pull/3358))
+* Fix(sdist): support locked builds from Cargo workspaces ([#3354](https://github.com/pyo3/maturin/pull/3354))
+* Fix(repair): restore cargo's hard-linked deps copy ([#3363](https://github.com/pyo3/maturin/pull/3363))
+* Fix(ci): use hidden .emsdk-cache directory for emscripten workflows ([#3387](https://github.com/pyo3/maturin/pull/3387))
+* Fix bugs across upload, auditwheel, wheel writing, sdist, interpreter discovery, and the PEP 517 backend ([#3384](https://github.com/pyo3/maturin/pull/3384))
+* Clean up writer, PEP 517 IPC, sdist, stub, and UI abstractions ([#3391](https://github.com/pyo3/maturin/pull/3391))
+* Break module cycles, split god modules, and split PythonInterpreter target ABI from host probe ([#3388](https://github.com/pyo3/maturin/pull/3388))
+* Emit PEP 794 import names in wheel and sdist metadata ([#3390](https://github.com/pyo3/maturin/pull/3390))
+* Tighten PEP 794 import name validation ([#3392](https://github.com/pyo3/maturin/pull/3392))
+* Link 64-bit Android with 16 KB max page size ([#3393](https://github.com/pyo3/maturin/pull/3393))
+* Pass Android max-page-size as `-z` instead of `-Wl,` ([#3394](https://github.com/pyo3/maturin/pull/3394))
+* Perf(tests): deduplicate fixture builds in BuildTargetDir, PgoContext, and CI ([#3395](https://github.com/pyo3/maturin/pull/3395))
+* Test: add cheap regression tests for historical bug fixes ([#3396](https://github.com/pyo3/maturin/pull/3396))
+* Make --find-interpreter skip prerelease Python unless --allow-prereleases ([#3276](https://github.com/pyo3/maturin/pull/3276))
+* Redesign `ProjectLayout` to support top-level extensions and unified `python-packages` ([#3397](https://github.com/pyo3/maturin/pull/3397))
+* Follow-up cleanup for ProjectLayout redesign and add extension-layout option ([#3398](https://github.com/pyo3/maturin/pull/3398))
+* Refactor ProjectLayout internals, StubLayout, and wheel test harness ([#3400](https://github.com/pyo3/maturin/pull/3400))
+* Make `generate-stubs` stale cleanup selective, symlink-safe, and `python-packages`-aware ([#3401](https://github.com/pyo3/maturin/pull/3401))
+* Fix: detect Termux builds as Android when the kernel release lacks "android" ([#3402](https://github.com/pyo3/maturin/pull/3402))
+* Fix Cygwin abi3 linking and wheel platform tag ([#3403](https://github.com/pyo3/maturin/pull/3403))
+* Update dependencies and migrate to keyring-core and minijinja 3 ([#3404](https://github.com/pyo3/maturin/pull/3404))
+* Docs: add rand to the maturin new guessing game setup ([#3405](https://github.com/pyo3/maturin/pull/3405))
+* Docs: update `--timings` in the build and develop help output ([#3406](https://github.com/pyo3/maturin/pull/3406))
+* Generate-ci: support projects specifying extra runners, add musllinux pytest fix ([#3408](https://github.com/pyo3/maturin/pull/3408))
+
 ## 1.16.0
 
 * Update version mapping for GraalPy 3.13 ([#3297](https://github.com/pyo3/maturin/pull/3297))

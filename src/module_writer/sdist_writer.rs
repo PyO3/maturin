@@ -29,9 +29,12 @@ use super::default_permission;
 /// the 0 value properly (See rust-lang/cargo#9512).
 const SDIST_DETERMINISTIC_TIMESTAMP: u64 = 1153704088;
 
+type SDistArchive = tar::Builder<GzEncoder<BufWriter<tempfile::NamedTempFile>>>;
+
 /// Creates a .tar.gz archive containing the source distribution
 pub struct SDistWriter {
-    tar: tar::Builder<GzEncoder<BufWriter<tempfile::NamedTempFile>>>,
+    /// Opened on the first write, see [`SDistWriter::archive`]
+    tar: Option<SDistArchive>,
     path: PathBuf,
     mtime: u64,
     pax_header_index: u64,
@@ -87,35 +90,33 @@ impl SDistWriter {
     ) -> Result<Self, io::Error> {
         let out_dir = out_dir.as_ref();
         fs::create_dir_all(out_dir)?;
-        let out_dir_norm = out_dir.normalize()?.into_path_buf();
-        let path = out_dir_norm.join(format!(
-            "{}-{}.tar.gz",
-            metadata24.get_distribution_escaped(),
-            metadata24.get_version_escaped()
-        ));
-
-        // Stream into a temporary file in the same directory and persist atomically in
-        // `finish()` so an error never leaves a truncated/corrupt archive behind.
-        // Request `0o666` on Unix so `open(2)` applies the process umask (matching
-        // `File::create`, typically yielding `0o644`) instead of `NamedTempFile`'s `0o600`.
-        let mut temp_builder = tempfile::Builder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            temp_builder.permissions(std::fs::Permissions::from_mode(0o666));
-        }
-        let temp_file = temp_builder.tempfile_in(&out_dir_norm)?;
-        let enc = GzEncoder::new(BufWriter::new(temp_file), Compression::default());
-        let mut tar = tar::Builder::new(enc);
-        tar.mode(tar::HeaderMode::Deterministic);
+        let path = out_dir
+            .normalize()?
+            .join(format!(
+                "{}-{}.tar.gz",
+                metadata24.get_distribution_escaped(),
+                metadata24.get_version_escaped()
+            ))
+            .into_path_buf();
 
         Ok(Self {
-            tar,
+            tar: None,
             path,
             mtime: mtime_override.unwrap_or(SDIST_DETERMINISTIC_TIMESTAMP),
             pax_header_index: 0,
             directories: BTreeSet::new(),
         })
+    }
+
+    /// Returns the archive, creating its temporary file on the first call.
+    ///
+    /// The output directory can be inside the project, so the temporary file must not
+    /// exist yet while the files to package are being listed (#3439).
+    fn archive(&mut self) -> Result<&mut SDistArchive, io::Error> {
+        match self.tar {
+            Some(ref mut tar) => Ok(tar),
+            None => Ok(self.tar.insert(create_archive(&self.path)?)),
+        }
     }
 
     /// Record a directory needed to resolve an archived config reference,
@@ -145,7 +146,7 @@ impl SDistWriter {
             self.pax_header_index += 1;
         }
         header.set_cksum();
-        self.tar.append(header, reader).with_context(|| {
+        self.archive()?.append(header, reader).with_context(|| {
             format!("Failed to add {len} bytes to sdist as {}", target.display())
         })?;
         Ok(())
@@ -162,7 +163,7 @@ impl SDistWriter {
         header.set_size(data.len() as u64);
         header.set_cksum();
 
-        self.tar.append(&header, data.as_slice())
+        self.archive()?.append(&header, data.as_slice())
     }
 
     /// Tar files do not have a central directory of entries, so the entire file needs to be walked
@@ -194,7 +195,11 @@ impl SDistWriter {
             self.append_reader(&mut header, &directory, 0, io::empty())
                 .map_err(io::Error::other)?;
         }
-        let gz = self.tar.into_inner()?;
+        let tar = match self.tar {
+            Some(tar) => tar,
+            None => create_archive(&self.path)?,
+        };
+        let gz = tar.into_inner()?;
         let mut buf_writer = gz.finish()?;
         buf_writer.flush()?;
         let temp_file = buf_writer
@@ -203,6 +208,25 @@ impl SDistWriter {
         temp_file.persist(&self.path).map_err(|err| err.error)?;
         Ok(self.path)
     }
+}
+
+/// Stream into a temporary file next to `path` and persist atomically in
+/// `finish()` so an error never leaves a truncated/corrupt archive behind.
+fn create_archive(path: &Path) -> Result<SDistArchive, io::Error> {
+    let out_dir = path.parent().expect("sdist path has a parent directory");
+    // Request `0o666` on Unix so `open(2)` applies the process umask (matching
+    // `File::create`, typically yielding `0o644`) instead of `NamedTempFile`'s `0o600`.
+    let mut temp_builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        temp_builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let temp_file = temp_builder.tempfile_in(out_dir)?;
+    let enc = GzEncoder::new(BufWriter::new(temp_file), Compression::default());
+    let mut tar = tar::Builder::new(enc);
+    tar.mode(tar::HeaderMode::Deterministic);
+    Ok(tar)
 }
 
 fn set_sdist_header_metadata(header: &mut tar::Header, mtime: u64) {

@@ -3104,3 +3104,111 @@ fn sdist_excludes_previous_archive_for_cwd_relative_and_brace_out_dirs() {
         );
     }
 }
+
+/// In a git repository `cargo package --list` includes untracked files, even hidden ones,
+/// so the archive being written must not be picked up when `--out` is inside a packaged crate.
+#[rstest::rstest]
+#[case::main_crate("dist")]
+#[case::path_dependency("dep/dist")]
+fn sdist_excludes_own_temporary_file(#[case] out_dir: &str) {
+    if which("git").is_err() {
+        eprintln!("Skipping sdist_excludes_own_temporary_file: git not found");
+        return;
+    }
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let project_dir = temp_dir.path();
+    fs_err::create_dir_all(project_dir.join("src")).unwrap();
+    fs_err::create_dir_all(project_dir.join("dep/src")).unwrap();
+    fs_err::write(project_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs_err::write(project_dir.join("dep/src/lib.rs"), "").unwrap();
+    fs_err::write(
+        project_dir.join("Cargo.toml"),
+        indoc!(
+            r#"
+            [package]
+            name = "demo"
+            version = "0.1.0"
+            edition = "2021"
+
+            [dependencies]
+            dep = { path = "dep" }
+            "#
+        ),
+    )
+    .unwrap();
+    fs_err::write(
+        project_dir.join("dep/Cargo.toml"),
+        indoc!(
+            r#"
+            [package]
+            name = "dep"
+            version = "0.1.0"
+            edition = "2021"
+            "#
+        ),
+    )
+    .unwrap();
+    fs_err::write(
+        project_dir.join("pyproject.toml"),
+        indoc!(
+            r#"
+            [project]
+            name = "demo"
+            version = "0.1.0"
+
+            [build-system]
+            requires = ["maturin>=1.0,<2.0"]
+            build-backend = "maturin"
+
+            [tool.maturin]
+            bindings = "bin"
+            "#
+        ),
+    )
+    .unwrap();
+    // Cargo only lists the files through git when the manifest is tracked.
+    for args in [["init", "-q"], ["add", "."]] {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(project_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    let output = Command::new(env!("CARGO_BIN_EXE_maturin"))
+        .args(["sdist", "-o", out_dir])
+        .current_dir(project_dir)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "maturin sdist failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let sdist_path = project_dir.join(out_dir).join("demo-0.1.0.tar.gz");
+    let tar_gz = fs_err::File::open(&sdist_path).unwrap();
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(tar_gz));
+    let files: BTreeSet<String> = archive
+        .entries()
+        .unwrap()
+        .map(|entry| entry.unwrap().path().unwrap().display().to_string())
+        .collect();
+    expect![[r#"
+        {
+            "demo-0.1.0/Cargo.lock",
+            "demo-0.1.0/Cargo.toml",
+            "demo-0.1.0/PKG-INFO",
+            "demo-0.1.0/dep/Cargo.toml",
+            "demo-0.1.0/dep/src/lib.rs",
+            "demo-0.1.0/pyproject.toml",
+            "demo-0.1.0/src/main.rs",
+        }
+    "#]]
+    .assert_debug_eq(&files);
+}

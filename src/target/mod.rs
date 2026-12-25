@@ -389,7 +389,7 @@ impl Target {
             Architecture::Arm(arm_arch) => match arm_arch {
                 ArmArchitecture::Armv5te => Arch::Armv5teL,
                 ArmArchitecture::Arm | ArmArchitecture::Armv6 => Arch::Armv6L,
-                ArmArchitecture::Armv7 => Arch::Armv7L,
+                ArmArchitecture::Armv7 | ArmArchitecture::Thumbv7neon => Arch::Armv7L,
                 _ => bail!("The architecture {} is not supported", arm_arch),
             },
             Architecture::Aarch64(_) => Arch::Aarch64,
@@ -911,6 +911,17 @@ mod tests {
             let t = Target::from_resolved_target_triple(triple).unwrap();
             assert_eq!(t.pointer_width(), 64, "{triple}");
         }
+    }
+
+    #[test]
+    fn test_thumbv7neon_is_armv7l() {
+        let target =
+            Target::from_resolved_target_triple("thumbv7neon-unknown-linux-gnueabihf").unwrap();
+        assert_eq!(target.target_arch(), Arch::Armv7L);
+        assert_eq!(
+            target.get_minimum_manylinux_tag(),
+            PlatformTag::manylinux2014()
+        );
     }
 
     #[test]

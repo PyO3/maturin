@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.17.1
+
+* Disable unused MiniJinja features ([#3431](https://github.com/pyo3/maturin/pull/3431))
+* Prevent sdists from including their own temporary file ([#3442](https://github.com/pyo3/maturin/pull/3442))
+* Exclude temporary archives from concurrent or interrupted sdist builds ([#3443](https://github.com/pyo3/maturin/pull/3443))
+
 ## 1.17.0
 
 ### Notable changes

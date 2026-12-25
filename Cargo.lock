@@ -1768,7 +1768,7 @@ dependencies = [
 
 [[package]]
 name = "maturin"
-version = "1.17.0"
+version = "1.17.1"
 dependencies = [
  "anyhow",
  "apple-native-keyring-store",

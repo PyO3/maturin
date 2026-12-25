@@ -106,12 +106,11 @@ fn cargo_build_command(
     cargo_target: &cargo_metadata::Target,
     pgo_phase: Option<&PgoPhase>,
 ) -> Result<Command> {
-    let manifest_dir = context
-        .project
-        .manifest_path
-        .parent()
-        .context("Cargo manifest path has no parent directory")?;
-    let cargo_config = cargo_config2::Config::load_with_cwd(manifest_dir)?;
+    // Cargo resolves `.cargo/config.toml` relative to its working directory,
+    // not `--manifest-path`. `compile_target` spawns `cargo` in Maturin's
+    // inherited working directory, so load config from there to match what
+    // Cargo actually sees.
+    let cargo_config = cargo_config2::Config::load()?;
     cargo_build_command_with_config(
         context,
         python_interpreter,
@@ -1365,12 +1364,14 @@ mod tests {
         context.artifact.include_debuginfo = false;
         let cargo_target = context.project.compile_targets[0].clone();
 
-        // Load `.cargo/config.toml` with an empty injected env map so host
-        // `RUSTFLAGS` / `CARGO_ENCODED_RUSTFLAGS` cannot interfere without
-        // mutating process-wide environment variables.
+        // Load `.cargo/config.toml` with an empty injected env map and no
+        // global `CARGO_HOME` so host `RUSTFLAGS` / `~/.cargo/config.toml`
+        // cannot interfere without mutating process-wide environment variables.
         let cargo_config = cargo_config2::Config::load_with_options(
             &proj,
-            cargo_config2::ResolveOptions::default().env(std::iter::empty::<(String, String)>()),
+            cargo_config2::ResolveOptions::default()
+                .env(std::iter::empty::<(String, String)>())
+                .cargo_home(None),
         )
         .unwrap();
 
@@ -1407,6 +1408,124 @@ mod tests {
             encoded.contains("-Cprofile-generate=/tmp/my pgo dir"),
             "{encoded:?}"
         );
+    }
+
+    #[test]
+    fn cargo_build_command_ignores_nested_manifest_dir_cargo_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nested_dir = tmp.path().join("bindings").join("python");
+        fs::create_dir_all(nested_dir.join(".cargo")).unwrap();
+        fs::write(
+            nested_dir.join(".cargo/config.toml"),
+            concat!(
+                "[target.aarch64-apple-darwin]\n",
+                "rustflags = [\n",
+                "    \"-C\", \"link-arg=-undefined\",\n",
+                "    \"-C\", \"link-arg=dynamic_lookup\",\n",
+                "    \"-C\", \"link-arg=-Wl,-nested-sentinel\",\n",
+                "]\n",
+            ),
+        )
+        .unwrap();
+
+        let mac = Target::from_resolved_target_triple("aarch64-apple-darwin").unwrap();
+        let mut context = crate::build_orchestrator::tests::synthetic_pyo3_context(
+            tmp.path(),
+            mac,
+            Some(StableAbi::from_abi3_version(3, 9)),
+            Vec::new(),
+        );
+        context.project.manifest_path = nested_dir.join("Cargo.toml");
+        context.project.cargo_options.manifest_path = Some(nested_dir.join("Cargo.toml"));
+        context.project.target_dir = tmp.path().join("target");
+        context.artifact.include_debuginfo = false;
+        let cargo_target: cargo_metadata::Target = serde_json::from_value(serde_json::json!({
+            "kind": ["cdylib"],
+            "crate_types": ["cdylib"],
+            "name": "nested_demo",
+            "src_path": nested_dir.join("src/lib.rs"),
+            "edition": "2021",
+            "doc": false,
+            "doctest": false,
+            "test": false,
+        }))
+        .unwrap();
+
+        // `cargo_build_command` spawns Cargo in the inherited cwd (not
+        // `manifest_dir`), so it must not read `bindings/python/.cargo/config.toml`
+        // and skip exporting `CARGO_ENCODED_RUSTFLAGS`.
+        let cmd = super::cargo_build_command(&context, None, &cargo_target, None).unwrap();
+        assert!(cmd.get_current_dir().is_none());
+        let ambient_has_dynamic_lookup = cargo_config2::Config::load()
+            .ok()
+            .and_then(|c| c.rustflags("aarch64-apple-darwin").ok().flatten())
+            .is_some_and(|f| f.flags.iter().any(|flag| flag.contains("dynamic_lookup")));
+        if !ambient_has_dynamic_lookup {
+            let envs: HashMap<_, _> = cmd.get_envs().collect();
+            let encoded = envs
+                .get(std::ffi::OsStr::new("CARGO_ENCODED_RUSTFLAGS"))
+                .and_then(|v| *v)
+                .expect("CARGO_ENCODED_RUSTFLAGS must be set when cwd does not see nested .cargo/config.toml")
+                .to_string_lossy();
+            let flags: Vec<&str> = encoded.split('\x1f').collect();
+            assert!(
+                flags.windows(2).any(|w| w == ["-C", "link-arg=-undefined"]),
+                "expected `-C link-arg=-undefined`, got {flags:?}"
+            );
+            assert!(
+                flags
+                    .windows(2)
+                    .any(|w| w == ["-C", "link-arg=dynamic_lookup"]),
+                "expected `-C link-arg=dynamic_lookup`, got {flags:?}"
+            );
+            assert!(
+                !flags.iter().any(|f| f.contains("-nested-sentinel")),
+                "must not load nested manifest_dir/.cargo/config.toml, got {flags:?}"
+            );
+        }
+
+        // With isolated env & no global CARGO_HOME: repo root cwd does not see
+        // `bindings/python/.cargo/config.toml` so Maturin exports
+        // `-undefined dynamic_lookup`, whereas running with cwd = `nested_dir`
+        // sees it and leaves `CARGO_ENCODED_RUSTFLAGS` unset for Cargo to load directly.
+        let isolated_options = || {
+            cargo_config2::ResolveOptions::default()
+                .env(std::iter::empty::<(String, String)>())
+                .cargo_home(None)
+        };
+        let root_config =
+            cargo_config2::Config::load_with_options(tmp.path(), isolated_options()).unwrap();
+        let cmd_from_root = super::cargo_build_command_with_config(
+            &context,
+            None,
+            &cargo_target,
+            None,
+            &root_config,
+        )
+        .unwrap();
+        let root_envs: HashMap<_, _> = cmd_from_root.get_envs().collect();
+        let root_encoded = root_envs
+            .get(std::ffi::OsStr::new("CARGO_ENCODED_RUSTFLAGS"))
+            .and_then(|v| *v)
+            .unwrap()
+            .to_string_lossy();
+        assert_eq!(
+            root_encoded,
+            "-C\x1flink-arg=-undefined\x1f-C\x1flink-arg=dynamic_lookup"
+        );
+
+        let nested_config =
+            cargo_config2::Config::load_with_options(&nested_dir, isolated_options()).unwrap();
+        let cmd_from_nested = super::cargo_build_command_with_config(
+            &context,
+            None,
+            &cargo_target,
+            None,
+            &nested_config,
+        )
+        .unwrap();
+        let nested_envs: HashMap<_, _> = cmd_from_nested.get_envs().collect();
+        assert!(!nested_envs.contains_key(std::ffi::OsStr::new("CARGO_ENCODED_RUSTFLAGS")));
     }
 
     #[test]

@@ -94,7 +94,6 @@ impl ProjectContext {
             platform_tags,
             self.universal2,
             macos_deployment_targets,
-            &self.manifest_path,
             self.bridge.is_bin(),
         )
     }

@@ -202,6 +202,12 @@ impl std::fmt::Debug for PublishOpt {
     }
 }
 
+const DEPRECATION_WARNING: &str = r#"
+⚠️  Warning: The maturin upload and publish commands are deprecated and will be removed in the future
+    Migrate to `uv publish` instead: https://docs.astral.sh/uv/guides/package/#publishing-your-package
+    For more information see: https://github.com/PyO3/maturin/issues/2334
+"#;
+
 impl PublishOpt {
     // Here we omit trailing slashes from the repository URL, which we'll add back in `complete_registry`
     const DEFAULT_REPOSITORY_URL: &'static str = "https://upload.pypi.org/legacy";
@@ -209,14 +215,15 @@ impl PublishOpt {
 
     /// Set to non interactive mode if we're running on CI
     pub fn non_interactive_on_ci(&mut self) {
-        let msg = "⚠️  Warning: The maturin upload and publish commands are deprecated and will be removed in the future. For more information see: https://github.com/PyO3/maturin/issues/2334";
-        eprintln!("{msg}");
+        eprintln!("{DEPRECATION_WARNING}");
         if env::var("GITHUB_ACTIONS")
             .map(|v| v == "true")
             .unwrap_or_default()
         {
             // Also emit a warning annotation on the GH action
-            eprintln!("::warning::{msg}");
+            for line in DEPRECATION_WARNING.trim().lines() {
+                eprintln!("::warning::{line}");
+            }
         }
 
         if !self.non_interactive && env::var("CI").map(|v| v == "true").unwrap_or_default() {

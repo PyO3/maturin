@@ -879,13 +879,19 @@ impl<'a> InterpreterResolver<'a> {
 
     /// Find a host Python interpreter for cross-compilation.
     fn find_host_python(&self) -> Result<PythonInterpreter> {
-        let host_target = Target::from_target_triple(None)?;
-        let interpreters = if !self.user_interpreters.is_empty() {
-            super::discovery::check_executables(self.user_interpreters, &host_target, self.bridge)?
-        } else {
-            super::discovery::find_all(&host_target, self.bridge, self.requires_python)
-                .context("Finding python interpreters failed")?
+        let find = |target: &Target| {
+            if !self.user_interpreters.is_empty() {
+                super::discovery::check_executables(self.user_interpreters, target, self.bridge)
+            } else {
+                super::discovery::find_all(target, self.bridge, self.requires_python)
+                    .context("Finding python interpreters failed")
+            }
         };
+        let host_target = Target::from_target_triple(None)?;
+        // The Python of a cross environment, such as the ones cibuildwheel
+        // creates for Android, runs on the host but reports the target's
+        // platform.
+        let interpreters = find(&host_target).or_else(|err| find(self.target).map_err(|_| err))?;
 
         if interpreters.is_empty() {
             if let Some(requires_python) = self.requires_python {
@@ -1938,6 +1944,34 @@ mod tests {
         let mut unknown = pypy_data;
         unknown.insert("SOABI".to_string(), "jython-310".to_string());
         assert!(resolver.interpreter_from_sysconfigdata(&unknown).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_find_host_python_accepts_cross_environment() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let python = temp_dir.path().join("python");
+        fs_err::write(
+            &python,
+            r#"#!/bin/sh
+echo '{"implementation_name": "cpython", "executable": null, "major": 3, "minor": 13, "abiflags": "", "interpreter": "cpython", "ext_suffix": ".cpython-313-aarch64-linux-android.so", "platform": "android-24-arm64_v8a", "system": "android", "soabi": "cpython-313-aarch64-linux-android", "soabi_platform": null, "gil_disabled": false, "debug": false, "pointer_width": 64}'
+"#,
+        )
+        .unwrap();
+        fs_err::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut target = Target::from_resolved_target_triple("aarch64-linux-android").unwrap();
+        target.set_cross_compiling(true);
+        let bridge = pyo3_bridge(None);
+        let user_interpreters = [python.clone()];
+        let resolver =
+            InterpreterResolver::new(&target, &bridge, None, &user_interpreters, false, false);
+
+        let host_python = resolver.find_host_python().unwrap();
+        assert_eq!((host_python.major, host_python.minor), (3, 13));
+        assert_eq!(host_python.executable(), Some(python.as_path()));
     }
 
     #[test]

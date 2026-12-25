@@ -522,6 +522,9 @@ impl Target {
 
     /// Returns the oldest possible Manylinux tag for this architecture
     pub fn get_minimum_manylinux_tag(&self) -> PlatformTag {
+        if !self.has_manylinux_abi() {
+            return PlatformTag::Linux;
+        }
         match self.arch {
             Arch::Aarch64 | Arch::Armv7L | Arch::Powerpc64 | Arch::Powerpc64Le | Arch::S390X => {
                 PlatformTag::manylinux2014()
@@ -555,6 +558,30 @@ impl Target {
             | Arch::Sparc64
             | Arch::Sparcv9 => PlatformTag::Linux,
         }
+    }
+
+    /// Returns the oldest possible Musllinux tag for this architecture
+    pub fn get_minimum_musllinux_tag(&self) -> PlatformTag {
+        match self.arch {
+            Arch::Aarch64
+            | Arch::Armv7L
+            | Arch::Powerpc64Le
+            | Arch::S390X
+            | Arch::X86
+            | Arch::X86_64
+            | Arch::Riscv64
+            | Arch::LoongArch64
+                if self.has_manylinux_abi() =>
+            {
+                PlatformTag::Musllinux { major: 1, minor: 2 }
+            }
+            _ => PlatformTag::Linux,
+        }
+    }
+
+    /// Manylinux and musllinux only cover the hard-float ABI on 32-bit Arm
+    fn has_manylinux_abi(&self) -> bool {
+        !matches!(self.env, Environment::Gnueabi | Environment::Musleabi)
     }
 
     /// Returns whether the platform is 64 bit or 32 bit
@@ -910,6 +937,44 @@ mod tests {
         for triple in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
             let t = Target::from_resolved_target_triple(triple).unwrap();
             assert_eq!(t.pointer_width(), 64, "{triple}");
+        }
+    }
+
+    #[test]
+    fn test_minimum_manylinux_and_musllinux_tags() {
+        for (triple, manylinux, musllinux) in [
+            (
+                "armv7-unknown-linux-gnueabihf",
+                "manylinux_2_17",
+                "musllinux_1_2",
+            ),
+            (
+                "armv7-unknown-linux-musleabihf",
+                "manylinux_2_17",
+                "musllinux_1_2",
+            ),
+            ("armv7-unknown-linux-gnueabi", "linux", "linux"),
+            ("armv7-unknown-linux-musleabi", "linux", "linux"),
+            ("arm-unknown-linux-musleabihf", "linux", "linux"),
+            ("armv5te-unknown-linux-musleabi", "linux", "linux"),
+            ("powerpc64-unknown-linux-musl", "manylinux_2_17", "linux"),
+            (
+                "loongarch64-unknown-linux-musl",
+                "manylinux_2_36",
+                "musllinux_1_2",
+            ),
+        ] {
+            let target = Target::from_resolved_target_triple(triple).unwrap();
+            assert_eq!(
+                target.get_minimum_manylinux_tag().to_string(),
+                manylinux,
+                "{triple}"
+            );
+            assert_eq!(
+                target.get_minimum_musllinux_tag().to_string(),
+                musllinux,
+                "{triple}"
+            );
         }
     }
 

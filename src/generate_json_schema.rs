@@ -3,7 +3,7 @@
 use fs_err as fs;
 use std::path::PathBuf;
 
-use anyhow::{Result, bail};
+use crate::pyproject_toml::ConfigError;
 use pretty_assertions::StrComparison;
 use schemars::schema_for;
 
@@ -30,7 +30,7 @@ pub struct GenerateJsonSchemaOptions {
 }
 
 /// Generate the JSON schema for the `pyproject.toml` file.
-pub fn generate_json_schema(args: GenerateJsonSchemaOptions) -> Result<()> {
+pub fn generate_json_schema(args: GenerateJsonSchemaOptions) -> Result<(), crate::Error> {
     let schema = schema_for!(ToolMaturin);
     let mut schema_string = serde_json::to_string_pretty(&schema)?;
     // `serde_json::to_string_pretty` doesn't emit a trailing newline, but the
@@ -51,9 +51,11 @@ pub fn generate_json_schema(args: GenerateJsonSchemaOptions) -> Result<()> {
                 println!("Up-to-date: {filename}");
             } else {
                 let comparison = StrComparison::new(&current, &schema_string);
-                bail!(
-                    "{filename} changed, please run `cargo run --features schemars -- generate-json-schema`:\n{comparison}",
-                );
+                return Err(ConfigError::StaleSchema {
+                    filename: filename.to_string(),
+                    comparison: comparison.to_string(),
+                }
+                .into());
             }
         }
         Mode::Write => {

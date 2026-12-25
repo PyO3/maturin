@@ -29,9 +29,11 @@ use super::default_permission;
 /// the 0 value properly (See rust-lang/cargo#9512).
 const SDIST_DETERMINISTIC_TIMESTAMP: u64 = 1153704088;
 
+type TarBuilder = tar::Builder<GzEncoder<BufWriter<tempfile::NamedTempFile>>>;
+
 /// Creates a .tar.gz archive containing the source distribution
 pub struct SDistWriter {
-    tar: tar::Builder<GzEncoder<BufWriter<tempfile::NamedTempFile>>>,
+    tar: Option<TarBuilder>,
     path: PathBuf,
     mtime: u64,
     pax_header_index: u64,
@@ -94,6 +96,25 @@ impl SDistWriter {
             metadata24.get_version_escaped()
         ));
 
+        Ok(Self {
+            tar: None,
+            path,
+            mtime: mtime_override.unwrap_or(SDIST_DETERMINISTIC_TIMESTAMP),
+            pax_header_index: 0,
+            directories: BTreeSet::new(),
+        })
+    }
+
+    // Wait until VirtualWriter starts writing entries. Otherwise `cargo package --list`
+    // can pick up the temporary file and the archive can end up reading itself.
+    fn tar(&mut self) -> io::Result<&mut TarBuilder> {
+        match &mut self.tar {
+            Some(tar) => Ok(tar),
+            slot @ None => Ok(slot.insert(Self::create_tar(&self.path)?)),
+        }
+    }
+
+    fn create_tar(path: &Path) -> io::Result<TarBuilder> {
         // Stream into a temporary file in the same directory and persist atomically in
         // `finish()` so an error never leaves a truncated/corrupt archive behind.
         // Request `0o666` on Unix so `open(2)` applies the process umask (matching
@@ -104,18 +125,12 @@ impl SDistWriter {
             use std::os::unix::fs::PermissionsExt as _;
             temp_builder.permissions(std::fs::Permissions::from_mode(0o666));
         }
-        let temp_file = temp_builder.tempfile_in(&out_dir_norm)?;
+        let temp_file = temp_builder.tempfile_in(path.parent().unwrap())?;
         let enc = GzEncoder::new(BufWriter::new(temp_file), Compression::default());
         let mut tar = tar::Builder::new(enc);
         tar.mode(tar::HeaderMode::Deterministic);
 
-        Ok(Self {
-            tar,
-            path,
-            mtime: mtime_override.unwrap_or(SDIST_DETERMINISTIC_TIMESTAMP),
-            pax_header_index: 0,
-            directories: BTreeSet::new(),
-        })
+        Ok(tar)
     }
 
     /// Record a directory needed to resolve an archived config reference,
@@ -145,7 +160,7 @@ impl SDistWriter {
             self.pax_header_index += 1;
         }
         header.set_cksum();
-        self.tar.append(header, reader).with_context(|| {
+        self.tar()?.append(header, reader).with_context(|| {
             format!("Failed to add {len} bytes to sdist as {}", target.display())
         })?;
         Ok(())
@@ -162,7 +177,7 @@ impl SDistWriter {
         header.set_size(data.len() as u64);
         header.set_cksum();
 
-        self.tar.append(&header, data.as_slice())
+        self.tar()?.append(&header, data.as_slice())
     }
 
     /// Tar files do not have a central directory of entries, so the entire file needs to be walked
@@ -194,7 +209,11 @@ impl SDistWriter {
             self.append_reader(&mut header, &directory, 0, io::empty())
                 .map_err(io::Error::other)?;
         }
-        let gz = self.tar.into_inner()?;
+        let tar = match self.tar {
+            Some(tar) => tar,
+            None => Self::create_tar(&self.path)?,
+        };
+        let gz = tar.into_inner()?;
         let mut buf_writer = gz.finish()?;
         buf_writer.flush()?;
         let temp_file = buf_writer

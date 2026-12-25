@@ -81,6 +81,13 @@ impl ModuleWriterInternal for SDistWriter {
 }
 
 impl SDistWriter {
+    const TEMP_PREFIX: &str = ".maturin-sdist-";
+    const TEMP_SUFFIX: &str = ".tmp";
+
+    pub(crate) fn temp_file_glob() -> String {
+        format!("{}*{}", Self::TEMP_PREFIX, Self::TEMP_SUFFIX)
+    }
+
     /// Create a source distribution .tar.gz which can be subsequently expanded
     pub fn new(
         out_dir: impl AsRef<Path>,
@@ -120,6 +127,9 @@ impl SDistWriter {
         // Request `0o666` on Unix so `open(2)` applies the process umask (matching
         // `File::create`, typically yielding `0o644`) instead of `NamedTempFile`'s `0o600`.
         let mut temp_builder = tempfile::Builder::new();
+        temp_builder
+            .prefix(Self::TEMP_PREFIX)
+            .suffix(Self::TEMP_SUFFIX);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;

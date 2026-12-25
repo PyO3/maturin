@@ -9,7 +9,7 @@ use crate::binding_generator::{
 use crate::compile::{
     compile_with_pgo, missing_cdylib_error, missing_cdylib_message, warn_missing_py_init,
 };
-use crate::module_writer::{WheelWriter, add_data, write_pth};
+use crate::module_writer::{SDistWriter, WheelWriter, add_data, write_pth};
 use crate::pgo::{PgoContext, PgoPhase};
 use crate::sbom::SbomData;
 use crate::source_distribution::source_distribution;
@@ -327,15 +327,16 @@ impl<'a> BuildOrchestrator<'a> {
                 excludes.add(glob)?;
             }
         }
-        // Ignore sdist output files so that we don't include them in the sdist
-        if matches!(format, Format::Sdist)
-            && let Some(glob_pattern) = sdist_output_exclude_pattern(
+        if matches!(format, Format::Sdist) {
+            // Exclude outputs from concurrent or interrupted builds
+            excludes.add(&SDistWriter::temp_file_glob())?;
+            if let Some(glob_pattern) = sdist_output_exclude_pattern(
                 project_root,
                 &self.context.artifact.out,
                 &self.context.project.metadata24.get_distribution_escaped(),
-            )
-        {
-            excludes.add(&glob_pattern)?;
+            ) {
+                excludes.add(&glob_pattern)?;
+            }
         }
         Ok(excludes.build()?)
     }

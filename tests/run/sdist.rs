@@ -3104,3 +3104,248 @@ fn sdist_excludes_previous_archive_for_cwd_relative_and_brace_out_dirs() {
         );
     }
 }
+
+fn vendor_project(root: &Path) -> PathBuf {
+    let project = root.join("project");
+    fs_err::create_dir_all(project.join("src")).unwrap();
+    fs_err::write(
+        project.join("src/main.rs"),
+        "fn main() { println!(\"{}\", itoa::Buffer::new().format(457)); }",
+    )
+    .unwrap();
+    fs_err::write(
+        project.join("pyproject.toml"),
+        indoc! {r#"
+        [build-system]
+        requires = ["maturin"]
+        build-backend = "maturin"
+        [tool.maturin]
+        bindings = "bin"
+    "#},
+    )
+    .unwrap();
+    // Reuse the exact registry crate fetched to build maturin, even after dependency updates.
+    let lock = cargo_lock::Lockfile::load("Cargo.lock").unwrap();
+    let itoa = lock
+        .packages
+        .iter()
+        .find(|p| p.name.as_str() == "itoa")
+        .unwrap();
+    fs_err::write(
+        project.join("Cargo.toml"),
+        format!(
+            indoc! {r#"
+        [package]
+        name = "probe"
+        version = "0.1.0"
+        edition = "2021"
+        [dependencies]
+        itoa = "={}"
+    "#},
+            itoa.version
+        ),
+    )
+    .unwrap();
+    project
+}
+
+fn vendor_command(project: &Path, out: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_maturin"));
+    cmd.current_dir(project)
+        .env("CARGO_NET_OFFLINE", "true")
+        .args(["sdist", "-o"])
+        .arg(out);
+    cmd
+}
+
+#[rstest::rstest]
+fn sdist_vendor_offline(#[values(false, true)] workspace: bool) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("source");
+    let project = vendor_project(&root);
+    if workspace {
+        fs_err::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"project\", \"helper\", \"unused\"]\n",
+        )
+        .unwrap();
+        for name in ["helper", "unused"] {
+            let dir = root.join(name);
+            fs_err::create_dir_all(dir.join("src")).unwrap();
+            fs_err::write(dir.join("src/lib.rs"), "").unwrap();
+            fs_err::write(
+                dir.join("Cargo.toml"),
+                format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+            )
+            .unwrap();
+        }
+        fs_err::OpenOptions::new()
+            .append(true)
+            .open(project.join("Cargo.toml"))
+            .unwrap()
+            .write_all(b"helper = { path = \"../helper\" }\n")
+            .unwrap();
+    }
+    assert!(
+        Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(&project)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let lock = if workspace { &root } else { &project }.join("Cargo.lock");
+    let original = fs_err::read(&lock).unwrap();
+    for vendor in [false, true] {
+        let mut cmd = vendor_command(&project, tmp.path());
+        if workspace {
+            // Quiet Cargo normally suppresses the vendor config on stdout.
+            cmd.env("CARGO_TERM_QUIET", "true");
+        }
+        if vendor {
+            cmd.arg("--vendor");
+        }
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(fs_err::read(&lock).unwrap(), original);
+        let unpacked = unpack_sdist(&tmp.path().join("probe-0.1.0.tar.gz")).unwrap();
+        let root = unpacked.pyproject_toml.parent().unwrap();
+        assert_eq!(root.join(".cargo/config.toml").exists(), vendor);
+        assert_eq!(
+            root.join("vendor/itoa/.cargo-checksum.json").exists(),
+            vendor
+        );
+        let output = Command::new("cargo")
+            .current_dir(root)
+            .env("CARGO_HOME", unpacked.tmpdir.path().join("home"))
+            .env("CARGO_TARGET_DIR", unpacked.tmpdir.path().join("target"))
+            .args([
+                "metadata",
+                "--offline",
+                "--locked",
+                "--format-version",
+                "1",
+                "--manifest-path",
+            ])
+            .arg(&unpacked.cargo_toml)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), vendor, "{stderr}");
+        if !vendor {
+            assert!(stderr.contains("itoa"), "{stderr}");
+        }
+    }
+}
+
+#[test]
+fn sdist_vendor_preserves_wheel_includes() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let project = vendor_project(tmp.path());
+    fs_err::create_dir_all(project.join("python/probe"))?;
+    fs_err::write(project.join("python/probe/__init__.py"), "")?;
+    fs_err::create_dir_all(project.join("python/share/en"))?;
+    fs_err::write(project.join("python/share/en/messages.json"), "{}")?;
+    // Cargo's vendor/itoa/.cargo-checksum.json also matches the first pattern.
+    fs_err::OpenOptions::new()
+        .append(true)
+        .open(project.join("pyproject.toml"))?
+        .write_all(
+            b"python-source = \"python\"\ninclude = [\"*/*/*.json\", \".cargo/config.toml\"]\n",
+        )?;
+
+    let output = vendor_command(&project, tmp.path())
+        .arg("--vendor")
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let unpacked = unpack_sdist(&tmp.path().join("probe-0.1.0.tar.gz"))?;
+    let wheels = tmp.path().join("wheels");
+    let output = Command::new(env!("CARGO_BIN_EXE_maturin"))
+        .current_dir(unpacked.pyproject_toml.parent().unwrap())
+        .env("CARGO_HOME", tmp.path().join("home"))
+        .env("CARGO_TARGET_DIR", tmp.path().join("target"))
+        .args(["build", "--offline", "--locked", "-j1", "--out"])
+        .arg(&wheels)
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let path = fs_err::read_dir(wheels)?
+        .next()
+        .expect("expected a wheel")?
+        .path();
+    let mut wheel = zip::ZipArchive::new(fs_err::File::open(path)?)?;
+    assert!(wheel.by_name("share/en/messages.json").is_ok());
+    assert!(wheel.by_name("vendor/itoa/.cargo-checksum.json").is_err());
+    assert!(wheel.by_name(".cargo/config.toml").is_err());
+    Ok(())
+}
+
+#[rstest::rstest]
+#[case(".cargo/config")]
+#[case(".cargo/config.toml")]
+#[case("vendor/keep")]
+fn sdist_vendor_conflict(#[case] path: &str) {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = vendor_project(tmp.path());
+    let existing = project.join(path);
+    fs_err::create_dir_all(existing.parent().unwrap()).unwrap();
+    fs_err::write(&existing, "# keep").unwrap();
+    let output = vendor_command(&project, tmp.path())
+        .arg("--vendor")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && stderr.contains("`--vendor` conflicts"),
+        "{stderr}"
+    );
+    assert_eq!(fs_err::read_to_string(&existing).unwrap(), "# keep");
+    assert!(!tmp.path().join("probe-0.1.0.tar.gz").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn sdist_vendor_failure_preserves_archive() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let project = vendor_project(tmp.path());
+    let cargo = tmp.path().join("cargo-wrapper");
+    fs_err::write(
+        &cargo,
+        indoc! {r#"
+        #!/bin/sh
+        if [ "$1" = vendor ]; then
+            echo "intentional vendor failure" >&2
+            exit 42
+        fi
+        exec cargo "$@"
+    "#},
+    )
+    .unwrap();
+    fs_err::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let archive = tmp.path().join("probe-0.1.0.tar.gz");
+    fs_err::write(&archive, "previous archive").unwrap();
+    let output = vendor_command(&project, tmp.path())
+        .env("CARGO", cargo)
+        .arg("--vendor")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && stderr.contains("intentional vendor failure"),
+        "{stderr}"
+    );
+    assert_eq!(fs_err::read_to_string(archive).unwrap(), "previous archive");
+}

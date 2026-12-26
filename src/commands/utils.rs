@@ -21,6 +21,7 @@ pub fn build_sdist_from_manifest(
     manifest_path: Option<PathBuf>,
     out: Option<PathBuf>,
     force_all_features: bool,
+    vendor: bool,
 ) -> Result<PathBuf> {
     let build_options = BuildOptions {
         output: OutputOptions {
@@ -34,18 +35,19 @@ pub fn build_sdist_from_manifest(
         },
         ..Default::default()
     };
-    build_sdist_with_options(build_options, Some(false), !force_all_features)
+    build_sdist_with_options(build_options, Some(false), !force_all_features, vendor)
 }
 
 /// Build a source distribution from the given build options, returning the sdist path.
 pub fn build_sdist(build: &BuildOptions, strip: Option<bool>) -> Result<PathBuf> {
-    build_sdist_with_options(build.clone(), strip, false)
+    build_sdist_with_options(build.clone(), strip, false, false)
 }
 
 fn build_sdist_with_options(
     sdist_options: BuildOptions,
     strip: Option<bool>,
     all_features_for_path_deps: bool,
+    vendor: bool,
 ) -> Result<PathBuf> {
     let sdist_context = sdist_options
         .into_build_context()
@@ -57,7 +59,7 @@ fn build_sdist_with_options(
 
     let orchestrator = BuildOrchestrator::new(&sdist_context);
     let sdist = orchestrator
-        .build_source_distribution()?
+        .build_source_distribution_with_vendor(vendor)?
         .context("Failed to build source distribution, pyproject.toml not found")?;
     Ok(sdist.path)
 }

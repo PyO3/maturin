@@ -520,6 +520,22 @@ impl Target {
         }
     }
 
+    /// Zig has some special libc version restrictions.
+    pub(crate) fn default_zig_platform_tag(&self) -> PlatformTag {
+        if self.is_musl_libc() {
+            PlatformTag::Musllinux { major: 1, minor: 2 }
+        } else if self.target_triple() == "powerpc64le-unknown-linux-gnu" {
+            // Zig requires glibc >= 2.19 on ppc64le. The first bundled
+            // manylinux policy that meets this requirement is 2.24.
+            PlatformTag::Manylinux {
+                major: 2,
+                minor: 24,
+            }
+        } else {
+            self.get_minimum_manylinux_tag()
+        }
+    }
+
     /// Returns the oldest possible Manylinux tag for this architecture
     pub fn get_minimum_manylinux_tag(&self) -> PlatformTag {
         match self.arch {

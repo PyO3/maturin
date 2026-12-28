@@ -50,6 +50,7 @@ pub(super) fn configure_platform_linker_args(
     target: &Target,
     bridge_model: &BridgeModel,
     module_name: &str,
+    #[cfg(feature = "zig")] extension_name: &str,
     python_interpreter: Option<&PythonInterpreter>,
     #[cfg(feature = "zig")] zig: bool,
     #[cfg(feature = "zig")] target_dir: &Path,
@@ -94,7 +95,7 @@ pub(super) fn configure_platform_linker_args(
         && !target.is_msvc()
         && matches!(bridge_model, BridgeModel::PyO3 { .. } | BridgeModel::Cffi)
     {
-        let py_init = format!("PyInit_{module_name}");
+        let py_init = format!("PyInit_{extension_name}");
         let maturin_dir = ensure_target_maturin_dir(target_dir)?;
         let def_path = maturin_dir.join(format!("{module_name}.def"));
         let def_contents = format!("LIBRARY {module_name}\nEXPORTS\n    {py_init}\n");

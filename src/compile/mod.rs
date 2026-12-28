@@ -216,6 +216,8 @@ fn cargo_build_command_with_config(
         target,
         bridge_model,
         &context.project.module_name,
+        #[cfg(feature = "zig")]
+        &context.project.project_layout.extension_name,
         python_interpreter,
         #[cfg(feature = "zig")]
         context.platform.zig,
@@ -640,6 +642,8 @@ mod tests {
             &target,
             bridge,
             "nh3",
+            #[cfg(feature = "zig")]
+            "nh3",
             Some(interpreter),
             #[cfg(feature = "zig")]
             false,
@@ -660,6 +664,8 @@ mod tests {
             &mut rustflags,
             &target,
             &pyo3_bridge(Some(StableAbi::from_abi3_version(3, 9))),
+            "nh3",
+            #[cfg(feature = "zig")]
             "nh3",
             None,
             #[cfg(feature = "zig")]
@@ -1072,6 +1078,7 @@ mod tests {
                 &win_gnu,
                 &bridge,
                 "my_mod",
+                "my_mod",
                 None,
                 true,
                 tmp.path(),
@@ -1093,6 +1100,7 @@ mod tests {
                 target,
                 &pyo3_bridge(None),
                 "my_mod",
+                "my_mod",
                 None,
                 zig,
                 tmp.path(),
@@ -1110,16 +1118,17 @@ mod tests {
                 &mut rustflags,
                 &win_gnu,
                 &bridge,
-                "my_mod",
+                "my_pkg._native",
+                "_native",
                 None,
                 true,
                 case_dir.path(),
             )
             .unwrap();
-            let def_path = case_dir.path().join("maturin").join("my_mod.def");
+            let def_path = case_dir.path().join("maturin").join("my_pkg._native.def");
             assert_eq!(
                 fs::read_to_string(&def_path).unwrap(),
-                "LIBRARY my_mod\nEXPORTS\n    PyInit_my_mod\n"
+                "LIBRARY my_pkg._native\nEXPORTS\n    PyInit__native\n"
             );
             assert_eq!(
                 rustflags.flags,
@@ -1266,6 +1275,8 @@ mod tests {
             &em,
             &pyo3_bridge(None),
             "nh3",
+            #[cfg(feature = "zig")]
+            "nh3",
             None,
             #[cfg(feature = "zig")]
             false,
@@ -1288,6 +1299,8 @@ mod tests {
                 &mut rustflags,
                 &em,
                 &pyo3_bridge(None),
+                "nh3",
+                #[cfg(feature = "zig")]
                 "nh3",
                 None,
                 #[cfg(feature = "zig")]

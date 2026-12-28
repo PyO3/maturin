@@ -84,13 +84,7 @@ jobs:
 
       - name: Build wheel (macOS universal2)
         if: matrix.target == 'x86_64-apple-darwin'
-        env:
-          DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
         run: |
-          set -euo pipefail
-          # set SDKROOT for C dependencies like ring and bzip2
-          SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
-          export SDKROOT
           rustup target add aarch64-apple-darwin
           cargo run -- build --release -b bin -o dist --target universal2-apple-darwin --features password-storage,static --compatibility pypi
 

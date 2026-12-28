@@ -40,8 +40,6 @@ jobs:
         os:
           - ubuntu-latest
           - ubuntu-22.04-arm
-          - macos-15-intel
-          - macos-latest
           - windows-latest
           - windows-11-arm
         python-version:
@@ -53,9 +51,7 @@ jobs:
           # TODO: Tests are getting stuck
           - os: ubuntu-latest
             python-version: pypy3.11
-          # macOS and windows arm only have Python 3.11+
-          - os: macos-latest
-            python-version: "3.10"
+          # Windows ARM only has Python 3.11+
           - os: windows-11-arm
             python-version: "3.10"
           # PyPy does not have ARM builds for linux or windows
@@ -63,12 +59,12 @@ jobs:
             python-version: pypy3.11
           - os: windows-11-arm
             python-version: pypy3.11
+        # Limit macOS runner usage to one Python per architecture.
+        include:
           - os: macos-15-intel
+            python-version: "3.10"
+          - os: macos-latest
             python-version: "3.15-dev"
-          - os: macos-15-intel
-            python-version: "3.15t-dev"
-          - os: macos-15-intel
-            python-version: pypy3.11
     runs-on: ${{ matrix.os }}
     env:
       RUST_BACKTRACE: "1"
@@ -98,11 +94,9 @@ jobs:
           uv tool install twine
           uv tool install uniffi-bindgen==0.28.0
       # The conda tests create their own conda environments independent of the
-      # matrix python, so exercising them once per OS (on the non-dev cells) is
-      # enough. micromamba installs in seconds where miniconda took up to two
-      # minutes; the test harness falls back to micromamba when conda is absent.
+      # matrix Python, so exercising them once per runner type is enough.
       - uses: mamba-org/setup-micromamba@add3a49764cedee8ee24e82dfde87f5bc2914462 # v2
-        if: ${{ (matrix.os != 'windows-11-arm' && matrix.python-version == '3.10') || (matrix.os == 'macos-latest' && matrix.python-version == 'pypy3.11') }}
+        if: ${{ matrix.python-version == '3.10' || matrix.os == 'macos-latest' }}
       - id: setup-python
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6
         with:
@@ -144,16 +138,15 @@ jobs:
         run: rustup toolchain install 1.74.0 1.86.0 --profile minimal --no-self-update
       - name: cargo test
         run: cargo nextest run --features password-storage,faster-tests,schemars
-      # Zig cross compilation mainly exercises host-OS-specific plumbing, so one
-      # python per OS is enough; macos-latest and windows-11-arm have no 3.10
-      # cell, so macos-latest falls back to pypy to keep coverage on arm macs.
+      # macos-latest has no Python 3.10 job.
       - name: test cross compiling with zig
-        if: ${{ matrix.python-version == '3.10' || (matrix.os == 'macos-latest' && matrix.python-version == 'pypy3.11') }}
+        if: ${{ matrix.python-version == '3.10' || matrix.os == 'macos-latest' }}
         env:
           PYTHON_VERSION: ${{ matrix.python-version }}
         shell: bash
         run: |
           set -ex
+          PYTHON_VERSION="${PYTHON_VERSION%-dev}"
           rustup target add aarch64-unknown-linux-gnu
           rustup target add aarch64-unknown-linux-musl
           rustup target add aarch64-apple-darwin
@@ -163,23 +156,16 @@ jobs:
           # abi3
           target/debug/maturin build -i "$PYTHON_VERSION" -m test-crates/pyo3-pure/Cargo.toml --target aarch64-unknown-linux-gnu --zig
           target/debug/maturin build -i "$PYTHON_VERSION" -m test-crates/pyo3-pure/Cargo.toml --target aarch64-unknown-linux-musl --zig
-          if [[ "$PYTHON_VERSION" != "pypy"* ]]; then
-            target/debug/maturin build -i "$PYTHON_VERSION" -m test-crates/pyo3-pure/Cargo.toml --target aarch64-apple-darwin --zig
-          fi
+          target/debug/maturin build -i "$PYTHON_VERSION" -m test-crates/pyo3-pure/Cargo.toml --target aarch64-apple-darwin --zig
 
-          if [[ "$PYTHON_VERSION" == "3.1"* ]]; then
-            # Check abi3 wheels with abi3audit on CPython only
-            pip install abi3audit
-            abi3audit test-crates/pyo3-pure/target/wheels/*.whl
-          fi
+          pip install abi3audit
+          abi3audit test-crates/pyo3-pure/target/wheels/*.whl
           # Check wheels with twine
           twine check --strict test-crates/pyo3-pure/target/wheels/*.whl
 
           # non-abi3
           target/debug/maturin build -i "$PYTHON_VERSION" -m test-crates/pyo3-mixed/Cargo.toml --target aarch64-unknown-linux-gnu --zig
-          if [[ "$PYTHON_VERSION" != "pypy"* ]]; then
-            target/debug/maturin build -i "$PYTHON_VERSION" -m test-crates/pyo3-mixed/Cargo.toml --target aarch64-apple-darwin --zig
-          fi
+          target/debug/maturin build -i "$PYTHON_VERSION" -m test-crates/pyo3-mixed/Cargo.toml --target aarch64-apple-darwin --zig
           # Check wheels with twine
           twine check --strict test-crates/pyo3-mixed/target/wheels/*.whl
       - name: test compiling with PYO3_CONFIG_FILE

@@ -118,17 +118,6 @@ jobs:
       - name: Install additional Rust target
         if: startsWith(matrix.os, 'macos')
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
-      - name: Setup Xcode env
-        if: startsWith(matrix.os, 'macos')
-        shell: bash
-        run: |
-          set -ex
-          sudo xcode-select -s /Applications/Xcode.app
-          bindir="$(xcode-select --print-path)/Toolchains/XcodeDefault.xctoolchain/usr/bin"
-          echo "CC=${bindir}/clang" >> "${GITHUB_ENV}"
-          echo "CXX=${bindir}/clang++" >> "${GITHUB_ENV}"
-          echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "${GITHUB_ENV}"
-
       - name: Set MATURIN_TEST_PYTHON
         shell: bash
         run: echo "MATURIN_TEST_PYTHON=${{ steps.setup-python.outputs.python-path }}" >> "${GITHUB_ENV}"

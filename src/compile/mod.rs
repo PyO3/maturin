@@ -1130,8 +1130,9 @@ mod tests {
                 fs::read_to_string(&def_path).unwrap(),
                 "LIBRARY my_pkg._native\nEXPORTS\n    PyInit__native\n"
             );
+            assert!(rustflags.flags.is_empty());
             assert_eq!(
-                rustflags.flags,
+                cargo_rustc.args,
                 vec!["-C".to_string(), format!("link-arg={}", def_path.display())]
             );
         }

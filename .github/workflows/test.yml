@@ -107,13 +107,6 @@ jobs:
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Set PYTHON_VERSION env var
-        shell: bash
-        run: |
-          set -ex
-          # remove -dev suffix
-          python_version=$(echo ${{ matrix.python-version }} | sed -e s/-dev//)
-          echo "PYTHON_VERSION=$python_version" >> "${GITHUB_ENV}"
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: 0.15.2
@@ -156,6 +149,8 @@ jobs:
       # cell, so macos-latest falls back to pypy to keep coverage on arm macs.
       - name: test cross compiling with zig
         if: ${{ matrix.python-version == '3.10' || (matrix.os == 'macos-latest' && matrix.python-version == 'pypy3.11') }}
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
         shell: bash
         run: |
           set -ex
@@ -166,10 +161,10 @@ jobs:
           # Use the maturin binary the `cargo test` step already built; `cargo run`
           # would rebuild it with default features because the feature sets differ.
           # abi3
-          target/debug/maturin build -i $PYTHON_VERSION -m test-crates/pyo3-pure/Cargo.toml --target aarch64-unknown-linux-gnu --zig
-          target/debug/maturin build -i $PYTHON_VERSION -m test-crates/pyo3-pure/Cargo.toml --target aarch64-unknown-linux-musl --zig
+          target/debug/maturin build -i "$PYTHON_VERSION" -m test-crates/pyo3-pure/Cargo.toml --target aarch64-unknown-linux-gnu --zig
+          target/debug/maturin build -i "$PYTHON_VERSION" -m test-crates/pyo3-pure/Cargo.toml --target aarch64-unknown-linux-musl --zig
           if [[ "$PYTHON_VERSION" != "pypy"* ]]; then
-            target/debug/maturin build -i $PYTHON_VERSION -m test-crates/pyo3-pure/Cargo.toml --target aarch64-apple-darwin --zig
+            target/debug/maturin build -i "$PYTHON_VERSION" -m test-crates/pyo3-pure/Cargo.toml --target aarch64-apple-darwin --zig
           fi
 
           if [[ "$PYTHON_VERSION" == "3.1"* ]]; then
@@ -181,9 +176,9 @@ jobs:
           twine check --strict test-crates/pyo3-pure/target/wheels/*.whl
 
           # non-abi3
-          target/debug/maturin build -i $PYTHON_VERSION -m test-crates/pyo3-mixed/Cargo.toml --target aarch64-unknown-linux-gnu --zig
+          target/debug/maturin build -i "$PYTHON_VERSION" -m test-crates/pyo3-mixed/Cargo.toml --target aarch64-unknown-linux-gnu --zig
           if [[ "$PYTHON_VERSION" != "pypy"* ]]; then
-            target/debug/maturin build -i $PYTHON_VERSION -m test-crates/pyo3-mixed/Cargo.toml --target aarch64-apple-darwin --zig
+            target/debug/maturin build -i "$PYTHON_VERSION" -m test-crates/pyo3-mixed/Cargo.toml --target aarch64-apple-darwin --zig
           fi
           # Check wheels with twine
           twine check --strict test-crates/pyo3-mixed/target/wheels/*.whl

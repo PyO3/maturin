@@ -115,6 +115,15 @@ Update the version in `Cargo.toml` and run:
 cargo check
 ```
 
-Create a PR a release PR.
+Open a release PR with these changes.
 
-After the release PR merged, update main, create a git tag and push the tag.
+After the PR merges, run the [Release workflow](https://github.com/PyO3/maturin/actions/workflows/release.yml)
+on `main` with **Publish a release from main** checked, or run
+
+```sh
+gh workflow run release.yml --ref main -F publish=true
+```
+
+The workflow reads the version from `Cargo.toml`, publishes to PyPI, crates.io and GHCR,
+then creates the GitHub release and tags the commit it built as `v<version>`.
+Leave the checkbox unchecked for a dry run.

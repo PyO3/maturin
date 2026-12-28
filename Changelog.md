@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.17.2
+
+* Stop recommending orjson ([#3449](https://github.com/pyo3/maturin/pull/3449))
+* Suggest migrating to `uv publish` ([#3437](https://github.com/pyo3/maturin/pull/3437))
+* Fix manylinux default for PPC64LE with Zig ([#3450](https://github.com/pyo3/maturin/pull/3450))
+* Fix Python initializer exports for dotted module names with Zig on Windows GNU ([#3432](https://github.com/pyo3/maturin/pull/3432))
+* Scope the Windows GNU Zig `.def` linker argument to the extension ([#3433](https://github.com/pyo3/maturin/pull/3433))
+
 ## 1.17.1
 
 * Disable unused MiniJinja features ([#3431](https://github.com/pyo3/maturin/pull/3431))

@@ -86,7 +86,6 @@ jobs:
         if: matrix.target == 'x86_64-apple-darwin'
         env:
           DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
-          MACOSX_DEPLOYMENT_TARGET: "10.12"
         run: |
           set -euo pipefail
           # set SDKROOT for C dependencies like ring and bzip2

@@ -196,10 +196,6 @@ jobs:
         with:
           # No need to take cache size for maturin in the release pipeline
           enable-cache: "false"
-      - name: Install patchelf
-        if: contains(fromJson('["loongarch64-unknown-linux-musl", "riscv64gc-unknown-linux-musl"]'), matrix.platform.target)
-        run: |
-          pip install patchelf
       - name: Build wheel
         env:
           # Make psm compile, see https://github.com/rust-lang/stacker/issues/79

@@ -321,7 +321,8 @@ fn test_merge_metadata_from_pyproject_toml() {
                 .unwrap(),
         ]
     );
-    assert_eq!(metadata.license.as_ref().unwrap(), "MIT");
+    assert_eq!(metadata.license_expression.as_deref(), Some("MIT"));
+    assert!(metadata.license.is_none());
 
     let license_file = &metadata.license_files[0];
     assert_eq!(license_file.file_name().unwrap(), "LICENSE");
@@ -385,6 +386,77 @@ fn test_pep639() {
 }
 
 #[test]
+fn test_cargo_license_metadata() {
+    let manifest_dir = test_crate_path("license-test");
+    let mut cargo_metadata = MetadataCommand::new()
+        .manifest_path(manifest_dir.join("Cargo.toml"))
+        .no_deps()
+        .exec()
+        .unwrap();
+
+    for (cargo_license, project_license, expected) in [
+        (
+            "MIT OR Apache-2.0",
+            "dynamic = ['license']",
+            Some(("License-Expression", "MIT OR Apache-2.0")),
+        ),
+        (
+            "MIT/Apache-2.0",
+            "dynamic = ['license']",
+            Some(("License", "MIT/Apache-2.0")),
+        ),
+        (
+            "DocumentRef-External:LicenseRef-Custom",
+            "dynamic = ['license']",
+            Some(("License", "DocumentRef-External:LicenseRef-Custom")),
+        ),
+        (
+            "MIT",
+            "license = 'Apache-2.0'",
+            Some(("License-Expression", "Apache-2.0")),
+        ),
+        (
+            "MIT/Apache-2.0",
+            "dynamic = ['license']\nlicense = 'BSD-3-Clause'",
+            Some(("License-Expression", "BSD-3-Clause")),
+        ),
+        (
+            "MIT",
+            "license = { text = 'Custom terms' }",
+            Some(("License", "Custom terms")),
+        ),
+        (
+            "MIT",
+            "dynamic = ['license']\nlicense = { text = 'Custom terms' }",
+            Some(("License", "Custom terms")),
+        ),
+        ("MIT", "", None),
+    ] {
+        cargo_metadata.packages[0].license = Some(cargo_license.to_string());
+        let pyproject: PyProjectToml = toml::from_str(&format!(
+            "[build-system]\nrequires = ['maturin']\n[project]\nname = 'license-test'\nversion = '0.1.0'\n{project_license}"
+        ))
+        .unwrap();
+        let mut metadata = Metadata24::from_cargo_toml(&manifest_dir, &cargo_metadata).unwrap();
+        metadata
+            .merge_pyproject_toml(&manifest_dir, &pyproject)
+            .unwrap();
+
+        let fields = metadata.to_vec();
+        let license_fields: Vec<_> = fields
+            .iter()
+            .filter(|(name, _)| matches!(name.as_str(), "License" | "License-Expression"))
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        assert_eq!(
+            license_fields,
+            expected.as_slice(),
+            "Cargo license {cargo_license:?} with project setting {project_license:?}"
+        );
+    }
+}
+
+#[test]
 fn test_merge_metadata_from_pyproject_dynamic_license_test() {
     let manifest_dir = test_crate_path("license-test");
     let cargo_metadata = MetadataCommand::new()
@@ -398,7 +470,8 @@ fn test_merge_metadata_from_pyproject_dynamic_license_test() {
         .unwrap();
 
     // verify Cargo.toml value came through
-    assert_eq!(metadata.license.as_ref().unwrap(), "MIT");
+    assert_eq!(metadata.license_expression.as_deref(), Some("MIT"));
+    assert!(metadata.license.is_none());
 
     // verify we have the total number of expected licenses
     assert_eq!(4, metadata.license_files.len());

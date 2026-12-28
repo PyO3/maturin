@@ -73,14 +73,6 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: sudo apt-get install -y musl-tools
 
-      # Install gnu-tar because BSD tar is buggy
-      # https://github.com/actions/cache/issues/403
-      - name: Install GNU tar (macOS)
-        if: matrix.os == 'macos-latest'
-        run: |
-          brew install gnu-tar
-          echo "/usr/local/opt/gnu-tar/libexec/gnubin" >> $GITHUB_PATH
-
       - name: Build wheel (linux x86_64)
         if: matrix.target == 'x86_64-unknown-linux-musl'
         run: |

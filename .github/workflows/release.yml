@@ -1,9 +1,12 @@
 name: Release
 
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish a release from main
+        type: boolean
+        default: false
   pull_request:
     paths:
       # Dry run the release pipeline when changing the version of maturin or of its dependencies
@@ -15,9 +18,39 @@ on:
 permissions:
   contents: read
 
+concurrency: release-${{ inputs.publish && 'publish' || github.run_id }}
+
 jobs:
+  prepare:
+    name: Determine release version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+      - name: Read version from Cargo.toml
+        id: version
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "maturin").version')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Check release branch and tag
+        if: inputs.publish
+        env:
+          TAG: v${{ steps.version.outputs.version }}
+        run: |
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "::error::Only publish releases from main"
+            exit 1
+          fi
+          existing=$(git ls-remote --tags origin "refs/tags/$TAG")
+          if [[ -n "$existing" ]]; then
+            echo "::error::Tag $TAG already exists"
+            exit 1
+          fi
+
   sdist:
     name: Build sdist
+    needs: prepare
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
@@ -36,6 +69,7 @@ jobs:
 
   build:
     name: Build ${{ matrix.target }}
+    needs: prepare
     strategy:
       fail-fast: false
       matrix:
@@ -79,7 +113,7 @@ jobs:
         if: matrix.os == 'macos-latest'
         run: |
           brew install gnu-tar
-          echo "/usr/local/opt/gnu-tar/libexec/gnubin" >> $GITHUB_PATH
+          echo "/usr/local/opt/gnu-tar/libexec/gnubin" >> "$GITHUB_PATH"
 
       - name: Build wheel (linux x86_64)
         if: matrix.target == 'x86_64-unknown-linux-musl'
@@ -152,6 +186,7 @@ jobs:
 
   build-musl:
     name: Build ${{ matrix.platform.target }}
+    needs: prepare
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -243,8 +278,8 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: PyPI
-      url: ${{ steps.set_url.outputs.env_url }}
-    needs: [sdist, build, build-musl]
+      url: https://pypi.org/project/maturin/${{ needs.prepare.outputs.version }}
+    needs: [prepare, sdist, build, build-musl]
     steps:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
@@ -253,22 +288,27 @@ jobs:
       - uses: astral-sh/setup-uv@eac588ad8def6316056a12d4907a9d4d84ff7a3b # v7
       - name: Generate PyPI publish attestations
         uses: astral-sh/attest-action@f589a42a7efb6fe400b4f400de60b4bc90390027 # v0.0.6
-        if: ${{ startsWith(github.ref, 'refs/tags/') }}
+        if: inputs.publish
         with:
           paths: |
             ./*.tar.gz
             ./*.whl
       - name: Publish (dry run)
-        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        if: ${{ !inputs.publish }}
         run: uv publish --dry-run '*'
       - name: Publish
-        if: startsWith(github.ref, 'refs/tags/')
+        if: inputs.publish
         run: uv publish '*'
-      - name: Set environment url
-        id: set_url
-        run: |
-          VERSION=$(echo $GITHUB_REF | sed -e "s#refs/tags/v##g")
-          echo "env_url=https://pypi.org/project/maturin/$VERSION" >> $GITHUB_OUTPUT
+
+  release-docker:
+    if: inputs.publish
+    needs: [prepare, sdist, build, build-musl]
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/docker.yml
+    with:
+      tag: v${{ needs.prepare.outputs.version }}
 
   release-github:
     permissions:
@@ -280,56 +320,48 @@ jobs:
       attestations: write
     name: Publish to GitHub releases
     runs-on: ubuntu-latest
-    needs: [build, build-musl]
+    if: inputs.publish
+    needs: [prepare, release-pypi, release-crates-io, release-docker]
     steps:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           pattern: binaries-*
+          path: binaries
           merge-multiple: true
       - name: Generate artifact attestation
         uses: actions/attest@59d89421af93a897026c735860bf21b6eb4f7b26 # v4
-        if: ${{ startsWith(github.ref, 'refs/tags/') }}
         with:
-          subject-path: |
-            ./*.tar.gz
-            ./*.zip
-            ./*.deb
-      - name: Release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@a06a81a03ee405af7f2048a818ed3f03bbf83c7b # v2
-        with:
-          files: |
-            *.tar.gz
-            *.zip
-            *.deb
-          prerelease: ${{ contains(github.ref, 'alpha') || contains(github.ref, 'beta') }}
-          generate_release_notes: true
+          subject-path: binaries/*
+      - name: Create the release and tag the commit we built
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ needs.prepare.outputs.version }}
+          PRERELEASE: ${{ contains(needs.prepare.outputs.version, '-') }}
+        run: |
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --generate-notes --prerelease="$PRERELEASE" binaries/*
 
   release-crates-io:
     name: Release crates.io
     runs-on: ubuntu-latest
-    needs: [build, build-musl]
+    needs: [prepare, sdist, build, build-musl]
     permissions:
+      contents: read
       id-token: write
     environment:
       name: crates.io
-      url: ${{ steps.set_url.outputs.env_url }}
+      url: https://crates.io/crates/maturin/${{ needs.prepare.outputs.version }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
       - name: cargo publish (dry run)
-        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        if: ${{ !inputs.publish }}
         run: cargo publish --dry-run
       - name: Authenticate with crates.io
-        if: startsWith(github.ref, 'refs/tags/')
+        if: inputs.publish
         uses: rust-lang/crates-io-auth-action@b7e9a28eded4986ec6b1fa40eeee8f8f165559ec # v1.0.3
         id: auth
       - name: cargo publish
-        if: startsWith(github.ref, 'refs/tags/')
+        if: inputs.publish
         run: cargo publish
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-      - name: Set environment url
-        id: set_url
-        run: |
-          VERSION=$(echo $GITHUB_REF | sed -e "s#refs/tags/v##g")
-          echo "env_url=https://crates.io/crates/maturin/$VERSION" >> $GITHUB_OUTPUT

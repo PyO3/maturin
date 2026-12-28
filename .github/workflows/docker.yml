@@ -4,7 +4,22 @@ on:
   push:
     branches:
       - main
-    tags: ["v*"]
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - src/**
+      - Dockerfile
+      - .github/workflows/docker.yml
+      - .dockerignore
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: write
 
 jobs:
   publish-docker:
@@ -26,40 +41,26 @@ jobs:
     steps:
       - name: Get image name from repository
         id: image
-        run: python -c 'print("image=ghcr.io/${{ github.repository }}".lower())' >> $GITHUB_OUTPUT
+        run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
-      - uses: dorny/paths-filter@de90cc6fb38fc0963ad72b210f1f284cd68cea36 # v3
-        id: changes
-        with:
-          filters: |
-            changed:
-              - 'Cargo.toml'
-              - 'Cargo.lock'
-              - 'src/**'
-              - 'Dockerfile'
-              - '.github/workflows/docker.yml'
-              - '.dockerignore'
       - name: Setup QEMU
-        if: ${{ steps.changes.outputs.changed == 'true' || startsWith(github.ref, 'refs/tags/') }}
         uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-        if: ${{ steps.changes.outputs.changed == 'true' || startsWith(github.ref, 'refs/tags/') }}
       - uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
-        if: ${{ steps.changes.outputs.changed == 'true' || startsWith(github.ref, 'refs/tags/') }}
         id: meta
         with:
           images: ${{ steps.image.outputs.image }}
+          tags: type=raw,value=${{ inputs.tag || github.ref_name }}
           flavor: |
+            latest=${{ inputs.tag != '' }}
             suffix=${{ matrix.compatibility.tag-suffix }},onlatest=true
       - name: Login to GitHub Container Registry
-        if: ${{ steps.changes.outputs.changed == 'true' || startsWith(github.ref, 'refs/tags/') }}
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build and push
-        if: ${{ steps.changes.outputs.changed == 'true' || startsWith(github.ref, 'refs/tags/') }}
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .

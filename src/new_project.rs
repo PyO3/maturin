@@ -141,6 +141,7 @@ impl ProjectGenerator<'_> {
             crate_name => self.crate_name.as_str(),
             bindings => self.bindings.as_str(),
             mixed_non_src => matches!(self.layout, ProjectLayout::Mixed { src: false }),
+            rust_prefix => if matches!(self.layout, ProjectLayout::Mixed { src: true }) { "rust/" } else { "" },
             version_major => version_major,
             version_minor => version_minor
         ))?;

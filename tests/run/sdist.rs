@@ -526,6 +526,117 @@ fn sdist_workspace_member_readme_in_parent() {
     ))
 }
 
+/// A pure-Rust workspace member whose `pyproject.toml`, readme and type stub
+/// sit beside its `Cargo.toml`, and which depends on a root crate with its own
+/// `README.md`. Once `pyproject.toml` is moved to the sdist root, the readme
+/// must still name the member's file rather than the root crate's, and the
+/// stub must be where a build from the sdist looks for it.
+#[test]
+fn sdist_workspace_member_readme_and_stub_beside_pyproject() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let workspace_dir = temp_dir.path();
+    fs_err::write(
+        workspace_dir.join("Cargo.toml"),
+        indoc!(
+            r#"
+            [package]
+            name = "root-crate"
+            version = "0.1.0"
+            edition = "2021"
+
+            [workspace]
+            resolver = "2"
+            members = ["py"]
+            "#
+        ),
+    )
+    .unwrap();
+    fs_err::create_dir_all(workspace_dir.join("src")).unwrap();
+    fs_err::write(workspace_dir.join("src/lib.rs"), "").unwrap();
+    fs_err::write(workspace_dir.join("README.md"), "# root-crate\n").unwrap();
+
+    let project_dir = workspace_dir.join("py");
+    fs_err::create_dir_all(project_dir.join("src")).unwrap();
+    fs_err::write(
+        project_dir.join("Cargo.toml"),
+        indoc!(
+            r#"
+            [package]
+            name = "py"
+            version = "0.1.0"
+            edition = "2021"
+
+            [lib]
+            name = "python_pkg"
+            crate-type = ["cdylib"]
+
+            [dependencies]
+            pyo3 = { version = "0.29.0" }
+            root-crate = { path = ".." }
+            "#
+        ),
+    )
+    .unwrap();
+    fs_err::write(project_dir.join("src/lib.rs"), "").unwrap();
+    fs_err::write(project_dir.join("README.md"), "# python-pkg\n").unwrap();
+    fs_err::write(project_dir.join("python_pkg.pyi"), "").unwrap();
+    fs_err::write(
+        project_dir.join("pyproject.toml"),
+        indoc!(
+            r#"
+            [project]
+            name = "python-pkg"
+            version = "0.1.0"
+            readme = "README.md"
+
+            [build-system]
+            requires = ["maturin>=1.0,<2.0"]
+            build-backend = "maturin"
+            "#
+        ),
+    )
+    .unwrap();
+
+    handle_result(other::test_source_distribution(
+        &project_dir,
+        SdistGenerator::Cargo,
+        expect![[r#"
+            {
+                "python_pkg-0.1.0/Cargo.lock",
+                "python_pkg-0.1.0/Cargo.toml",
+                "python_pkg-0.1.0/PKG-INFO",
+                "python_pkg-0.1.0/README.md",
+                "python_pkg-0.1.0/py/Cargo.toml",
+                "python_pkg-0.1.0/py/README.md",
+                "python_pkg-0.1.0/py/python_pkg.pyi",
+                "python_pkg-0.1.0/py/src/lib.rs",
+                "python_pkg-0.1.0/pyproject.toml",
+                "python_pkg-0.1.0/python_pkg.pyi",
+                "python_pkg-0.1.0/src/lib.rs",
+            }
+        "#]],
+        Some((
+            Path::new("python_pkg-0.1.0/pyproject.toml"),
+            expect![[r#"
+            [project]
+            name = "python-pkg"
+            version = "0.1.0"
+            readme = "py/README.md"
+
+            [build-system]
+            requires = ["maturin>=1.0,<2.0"]
+            build-backend = "maturin"
+
+            [tool]
+
+            [tool.maturin]
+            manifest-path = "py/Cargo.toml"
+        "#]],
+        )),
+        "sdist-workspace-member-readme-and-stub-beside-pyproject",
+    ))
+}
+
 /// Build an sdist and check that every `License-File` in `PKG-INFO` exists at
 /// that path relative to the sdist root, as PyPI requires.
 fn assert_sdist_license_files(project_dir: &Path, unique_name: &str, expected_files: Expect) {

@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.17.3
+
+* Fix cross builds with `PYO3_CROSS_LIB_DIR` ([#3451](https://github.com/pyo3/maturin/pull/3451))
+
 ## 1.17.2
 
 * Stop recommending orjson ([#3449](https://github.com/pyo3/maturin/pull/3449))

@@ -879,7 +879,10 @@ impl<'a> InterpreterResolver<'a> {
 
     /// Find a host Python interpreter for cross-compilation.
     fn find_host_python(&self) -> Result<PythonInterpreter> {
-        let host_target = Target::from_target_triple(None)?;
+        let mut host_target = Target::from_target_triple(None)?;
+        // The host Python only needs to run on the host, but it may report the platform of the
+        // cross target, e.g. in the Android and iOS environments of cibuildwheel.
+        host_target.set_cross_compiling(true);
         let interpreters = if !self.user_interpreters.is_empty() {
             super::discovery::check_executables(self.user_interpreters, &host_target, self.bridge)?
         } else {

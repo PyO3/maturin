@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use crate::pyproject_toml::ConfigError;
 use fs_err as fs;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -30,24 +30,28 @@ pub struct CargoToml {
 
 impl CargoToml {
     /// Reads and parses the Cargo.toml at the given location
-    pub fn from_path(manifest_file: impl AsRef<Path>) -> Result<Self> {
-        let contents = fs::read_to_string(&manifest_file).with_context(|| {
-            format!(
-                "Can't read Cargo.toml at {}",
-                manifest_file.as_ref().display(),
-            )
-        })?;
-        let cargo_toml = toml::from_str(&contents).with_context(|| {
-            format!(
-                "Failed to parse Cargo.toml at {}",
-                manifest_file.as_ref().display()
-            )
+    pub fn from_path(manifest_file: impl AsRef<Path>) -> Result<Self, crate::Error> {
+        Ok(Self::load(manifest_file.as_ref())?)
+    }
+
+    pub(crate) fn load(manifest_file: &Path) -> Result<Self, ConfigError> {
+        let contents =
+            fs::read_to_string(manifest_file).map_err(|source| ConfigError::ReadCargoToml {
+                path: manifest_file.to_path_buf(),
+                source,
+            })?;
+        let cargo_toml = toml::from_str(&contents).map_err(|source| {
+            ConfigError::ParseToml("Cargo.toml", manifest_file.to_path_buf(), Box::new(source))
         })?;
         Ok(cargo_toml)
     }
 
     /// Check removed python metadata support in `Cargo.toml`
-    pub fn check_removed_python_metadata(&self) -> Result<()> {
+    pub fn check_removed_python_metadata(&self) -> Result<(), crate::Error> {
+        Ok(self.validate_metadata()?)
+    }
+
+    pub(crate) fn validate_metadata(&self) -> Result<(), ConfigError> {
         let mut removed = Vec::new();
         if let Some(CargoTomlMetadata {
             maturin: Some(extra_metadata),
@@ -74,12 +78,9 @@ impl CargoToml {
             }
         }
         if !removed.is_empty() {
-            bail!(
-                "The following metadata fields in `package.metadata.maturin` section \
-                of Cargo.toml are removed since maturin 0.14.0: {}, \
-                please set them in pyproject.toml as PEP 621 specifies.",
-                removed.join(", ")
-            );
+            return Err(ConfigError::RemovedMetadata {
+                keys: removed.join(", "),
+            });
         }
         Ok(())
     }

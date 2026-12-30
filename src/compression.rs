@@ -1,4 +1,4 @@
-use anyhow::{Result, bail};
+use crate::pyproject_toml::ConfigError;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
@@ -69,16 +69,16 @@ pub struct CompressionOptions {
 }
 impl CompressionOptions {
     /// Validate compression options.
-    pub fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<(), crate::Error> {
         if let Some(level) = self.compression_level {
             let range = self.compression_method.level_range();
             if !range.contains(&level) {
-                bail!(
-                    "Invalid level {} for compression method {:?}. Use a level in range {:?}",
+                return Err(ConfigError::InvalidCompression {
                     level,
-                    self.compression_method,
-                    range
-                );
+                    method: self.compression_method,
+                    range,
+                }
+                .into());
             }
         }
         Ok(())

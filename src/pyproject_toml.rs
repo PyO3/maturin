@@ -4,7 +4,6 @@ pub use crate::ci_config::{
     CIConfigOverrides, GenerateCIConfig, GitHubCIConfig, PlatformCIConfig, TargetCIConfig,
 };
 use crate::target::{AuditWheelMode, CompatibilityTag};
-use anyhow::{Context, Result};
 use fs_err as fs;
 use pep440_rs::{Version, VersionSpecifiers};
 use pep508_rs::VersionOrUrl;
@@ -12,8 +11,39 @@ use pyproject_toml::{BuildSystem, Project};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ConfigError {
+    #[error("Can't read Cargo.toml at {path}")]
+    ReadCargoToml { path: PathBuf, source: io::Error },
+    #[error(
+        "The following metadata fields in `package.metadata.maturin` section \
+        of Cargo.toml are removed since maturin 0.14.0: {keys}, \
+        please set them in pyproject.toml as PEP 621 specifies."
+    )]
+    RemovedMetadata { keys: String },
+    #[error(
+        "Invalid level {level} for compression method {method:?}. Use a level in range {range:?}"
+    )]
+    InvalidCompression {
+        level: i64,
+        method: crate::CompressionMethod,
+        range: std::ops::RangeInclusive<i64>,
+    },
+    #[cfg(feature = "schemars")]
+    #[error(
+        "{filename} changed, please run `cargo run --features schemars -- generate-json-schema`:\n{comparison}"
+    )]
+    StaleSchema {
+        filename: String,
+        comparison: String,
+    },
+    #[error("{0} at {1} is invalid")]
+    ParseToml(&'static str, PathBuf, #[source] Box<toml::de::Error>),
+}
 
 /// The `[tool]` section of a pyproject.toml
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -542,19 +572,19 @@ impl fmt::Display for Bindings {
     }
 }
 
+/// An unrecognized binding type.
+#[derive(Debug, thiserror::Error)]
+#[error("unknown bindings type `{0}`, expected one of {choices}", choices = Bindings::VARIANTS.join(", "))]
+pub struct UnknownBindings(String);
+
 impl std::str::FromStr for Bindings {
-    type Err = anyhow::Error;
+    type Err = UnknownBindings;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Bindings::ALL
             .into_iter()
             .find(|binding| binding.as_str() == s)
-            .with_context(|| {
-                format!(
-                    "unknown bindings type `{s}`, expected one of {}",
-                    Bindings::VARIANTS.join(", ")
-                )
-            })
+            .ok_or_else(|| UnknownBindings(s.to_owned()))
     }
 }
 
@@ -661,14 +691,14 @@ impl PyProjectToml {
     ///
     /// Does no specific error handling because it's only used to check whether or not to build
     /// source distributions
-    pub fn new(pyproject_file: impl AsRef<Path>) -> Result<PyProjectToml> {
+    pub fn new(pyproject_file: impl AsRef<Path>) -> Result<PyProjectToml, crate::Error> {
         let path = pyproject_file.as_ref();
-        let contents = fs::read_to_string(path)?;
-        let pyproject = toml::from_str(&contents).with_context(|| {
-            format!(
-                "pyproject.toml at {} is invalid",
-                pyproject_file.as_ref().display()
-            )
+        Ok(Self::parse(path, &fs::read_to_string(path)?)?)
+    }
+
+    pub(crate) fn parse(path: &Path, contents: &str) -> Result<Self, ConfigError> {
+        let pyproject = toml::from_str(contents).map_err(|source| {
+            ConfigError::ParseToml("pyproject.toml", path.to_path_buf(), Box::new(source))
         })?;
         Ok(pyproject)
     }

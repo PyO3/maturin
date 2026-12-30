@@ -40,8 +40,15 @@ RUN --mount=type=cache,target=/root/.cargo/git \
 FROM base-$TARGETARCH
 
 ENV PATH=/root/.cargo/bin:$PATH
-# Add all supported python versions
-ENV PATH=/opt/python/cp39-cp39/bin:/opt/python/cp310-cp310/bin:/opt/python/cp311-cp311/bin:/opt/python/cp312-cp312/bin:/opt/python/cp313-cp313/bin/:/opt/python/cp313-cp313t/bin/:$PATH
+# Add all supported CPython versions
+ENV PATH=/opt/python/cp311-cp311/bin:\
+/opt/python/cp312-cp312/bin:\
+/opt/python/cp313-cp313/bin:\
+/opt/python/cp314-cp314/bin:\
+/opt/python/cp314-cp314t/bin:\
+/opt/python/cp315-cp315/bin:\
+/opt/python/cp315-cp315t/bin:\
+$PATH
 # Otherwise `cargo new` errors
 ENV USER=root
 
@@ -55,10 +62,10 @@ RUN <<EOL
     else
         apk add --no-cache libffi-dev
     fi
-    python3.9 -m pip install --no-cache-dir cffi
-    python3.10 -m pip install --no-cache-dir cffi
-    python3.11 -m pip install --no-cache-dir cffi
-    python3.12 -m pip install --no-cache-dir cffi
+    for python in python3.11 python3.12 python3.13 python3.14 python3.14t python3.15 python3.15t
+    do
+        "$python" -m pip install --no-cache-dir cffi
+    done
     mkdir /io
 EOL
 

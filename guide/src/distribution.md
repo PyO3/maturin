@@ -209,6 +209,16 @@ build-backend = "maturin"
 If a `pyproject.toml` with a `[build-system]` entry is present, maturin can build a source distribution of your package when `--sdist` is specified.
 The source distribution will contain the same files as `cargo package`. To only build a source distribution, use the `maturin sdist` command.
 
+To bundle Rust dependencies, run `maturin sdist --vendor`. This runs `cargo vendor --locked`
+on the packaged workspace and may download crates during packaging. It adds `vendor/` and
+`.cargo/config.toml` at the archive root. After unpacking, run `maturin build --offline --locked`
+from that root. You still need the Rust toolchain, maturin, and any Python or system build dependencies.
+
+This option requires the Cargo sdist generator and a packaged `Cargo.lock`. It supports crates.io
+and local path dependencies. It rejects existing project Cargo configs, `tool.maturin.config`,
+and an existing `vendor/` path in the archive. Exclusion patterns do not apply to generated
+vendor files because Cargo verifies their checksums.
+
 You can then e.g. install your package with `pip install .`. With `pip install . -v` you can see the output of cargo and maturin.
 
 You can use the options `compatibility`, `skip-auditwheel`, `bindings`, `strip` and common Cargo build options such as `features` under `[tool.maturin]` the same way you would when running maturin directly.

@@ -215,6 +215,14 @@ impl<'a> BuildOrchestrator<'a> {
     /// Builds a source distribution and returns the same metadata as [BuildOrchestrator::build_wheels]
     #[instrument(skip_all)]
     pub fn build_source_distribution(&self) -> Result<Option<BuiltWheel>> {
+        self.build_source_distribution_with_vendor(false)
+    }
+
+    /// Build an sdist, optionally including Cargo's vendored dependencies.
+    pub fn build_source_distribution_with_vendor(
+        &self,
+        vendor: bool,
+    ) -> Result<Option<BuiltWheel>> {
         fs::create_dir_all(&self.context.artifact.out)
             .context("Failed to create the target directory for the source distribution")?;
 
@@ -225,6 +233,7 @@ impl<'a> BuildOrchestrator<'a> {
                     &self.context.artifact,
                     pyproject,
                     self.excludes(Format::Sdist)?,
+                    vendor,
                 )
                 .context("Failed to build source distribution")?;
                 Ok(Some(BuiltWheel {

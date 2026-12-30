@@ -214,6 +214,7 @@ pub fn pep517(subcommand: Pep517Command) -> Result<()> {
                 Some(sdist_directory),
                 // Always package optional path dependencies (see `build_sdist_from_manifest`).
                 true,
+                false,
             )?;
             let filename = sdist_path
                 .file_name()

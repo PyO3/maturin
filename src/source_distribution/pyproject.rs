@@ -51,9 +51,12 @@ fn project_metadata_paths(
 
 /// Add readme/license files referenced from `[project]` metadata.
 ///
-/// Because the generated `pyproject.toml` always lives at the sdist root, any
-/// parent-relative metadata path must be rewritten to the referenced file's
-/// archive path. The source is still constrained by `allowed_metadata_root`.
+/// Because the generated `pyproject.toml` always lives at the sdist root, a
+/// metadata path must be rewritten to the referenced file's archive path when
+/// it is parent-relative or `pyproject.toml` was moved up from a workspace
+/// member. Otherwise a `README.md` beside the member's `pyproject.toml` would
+/// resolve to the workspace root's file. The source is still constrained by
+/// `allowed_metadata_root`.
 pub(super) fn add_pyproject_metadata_files(
     writer: &mut VirtualWriter<SDistWriter>,
     pyproject: &PyProjectToml,
@@ -76,11 +79,18 @@ pub(super) fn add_pyproject_metadata_files(
             ctx.project_root.display()
         )
     })?;
+    let pyproject_dir = dunce::canonicalize(&ctx.pyproject_dir).with_context(|| {
+        format!(
+            "Failed to resolve pyproject.toml directory `{}`",
+            ctx.pyproject_dir.display()
+        )
+    })?;
+    let pyproject_moved = pyproject_dir != project_root;
 
     for (field, field_name, path) in project_metadata_paths(project) {
         let mut source = ctx.pyproject_dir.join(path);
         let mut target_relative = path.to_path_buf();
-        if parent_relative_metadata_path(field_name, path)? {
+        if parent_relative_metadata_path(field_name, path)? || pyproject_moved {
             if ctx.pyproject_dir == ctx.sdist_root {
                 bail!(
                     "`{field_name}` path `{}` must not contain `..` when pyproject.toml is already at the sdist root",
@@ -357,6 +367,18 @@ pub(super) fn add_python_sources_from_layout(
             if !source.is_dir() {
                 writer.add_file(root_dir.join(relative), &source, false)?;
             }
+        }
+    }
+
+    // A pure-Rust project's type stub is looked up beside `pyproject.toml`,
+    // which is at the sdist root even when it was moved up from a workspace
+    // member.
+    if project_layout.placement.is_wrapped() {
+        let stub_name = format!("{}.pyi", project_layout.extension_name);
+        let source = project_layout.project_root.join(&stub_name);
+        let target = root_dir.join(&stub_name);
+        if source.is_file() && !writer.contains_target(&target) {
+            writer.add_file(target, &source, false)?;
         }
     }
     Ok(())

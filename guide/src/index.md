@@ -16,7 +16,7 @@ Development of maturin is made possible by the following sponsors:
     </a>
   </div>
   <div>
-    <a rel="sponsored" target="_blank" href="http://bytewax.io">
+    <a rel="sponsored" target="_blank" href="https://github.com/bytewax">
       <img src="./assets/sponsors/bytewax.png" alt="Bytewax" width="80" height="80" />
       <span>Bytewax</span>
     </a>

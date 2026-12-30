@@ -34,4 +34,14 @@ exclude = [
     "**/*.pyc",
     "**/*.pyo"
 ]
-{% endif -%}
+{% endif %}
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "{{ rust_prefix }}Cargo.toml" },
+    { file = "{{ rust_prefix }}Cargo.lock" },
+    { file = "{{ rust_prefix }}build.rs" },
+    { file = "{{ rust_prefix }}src/**/*.rs" },
+    { env = "MATURIN_PEP517_ARGS" },
+    { env = "RUSTFLAGS" }
+]

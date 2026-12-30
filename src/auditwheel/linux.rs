@@ -481,8 +481,6 @@ pub struct ElfRepairer {
     pub platform_tag: Option<PlatformTag>,
     /// The build target (architecture + OS).
     pub target: Target,
-    /// Path to the project's Cargo.toml (used to extract RUSTFLAGS library paths).
-    pub manifest_path: PathBuf,
     /// Whether the artifact is allowed to link libpython (bin bindings only).
     pub allow_linking_libpython: bool,
 }
@@ -490,9 +488,7 @@ pub struct ElfRepairer {
 impl WheelRepairer for ElfRepairer {
     fn audit(&self, artifact: &BuildArtifact, mut ld_paths: Vec<PathBuf>) -> Result<AuditResult> {
         // Extend caller-provided paths with RUSTFLAGS library search paths
-        if let Some(rustflags_paths) =
-            extract_rustflags_library_paths(&self.manifest_path, &self.target)
-        {
+        if let Some(rustflags_paths) = extract_rustflags_library_paths(&self.target) {
             ld_paths.extend(rustflags_paths);
         }
         let (policy, external_libs) = get_policy_and_libs(
@@ -895,9 +891,16 @@ fn check_external_libs_policy(
 }
 
 /// Extract library search paths from RUSTFLAGS configuration.
-fn extract_rustflags_library_paths(manifest_path: &Path, target: &Target) -> Option<Vec<PathBuf>> {
-    let manifest_dir = manifest_path.parent()?;
-    let config = cargo_config2::Config::load_with_cwd(manifest_dir).ok()?;
+fn extract_rustflags_library_paths(target: &Target) -> Option<Vec<PathBuf>> {
+    // Load Cargo config from cwd to match Cargo's actual config resolution.
+    let config = cargo_config2::Config::load().ok()?;
+    extract_rustflags_library_paths_from_config(&config, target)
+}
+
+fn extract_rustflags_library_paths_from_config(
+    config: &cargo_config2::Config,
+    target: &Target,
+) -> Option<Vec<PathBuf>> {
     let rustflags = config.rustflags(target.target_triple()).ok()??;
 
     // Encode the rustflags for parsing with the rustflags crate
@@ -956,27 +959,29 @@ rustflags = ["-L", "dependency=/usr/local/lib", "-L", "/some/other/path", "-C", 
         )
         .unwrap();
 
-        // Test the function
+        // Test with an empty env and no global CARGO_HOME so host RUSTFLAGS /
+        // `~/.cargo/config.toml` cannot interfere.
         let target = Target::from_target_triple(None).unwrap();
-        let paths = super::extract_rustflags_library_paths(&manifest_path, &target);
+        let config = cargo_config2::Config::load_with_options(
+            temp_dir.path(),
+            cargo_config2::ResolveOptions::default()
+                .env(std::iter::empty::<(String, String)>())
+                .cargo_home(None),
+        )
+        .unwrap();
+        let paths = super::extract_rustflags_library_paths_from_config(&config, &target).unwrap();
 
-        if let Some(paths) = paths {
-            assert_eq!(paths.len(), 2);
-            assert!(
-                paths
-                    .iter()
-                    .any(|p| p.to_string_lossy() == "/usr/local/lib")
-            );
-            assert!(
-                paths
-                    .iter()
-                    .any(|p| p.to_string_lossy() == "/some/other/path")
-            );
-        } else {
-            // It's possible that rustflags parsing fails in some environments,
-            // so we just verify the function doesn't panic
-            println!("No rustflags library paths found, which is acceptable");
-        }
+        assert_eq!(paths.len(), 2);
+        assert!(
+            paths
+                .iter()
+                .any(|p| p.to_string_lossy() == "/usr/local/lib")
+        );
+        assert!(
+            paths
+                .iter()
+                .any(|p| p.to_string_lossy() == "/some/other/path")
+        );
     }
 
     #[test]
@@ -998,7 +1003,14 @@ edition = "2021"
         .unwrap();
 
         let target = Target::from_target_triple(None).unwrap();
-        let paths = super::extract_rustflags_library_paths(&manifest_path, &target);
+        let config = cargo_config2::Config::load_with_options(
+            temp_dir.path(),
+            cargo_config2::ResolveOptions::default()
+                .env(std::iter::empty::<(String, String)>())
+                .cargo_home(None),
+        )
+        .unwrap();
+        let paths = super::extract_rustflags_library_paths_from_config(&config, &target);
 
         // Should return None when there's no cargo config with rustflags
         assert!(paths.is_none());
@@ -1685,7 +1697,6 @@ edition = "2021"
         let repairer = super::ElfRepairer {
             platform_tag: None,
             target,
-            manifest_path: temp_dir.path().join("Cargo.toml"),
             allow_linking_libpython: false,
         };
         let repair_batch = [make_artifact(true, false), make_artifact(false, true)];

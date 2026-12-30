@@ -15,7 +15,6 @@ use platform_info::*;
 use regex::Regex;
 use std::collections::BTreeSet;
 use std::env;
-use std::path::Path;
 
 /// Optional macOS deployment target overrides from `[tool.maturin.target.<triple>]`.
 #[derive(Debug, Default, Clone, Copy)]
@@ -36,7 +35,6 @@ pub fn get_platform_tag(
     platform_tags: &[PlatformTag],
     universal2: bool,
     macos_deployment_targets: MacosDeploymentTargets<'_>,
-    manifest_path: &Path,
     is_bin: bool,
 ) -> Result<BTreeSet<String>> {
     get_platform_tag_with_env(
@@ -44,7 +42,6 @@ pub fn get_platform_tag(
         platform_tags,
         universal2,
         macos_deployment_targets,
-        manifest_path,
         is_bin,
         |key| env::var(key).ok(),
     )
@@ -55,7 +52,6 @@ fn get_platform_tag_with_env(
     platform_tags: &[PlatformTag],
     universal2: bool,
     macos_deployment_targets: MacosDeploymentTargets<'_>,
-    manifest_path: &Path,
     is_bin: bool,
     env_var: impl Fn(&str) -> Option<String>,
 ) -> Result<BTreeSet<String>> {
@@ -82,8 +78,7 @@ fn get_platform_tag_with_env(
                 "x86_64" => "x86_64",
                 _ => bail!("Unsupported Android architecture: {}", arch),
             };
-            let api_level =
-                find_android_api_level_with_env(target.target_triple(), manifest_path, &env_var)?;
+            let api_level = find_android_api_level_with_env(target.target_triple(), &env_var)?;
             format!("android_{}_{}", api_level, android_arch)
         }
         // Linux
@@ -597,7 +592,6 @@ fn clang_target_triple() -> Result<String> {
 
 fn find_android_api_level_with_env(
     target_triple: &str,
-    manifest_path: &Path,
     env_var: impl Fn(&str) -> Option<String>,
 ) -> Result<String> {
     if let Some(val) = env_var("ANDROID_API_LEVEL") {
@@ -606,9 +600,8 @@ fn find_android_api_level_with_env(
 
     let mut clues = Vec::new();
 
-    // 1. Linker from cargo-config2
-    if let Some(manifest_dir) = manifest_path.parent()
-        && let Ok(config) = cargo_config2::Config::load_with_cwd(manifest_dir)
+    // 1. Linker from cargo-config2 (resolved from cwd to match Cargo)
+    if let Ok(config) = cargo_config2::Config::load()
         && let Ok(Some(linker)) = config.linker(target_triple)
     {
         clues.push(linker.to_string_lossy().into_owned());
@@ -741,7 +734,6 @@ mod tests {
     use std::collections::BTreeSet;
     use std::env;
     use std::ffi::OsString;
-    use std::path::Path;
 
     struct EnvVarRestore {
         vars: Vec<(&'static str, Option<OsString>)>,
@@ -783,15 +775,9 @@ mod tests {
             let target = Target::from_resolved_target_triple(triple).unwrap();
 
             // `bindings = "bin"` ships a wasmtime launcher and stays host-portable.
-            let bin_tag = get_platform_tag(
-                &target,
-                &[],
-                false,
-                MacosDeploymentTargets::default(),
-                Path::new("."),
-                true,
-            )
-            .unwrap_or_else(|e| panic!("{triple}: {e}"));
+            let bin_tag =
+                get_platform_tag(&target, &[], false, MacosDeploymentTargets::default(), true)
+                    .unwrap_or_else(|e| panic!("{triple}: {e}"));
             assert_eq!(bin_tag, BTreeSet::from(["any".to_string()]), "{triple}");
 
             // PyO3/cffi/uniffi extension modules need a real WASI tag.
@@ -800,7 +786,6 @@ mod tests {
                 &[],
                 false,
                 MacosDeploymentTargets::default(),
-                Path::new("."),
                 false,
             )
             .unwrap_or_else(|e| panic!("{triple}: {e}"));
@@ -1005,7 +990,6 @@ mod tests {
             &[PlatformTag::manylinux2014()],
             false,
             MacosDeploymentTargets::default(),
-            Path::new("."),
             false,
             |_| None,
         )
@@ -1018,7 +1002,6 @@ mod tests {
             &[PlatformTag::manylinux2014()],
             false,
             MacosDeploymentTargets::default(),
-            Path::new("."),
             false,
             |_| None,
         )
@@ -1037,7 +1020,6 @@ mod tests {
             &[PlatformTag::manylinux2010()],
             false,
             MacosDeploymentTargets::default(),
-            Path::new("."),
             false,
             |_| None,
         )
@@ -1050,7 +1032,6 @@ mod tests {
             &[PlatformTag::manylinux2014()],
             false,
             MacosDeploymentTargets::default(),
-            Path::new("."),
             false,
             |_| None,
         )
@@ -1069,7 +1050,6 @@ mod tests {
             &[PlatformTag::manylinux2014()],
             false,
             MacosDeploymentTargets::default(),
-            Path::new("."),
             false,
             |_| None,
         )
@@ -1092,16 +1072,11 @@ mod tests {
 
         for triple in ["x86_64-apple-darwin", "aarch64-apple-darwin"] {
             let target = Target::from_resolved_target_triple(triple).unwrap();
-            let tags = super::get_platform_tag_with_env(
-                &target,
-                &[],
-                true,
-                deploy_targets,
-                Path::new("."),
-                false,
-                |_| None,
-            )
-            .unwrap();
+            let tags =
+                super::get_platform_tag_with_env(&target, &[], true, deploy_targets, false, |_| {
+                    None
+                })
+                .unwrap();
             assert_eq!(
                 tags,
                 BTreeSet::from([
@@ -1114,30 +1089,14 @@ mod tests {
 
         let x86 = Target::from_resolved_target_triple("x86_64-apple-darwin").unwrap();
         assert_eq!(
-            super::get_platform_tag_with_env(
-                &x86,
-                &[],
-                false,
-                deploy_targets,
-                Path::new("."),
-                false,
-                |_| None,
-            )
-            .unwrap(),
+            super::get_platform_tag_with_env(&x86, &[], false, deploy_targets, false, |_| None)
+                .unwrap(),
             BTreeSet::from(["macosx_10_15_x86_64".to_string()])
         );
         let arm = Target::from_resolved_target_triple("aarch64-apple-darwin").unwrap();
         assert_eq!(
-            super::get_platform_tag_with_env(
-                &arm,
-                &[],
-                false,
-                deploy_targets,
-                Path::new("."),
-                false,
-                |_| None,
-            )
-            .unwrap(),
+            super::get_platform_tag_with_env(&arm, &[], false, deploy_targets, false, |_| None)
+                .unwrap(),
             BTreeSet::from(["macosx_12_0_arm64".to_string()])
         );
     }
@@ -1193,7 +1152,6 @@ mod tests {
                     &[],
                     false,
                     MacosDeploymentTargets::default(),
-                    Path::new("."),
                     false,
                     env_map,
                 )
@@ -1216,7 +1174,6 @@ mod tests {
                     &[],
                     false,
                     MacosDeploymentTargets::default(),
-                    Path::new("."),
                     false,
                     env_map,
                 )
@@ -1241,7 +1198,6 @@ mod tests {
                     &[],
                     false,
                     MacosDeploymentTargets::default(),
-                    Path::new("."),
                     false,
                     env_map,
                 )

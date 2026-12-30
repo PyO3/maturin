@@ -52,7 +52,6 @@ impl BuildOrchestrator<'_> {
             Some(Box::new(ElfRepairer {
                 platform_tag: effective_tag,
                 target: project.target.clone(),
-                manifest_path: project.manifest_path.clone(),
                 allow_linking_libpython,
             }))
         } else if project.target.is_macos() {
@@ -1005,7 +1004,6 @@ mod tests {
         let elf_repairer = ElfRepairer {
             platform_tag: None,
             target: linux.clone(),
-            manifest_path: PathBuf::from("Cargo.toml"),
             allow_linking_libpython: false,
         };
 

@@ -64,6 +64,17 @@ impl ProjectContext {
         &self.bridge
     }
 
+    /// Name of the cargo lib target being compiled, if any.
+    ///
+    /// rustc names debug info files (`.pdb`, `.dwp`, `.dSYM`) after it, which can
+    /// differ from the extension module name.
+    pub(crate) fn lib_target_name(&self) -> Option<&str> {
+        self.compile_targets
+            .iter()
+            .find(|target| !target.is_bin())
+            .map(|target| target.name.as_str())
+    }
+
     /// Directory holding the compiled artifact relative to the wheel root.
     ///
     /// CFFI and UniFFI generate a wrapper package directory (`generated_package_dir`),

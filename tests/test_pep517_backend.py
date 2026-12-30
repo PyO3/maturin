@@ -125,6 +125,8 @@ class TestEnvAndArgHelpers(unittest.TestCase):
                     "b/Cargo.toml",
                     "--manifest-path=c/Cargo.toml",
                     "-md/Cargo.toml",
+                    "-m=e/Cargo.toml",
+                    "-m==f/Cargo.toml",
                     "--",
                     "-m",
                     "ignored/Cargo.toml",
@@ -138,6 +140,8 @@ class TestEnvAndArgHelpers(unittest.TestCase):
                 "--manifest-path=c/Cargo.toml",
                 "--manifest-path",
                 "d/Cargo.toml",
+                "-m=e/Cargo.toml",
+                "-m==f/Cargo.toml",
             ],
         )
         self.assertEqual(maturin._extract_manifest_path_args(["-m"]), [])

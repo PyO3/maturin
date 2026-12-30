@@ -5,7 +5,7 @@ Usage: maturin[EXE] [OPTIONS] <COMMAND>
 
 Commands:
   build           Build the crate into python packages
-  publish         Build and publish the crate as python packages to pypi
+  publish         DEPRECATED. Build and publish the crate as python packages to pypi
   list-python     Search and list the available python installations
   develop         Install the crate as module in the current virtualenv
   sdist           Build only a source distribution (sdist) without compiling

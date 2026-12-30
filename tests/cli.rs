@@ -1,7 +1,8 @@
 #[test]
 fn cli_tests() {
     let t = trycmd::TestCases::new();
-    t.default_bin_name("maturin");
+    // Under nextest, trycmd silently skips cases if it can't find the binary.
+    t.register_bin("maturin", trycmd::cargo::cargo_bin!("maturin"));
     t.case("tests/cmd/*.toml");
 
     #[cfg(not(feature = "upload"))]

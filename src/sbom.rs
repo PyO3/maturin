@@ -59,6 +59,7 @@ impl SbomData {
                 sbom.bom
                     .output_as_json(&mut buf, SpecVersion::V1_5)
                     .map_err(|e| anyhow!("Failed to serialize SBOM: {}", e))?;
+                let buf = sanitize_sbom_paths(&buf)?;
                 rust_sboms.push((sbom.package_name, buf));
             }
 
@@ -121,6 +122,56 @@ impl SbomData {
     }
 }
 
+/// Strip build-directory prefixes from `path+file://` package references.
+///
+/// cargo-cyclonedx emits Cargo package IDs such as
+/// `path+file:///tmp/repro/a#hello-sbom@0.1.0`.  The path makes the SBOM (and
+/// therefore the wheel) depend on the build directory.  Replacing it with a
+/// stable `path+file://` prefix keeps the fragment (`#name@version`) which is
+/// what makes the reference unique.
+fn sanitize_path_references(value: &str) -> String {
+    const PREFIX: &str = "path+file://";
+
+    let mut output = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(start) = rest.find(PREFIX) {
+        output.push_str(&rest[..start + PREFIX.len()]);
+        let after_prefix = &rest[start + PREFIX.len()..];
+        rest = match after_prefix.find('#') {
+            Some(fragment_start) => &after_prefix[fragment_start..],
+            None => "",
+        };
+    }
+    output.push_str(rest);
+    output
+}
+
+fn sanitize_json_paths(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(text) => {
+            *text = sanitize_path_references(text);
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                sanitize_json_paths(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for item in map.values_mut() {
+                sanitize_json_paths(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn sanitize_sbom_paths(bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut value: serde_json::Value =
+        serde_json::from_slice(bytes).context("Failed to parse generated Rust SBOM")?;
+    sanitize_json_paths(&mut value);
+    serde_json::to_vec(&value).context("Failed to serialize sanitized Rust SBOM")
+}
+
 /// Validate and resolve an SBOM include path.
 ///
 /// Absolute paths are used as-is (after canonicalization).
@@ -169,6 +220,50 @@ mod tests {
     use super::*;
     use fs_err as fs;
     use tempfile::tempdir;
+
+    #[test]
+    fn test_sanitize_path_references_removes_build_directory() {
+        assert_eq!(
+            sanitize_path_references("path+file:///tmp/repro/a#hello-sbom@0.1.0"),
+            "path+file://#hello-sbom@0.1.0"
+        );
+        assert_eq!(
+            sanitize_path_references("path+file:///tmp/repro/a#hello-sbom@0.1.0 bin-target-0"),
+            "path+file://#hello-sbom@0.1.0 bin-target-0"
+        );
+        assert_eq!(
+            sanitize_path_references("https://crates.io/crates/serde"),
+            "https://crates.io/crates/serde"
+        );
+    }
+
+    #[test]
+    fn test_sanitize_sbom_paths_keeps_references_consistent() {
+        let input = br#"{
+            "bomFormat": "CycloneDX",
+            "components": [
+                {
+                    "name": "hello-sbom",
+                    "bom-ref": "path+file:///tmp/repro/a#hello-sbom@0.1.0"
+                }
+            ],
+            "dependencies": [
+                {
+                    "ref": "path+file:///tmp/repro/a#hello-sbom@0.1.0"
+                }
+            ]
+        }"#;
+        let output = sanitize_sbom_paths(input).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(
+            value["components"][0]["bom-ref"],
+            "path+file://#hello-sbom@0.1.0"
+        );
+        assert_eq!(
+            value["dependencies"][0]["ref"],
+            "path+file://#hello-sbom@0.1.0"
+        );
+    }
 
     #[test]
     fn test_reject_path_escaping_project_root() {

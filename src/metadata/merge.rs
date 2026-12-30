@@ -357,7 +357,10 @@ impl Metadata24 {
         if let Some(license) = &project.license {
             match license {
                 // PEP 639
-                License::Spdx(license_expr) => self.license_expression = Some(license_expr.clone()),
+                License::Spdx(license_expr) => {
+                    self.license = None;
+                    self.license_expression = Some(license_expr.clone());
+                }
                 // Deprecated by PEP 639
                 License::File { file } => {
                     let source = resolve_pyproject_metadata_file(
@@ -395,7 +398,10 @@ impl Metadata24 {
                         self.license_files.push(target);
                     }
                 }
-                License::Text { text } => self.license = Some(text.clone()),
+                License::Text { text } => {
+                    self.license = Some(text.clone());
+                    self.license_expression = None;
+                }
             }
         }
 

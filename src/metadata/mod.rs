@@ -105,6 +105,16 @@ impl Metadata24 {
 pub(super) const PLAINTEXT_CONTENT_TYPE: &str = "text/plain; charset=UTF-8";
 pub(super) const GFM_CONTENT_TYPE: &str = "text/markdown; charset=UTF-8; variant=GFM";
 
+fn is_python_license_expression(value: &str) -> bool {
+    spdx::Expression::parse(value).is_ok_and(|expression| {
+        // Python metadata supports local LicenseRef identifiers and listed exceptions.
+        expression.requirements().all(|requirement| {
+            !matches!(&requirement.req.license, spdx::LicenseItem::Other(reference) if reference.doc_ref.is_some())
+                && !matches!(requirement.req.addition, Some(spdx::AdditionItem::Other(_)))
+        })
+    })
+}
+
 impl Metadata24 {
     /// Uses a Cargo.toml to create the metadata for python packages
     ///
@@ -210,6 +220,10 @@ impl Metadata24 {
                 err
             )
         })?;
+        let (license_expression, license) = match &package.license {
+            Some(value) if is_python_license_expression(value) => (Some(value.clone()), None),
+            license => (None, license.clone()),
+        };
         let metadata = Metadata24 {
             // name, version and metadata_version are added through metadata24::new()
             // Mapped from cargo metadata
@@ -230,7 +244,8 @@ impl Metadata24 {
                 Some(authors)
             },
             author_email,
-            license: package.license.clone(),
+            license,
+            license_expression,
             license_files,
             license_file_sources,
             project_url,

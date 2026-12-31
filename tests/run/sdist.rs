@@ -2996,6 +2996,104 @@ fn sdist_warns_missing_maturin_version_once_with_manifest_path() {
     );
 }
 
+/// An unpacked sdist contains the `PKG-INFO` of the previous build, building an
+/// sdist from it must replace that file with the current metadata.
+#[rstest::rstest]
+#[case::cargo("cargo")]
+#[case::git("git")]
+fn sdist_from_unpacked_sdist(#[case] generator: &str) {
+    if generator == "git" && which("git").is_err() {
+        eprintln!("Skipping sdist_from_unpacked_sdist: git not found");
+        return;
+    }
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let project_dir = temp_dir.path().join("demo-0.1.0");
+    let out_dir = temp_dir.path().join("dist");
+    fs_err::create_dir_all(project_dir.join("src")).unwrap();
+    fs_err::write(project_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs_err::write(
+        project_dir.join("PKG-INFO"),
+        "Metadata-Version: 2.4\nName: demo\nVersion: 0.0.1\n",
+    )
+    .unwrap();
+    fs_err::write(
+        project_dir.join("Cargo.toml"),
+        indoc!(
+            r#"
+            [package]
+            name = "demo"
+            version = "0.1.0"
+            edition = "2021"
+            "#
+        ),
+    )
+    .unwrap();
+    fs_err::write(
+        project_dir.join("pyproject.toml"),
+        format!(
+            indoc!(
+                r#"
+                [project]
+                name = "demo"
+                version = "0.1.0"
+
+                [build-system]
+                requires = ["maturin>=1.0,<2.0"]
+                build-backend = "maturin"
+
+                [tool.maturin]
+                bindings = "bin"
+                sdist-generator = "{}"
+                "#
+            ),
+            generator
+        ),
+    )
+    .unwrap();
+    if generator == "git" {
+        for args in [&["init", "--quiet"][..], &["add", "--force", "."]] {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(&project_dir)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+    }
+
+    let output = Command::new(env!("CARGO_BIN_EXE_maturin"))
+        .args(["sdist", "-o"])
+        .arg(&out_dir)
+        .current_dir(&project_dir)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "maturin sdist failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let tar_gz = fs_err::File::open(out_dir.join("demo-0.1.0.tar.gz")).unwrap();
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(tar_gz));
+    let mut pkg_infos = Vec::new();
+    for entry in archive.entries().unwrap() {
+        let mut entry = entry.unwrap();
+        if entry.path().unwrap() == Path::new("demo-0.1.0/PKG-INFO") {
+            let mut contents = String::new();
+            entry.read_to_string(&mut contents).unwrap();
+            pkg_infos.push(contents);
+        }
+    }
+    assert_eq!(pkg_infos.len(), 1, "expected exactly one PKG-INFO");
+    assert!(
+        pkg_infos[0].contains("\nVersion: 0.1.0\n"),
+        "outdated PKG-INFO in the sdist:\n{}",
+        pkg_infos[0]
+    );
+}
+
 #[test]
 fn sdist_excludes_previous_archive_for_cwd_relative_and_brace_out_dirs() {
     let temp_dir = tempfile::tempdir().unwrap();

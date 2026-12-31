@@ -1226,12 +1226,14 @@ pub fn source_distribution(
     }
 
     let pkg_info = root_dir.join("PKG-INFO");
-    writer.add_bytes(
-        &pkg_info,
-        None,
-        metadata24.to_file_contents()?.as_bytes(),
-        false,
-    )?;
+    let pkg_info_contents = metadata24.to_file_contents()?.into_bytes();
+    if writer.contains_target(&pkg_info) {
+        // An unpacked source distribution contains the `PKG-INFO` of its own
+        // build, which may be outdated.
+        writer.replace_file_contents(&pkg_info, pkg_info_contents)?;
+    } else {
+        writer.add_bytes(&pkg_info, None, pkg_info_contents, false)?;
+    }
 
     let source_distribution_path = writer.finish(&pkg_info)?;
 

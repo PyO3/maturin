@@ -1010,8 +1010,9 @@ fn escape_globset_literal(segment: &str) -> String {
     escaped
 }
 
-/// Build an anchored `globset` exclude pattern matching `{dist}-*.tar.gz`
-/// inside `out_dir` when `out_dir` resolves inside `project_root`.
+/// Build an anchored `globset` exclude pattern matching the sdists and wheels
+/// (`{dist}-*.tar.gz` and `{dist}-*.whl`) that earlier builds wrote to
+/// `out_dir`, when `out_dir` resolves inside `project_root`.
 ///
 /// Uses `out_dir.normalize()` directly (matching `SDistWriter::new`, which
 /// runs after `build_source_distribution` creates `out_dir`) so relative paths
@@ -1034,9 +1035,12 @@ fn sdist_output_exclude_pattern(
         }
     }
     if parts.is_empty() {
-        Some(format!("/{dist_escaped}-*.tar.gz"))
+        Some(format!("/{dist_escaped}-*.{{tar.gz,whl}}"))
     } else {
-        Some(format!("/{}/{dist_escaped}-*.tar.gz", parts.join("/")))
+        Some(format!(
+            "/{}/{dist_escaped}-*.{{tar.gz,whl}}",
+            parts.join("/")
+        ))
     }
 }
 

@@ -444,6 +444,8 @@ fn excludes_sdist_filters_own_tarball_only() {
 
     let own_tarball = dist_dir.join("pyo3_abi3_and_abi3t-0.1.0.tar.gz");
     let other_tarball = dist_dir.join("other_pkg-0.1.0.tar.gz");
+    let own_wheel = dist_dir.join("pyo3_abi3_and_abi3t-0.1.0-cp39-abi3-manylinux_2_17_x86_64.whl");
+    let other_wheel = dist_dir.join("other_pkg-0.1.0-py3-none-any.whl");
 
     ctx.artifact.out = dist_dir.clone();
     let sdist_excludes = BuildOrchestrator::new(&ctx)
@@ -451,6 +453,8 @@ fn excludes_sdist_filters_own_tarball_only() {
         .unwrap();
     assert!(sdist_excludes.matched(&own_tarball, false).is_whitelist());
     assert!(!sdist_excludes.matched(&other_tarball, false).is_whitelist());
+    assert!(sdist_excludes.matched(&own_wheel, false).is_whitelist());
+    assert!(!sdist_excludes.matched(&other_wheel, false).is_whitelist());
 
     // Output directory equal to project root anchors at root, not subdirs
     ctx.artifact.out = root.clone();

@@ -318,6 +318,18 @@ impl TargetPythonAbi {
         })
     }
 
+    /// Lookup a wellknown sysconfig for PyPy with the given ABI tag, e.g. `pp80`
+    pub fn lookup_pypy(
+        target: &Target,
+        python_version: (usize, usize),
+        abi_tag: &str,
+    ) -> Option<Self> {
+        let mut config = Self::lookup_one(target, InterpreterKind::PyPy, python_version, "")?;
+        config.ext_suffix =
+            synthesize_ext_suffix(target, InterpreterKind::PyPy, python_version, abi_tag)?;
+        Some(config)
+    }
+
     /// Lookup wellknown sysconfigs for a given target
     pub fn lookup_target(target: &Target) -> Vec<Self> {
         let mut configs = Vec::new();

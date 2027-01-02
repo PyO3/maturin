@@ -41,8 +41,6 @@ pub(crate) fn python_ext_arch(target: &Target, python_impl: InterpreterKind) -> 
         && python_impl == InterpreterKind::PyPy
     {
         "ppc_64"
-    } else if matches!(target.target_arch(), Arch::X86) && python_impl == InterpreterKind::PyPy {
-        "x86"
     } else if matches!(target.target_arch(), Arch::Powerpc) {
         "powerpc"
     } else {
@@ -101,6 +99,12 @@ pub(super) fn synthesize_ext_suffix(
             ))
         }
         (Os::Linux | Os::Android | Os::Hurd, PyPy) => {
+            // PyPy 7.3 calls i686 `x86`, PyPy 8 calls it `i386`
+            let ext_arch = if target.target_arch() == Arch::X86 && abi_tag == "pp73" {
+                "x86"
+            } else {
+                ext_arch
+            };
             let os = if target.is_android() {
                 "linux"
             } else {
@@ -843,6 +847,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sysconfig.ext_suffix, ".pypy39-pp73-x86-linux-gnu.so");
+
+        let sysconfig = TargetPythonAbi::lookup_one(
+            &Target::from_resolved_target_triple("i686-unknown-linux-gnu").unwrap(),
+            InterpreterKind::PyPy,
+            (3, 12),
+            "",
+        )
+        .unwrap();
+        assert_eq!(sysconfig.ext_suffix, ".pypy312-pp80-i386-linux-gnu.so");
 
         let sysconfig = TargetPythonAbi::lookup_one(
             &Target::from_resolved_target_triple("aarch64-unknown-linux-gnu").unwrap(),

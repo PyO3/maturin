@@ -589,7 +589,7 @@ fn resolve_platform_tags(
             .or(if zig {
                 Some(target.default_zig_platform_tag().into())
             } else if target.is_musl_libc() && !bridge.is_bin() {
-                Some(PlatformTag::Musllinux { major: 1, minor: 2 }.into())
+                Some(target.get_minimum_musllinux_tag().into())
             } else {
                 None
             });

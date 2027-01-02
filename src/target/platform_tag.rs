@@ -108,6 +108,12 @@ fn get_platform_tag_with_env(
             let env_deploy = env_var("MACOSX_DEPLOYMENT_TARGET");
             let ((x86_64_major, x86_64_minor), (arm64_major, arm64_minor)) =
                 macosx_deployment_target(env_deploy.as_deref(), universal2)?;
+            // `MACOSX_DEPLOYMENT_TARGET` wins over `macos-deployment-target`, as in the build
+            let macos_deployment_targets = if env_deploy.is_some() {
+                MacosDeploymentTargets::default()
+            } else {
+                macos_deployment_targets
+            };
             let x86_64_tag = if let Some(deployment_target) = macos_deployment_targets.x86_64 {
                 let parsed = parse_apple_deployment_target(
                     deployment_target,
@@ -1139,6 +1145,26 @@ mod tests {
             )
             .unwrap(),
             BTreeSet::from(["macosx_12_0_arm64".to_string()])
+        );
+
+        // The build uses MACOSX_DEPLOYMENT_TARGET over macos-deployment-target, so the tag does too
+        let tags = super::get_platform_tag_with_env(
+            &x86,
+            &[],
+            true,
+            deploy_targets,
+            Path::new("."),
+            false,
+            |key| (key == "MACOSX_DEPLOYMENT_TARGET").then(|| "11.0".to_string()),
+        )
+        .unwrap();
+        assert_eq!(
+            tags,
+            BTreeSet::from([
+                "macosx_11_0_universal2".to_string(),
+                "macosx_11_0_x86_64".to_string(),
+                "macosx_11_0_arm64".to_string(),
+            ])
         );
     }
 
